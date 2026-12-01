@@ -121,6 +121,15 @@ struct JSONCompleterTests {
         // GeneratedContent(json:) keeps structured object kind across partial surrogate pairs.
         let partial = try GeneratedContent(json: #"{"emoji": "Hi \uD83D\uDE"#)
         #expect(try partial.value(String.self, forProperty: "emoji") == "Hi ")
+
+        // Malformed escapes before the end of input must not cut back and drop trailing properties.
+        let malformedSurrogate = #"{"a":"\uD83D\uDE","b":1}"#
+        #expect(try completer.complete(malformedSurrogate) == malformedSurrogate)
+        #expect(try GeneratedContent(json: malformedSurrogate).kind == .string(malformedSurrogate))
+
+        let malformedEscape = #"{"a":"\u12","b":1}"#
+        #expect(try completer.complete(malformedEscape) == malformedEscape)
+        #expect(try GeneratedContent(json: malformedEscape).kind == .string(malformedEscape))
     }
 
     @Test func handlesEmptyAndWhitespaceInput() throws {

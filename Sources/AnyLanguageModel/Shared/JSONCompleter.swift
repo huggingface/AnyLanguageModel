@@ -143,7 +143,10 @@ struct JSONCompleter: Sendable {
                         remaining -= 1
                     }
                     if remaining > 0 {
-                        return (string: "\"", endIndex: escapeStart)
+                        if current == json.endIndex {
+                            return (string: "\"", endIndex: escapeStart)
+                        }
+                        continue
                     }
                     if let codeUnit = UInt16(json[hexStart ..< current], radix: 16),
                         (0xD800 ... 0xDBFF).contains(codeUnit)
@@ -165,7 +168,10 @@ struct JSONCompleter: Sendable {
                                     lowRemaining -= 1
                                 }
                                 if lowRemaining > 0 {
-                                    return (string: "\"", endIndex: escapeStart)
+                                    if lowCurrent == json.endIndex {
+                                        return (string: "\"", endIndex: escapeStart)
+                                    }
+                                    continue
                                 }
                                 if let lowCodeUnit = UInt16(json[lowHexStart ..< lowCurrent], radix: 16),
                                     (0xDC00 ... 0xDFFF).contains(lowCodeUnit)
