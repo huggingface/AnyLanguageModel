@@ -861,6 +861,7 @@ private enum OpenResponsesAPI {
             "stream": .bool(stream),
         ]
         var input: [JSONValue] = []
+        var instructionParts: [String] = []
         for msg in messages {
             switch msg.role {
             case .user:
@@ -897,12 +898,12 @@ private enum OpenResponsesAPI {
             case .system:
                 switch msg.content {
                 case .text(let t):
-                    body["instructions"] = .string(t)
+                    if !t.isEmpty { instructionParts.append(t) }
                 case .blocks(let blocks):
                     let t = blocks.compactMap { if case .text(let s) = $0 { return s } else { return nil } }.joined(
                         separator: "\n"
                     )
-                    if !t.isEmpty { body["instructions"] = .string(t) }
+                    if !t.isEmpty { instructionParts.append(t) }
                 }
             case .assistant(let id):
                 let text = msg.text
@@ -926,6 +927,9 @@ private enum OpenResponsesAPI {
                     )
                 }
             }
+        }
+        if !instructionParts.isEmpty {
+            body["instructions"] = .string(instructionParts.joined(separator: "\n"))
         }
         body["input"] = .array(input)
 
