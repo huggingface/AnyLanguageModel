@@ -1,6 +1,6 @@
 /// Splits a JSON Lines (NDJSON) body into its lines as the bytes arrive: each line ends with `\n`,
-/// and the last one may not. Empty lines are skipped. A `\r` before the `\n` stays in the line,
-/// where a JSON decoder reads it as whitespace.
+/// and the last one may not. Empty lines (including `\r\n`) are skipped. A `\r` before the `\n`
+/// stays in a non-empty line, where a JSON decoder reads it as whitespace.
 struct JSONLines {
     private var line: [UInt8] = []
 
@@ -11,7 +11,7 @@ struct JSONLines {
             return nil
         }
         defer { line.removeAll(keepingCapacity: true) }
-        return line.isEmpty ? nil : line
+        return hasContent ? line : nil
     }
 
     /// The lines `bytes` complete.
@@ -22,6 +22,10 @@ struct JSONLines {
     /// The last line, once the body has ended, if it had no `\n`.
     mutating func finish() -> [UInt8]? {
         defer { line = [] }
-        return line.isEmpty ? nil : line
+        return hasContent ? line : nil
+    }
+
+    private var hasContent: Bool {
+        line.contains { $0 != UInt8(ascii: "\r") }
     }
 }
