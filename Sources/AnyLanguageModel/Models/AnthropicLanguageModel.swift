@@ -539,7 +539,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
             )
             let message: AnthropicMessageResponse = try await transport.fetch(
                 HTTPRequest(method: .post, url: url, headerFields: headers),
-                body: try JSONEncoder().encode(params)
+                body: try encodeRequestBody(params)
             )
             usage.add(message.usage?.reportedUsage)
 
@@ -732,7 +732,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                             options: requestContext.options
                         )
                         params["stream"] = .bool(true)
-                        let body = try JSONEncoder().encode(params)
+                        let body = try encodeRequestBody(params)
                         let events: AsyncThrowingStream<AnthropicStreamEvent, any Error> =
                             transport.fetchEventStream(
                                 HTTPRequest(method: .post, url: url, headerFields: headers),

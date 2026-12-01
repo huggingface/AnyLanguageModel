@@ -275,7 +275,7 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             )
             let reply: ChatReply = try await transport.fetch(
                 HTTPRequest(method: .post, url: url, headerFields: headerFields),
-                body: try encodeChatParams(params),
+                body: try encodeRequestBody(params),
                 dateDecodingStrategy: .iso8601WithFractionalSeconds
             )
             let chatResponse = try reply.response()
@@ -460,7 +460,7 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             format: format,
                             parameters: extractTopLevelChatParameters(requestContext.options)
                         )
-                        let body = try encodeChatParams(params)
+                        let body = try encodeRequestBody(params)
                         let chunks: AsyncThrowingStream<ChatReply, any Error> = transport.fetchStream(
                             HTTPRequest(method: .post, url: url, headerFields: headerFields),
                             body: body,
@@ -691,14 +691,6 @@ private func convertToolToOllamaFormat(_ tool: any Tool) throws -> [String: JSON
             "parameters": try resolvedSchema.jsonValue(constantsAsEnums: true),
         ]),
     ]
-}
-
-private func encodeChatParams(_ params: [String: JSONValue]) throws -> Data {
-    let encoder = JSONEncoder()
-    // Ollama reuses prompt prefixes only when their serialized bytes match.
-    // Dictionary iteration order must not vary between equivalent requests.
-    encoder.outputFormatting = [.sortedKeys]
-    return try encoder.encode(params)
 }
 
 private func convertSchemaToOllamaFormat(_ schema: GenerationSchema) throws -> JSONSchema {

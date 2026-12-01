@@ -590,7 +590,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             options: requestContext.options,
                             stream: true
                         )
-                        let body = try JSONEncoder().encode(params)
+                        let body = try encodeRequestBody(params)
                         let events: AsyncThrowingStream<OpenResponsesStreamEvent, any Error> =
                             transport.fetchEventStream(
                                 HTTPRequest(
@@ -756,7 +756,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                 options: requestContext.options,
                 stream: false
             )
-            let body = try JSONEncoder().encode(params)
+            let body = try encodeRequestBody(params)
             let resp: OpenResponsesAPI.Response = try await transport.fetch(
                 HTTPRequest(method: .post, url: url, headerFields: buildHeaders()),
                 body: body
