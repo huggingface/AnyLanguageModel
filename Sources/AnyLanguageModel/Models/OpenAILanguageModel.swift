@@ -1329,6 +1329,7 @@ private enum Responses {
         ]
 
         var outputs: [JSONValue] = []
+        var instructionParts: [String] = []
         for msg in messages {
             switch msg.role {
             case .user:
@@ -1425,19 +1426,22 @@ private enum Responses {
                 let systemMessage = msg
                 switch systemMessage.content {
                 case .text(let text):
-                    body["instructions"] = .string(text)
+                    if !text.isEmpty { instructionParts.append(text) }
                 case .blocks(let blocks):
                     // Concatenate text blocks for instructions; ignore images
                     let text = blocks.compactMap { if case .text(let t) = $0 { return t } else { return nil } }.joined(
                         separator: "\n"
                     )
-                    if !text.isEmpty { body["instructions"] = .string(text) }
+                    if !text.isEmpty { instructionParts.append(text) }
                 }
 
             case .assistant:
                 let text = msg.responsesAssistantText
                 if !text.isEmpty { outputs.append(assistantInputItem(text: text)) }
             }
+        }
+        if !instructionParts.isEmpty {
+            body["instructions"] = .string(instructionParts.joined(separator: "\n"))
         }
         body["input"] = .array(outputs)
 
