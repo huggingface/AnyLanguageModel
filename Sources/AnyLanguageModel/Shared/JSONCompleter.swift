@@ -119,8 +119,9 @@ struct JSONCompleter: Sendable {
 
     /// Completes a string that starts at the given index.
     ///
-    /// If the text ends inside an escape sequence, the completion keeps only the
-    /// text before the backslash so that the result is valid JSON.
+    /// If the text ends inside an escape sequence or an incomplete UTF-16
+    /// surrogate pair, the completion cuts back to the start of the incomplete
+    /// sequence so that the result is valid JSON.
     private func completeString(_ json: String, from startIndex: String.Index) -> Completion? {
         guard startIndex < json.endIndex, json[startIndex] == "\"" else { return nil }
 
@@ -134,14 +135,51 @@ struct JSONCompleter: Sendable {
                     return (string: "\"", endIndex: escapeStart)
                 }
                 if json[current] == "u" {
+                    let hexStart = json.index(after: current)
+                    current = hexStart
                     var remaining = 4
-                    current = json.index(after: current)
                     while remaining > 0 && current < json.endIndex && json[current].isHexDigit {
                         current = json.index(after: current)
                         remaining -= 1
                     }
                     if remaining > 0 {
-                        return (string: "\"", endIndex: escapeStart)
+                        if current == json.endIndex {
+                            return (string: "\"", endIndex: escapeStart)
+                        }
+                        continue
+                    }
+                    if let codeUnit = UInt16(json[hexStart ..< current], radix: 16),
+                        (0xD800 ... 0xDBFF).contains(codeUnit)
+                    {
+                        guard current < json.endIndex else {
+                            return (string: "\"", endIndex: escapeStart)
+                        }
+                        if json[current] == "\\" {
+                            let lowAfterSlash = json.index(after: current)
+                            guard lowAfterSlash < json.endIndex else {
+                                return (string: "\"", endIndex: escapeStart)
+                            }
+                            if json[lowAfterSlash] == "u" {
+                                let lowHexStart = json.index(after: lowAfterSlash)
+                                var lowCurrent = lowHexStart
+                                var lowRemaining = 4
+                                while lowRemaining > 0 && lowCurrent < json.endIndex && json[lowCurrent].isHexDigit {
+                                    lowCurrent = json.index(after: lowCurrent)
+                                    lowRemaining -= 1
+                                }
+                                if lowRemaining > 0 {
+                                    if lowCurrent == json.endIndex {
+                                        return (string: "\"", endIndex: escapeStart)
+                                    }
+                                    continue
+                                }
+                                if let lowCodeUnit = UInt16(json[lowHexStart ..< lowCurrent], radix: 16),
+                                    (0xDC00 ... 0xDFFF).contains(lowCodeUnit)
+                                {
+                                    current = lowCurrent
+                                }
+                            }
+                        }
                     }
                     continue
                 }
