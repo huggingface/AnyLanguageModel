@@ -93,6 +93,36 @@ struct JSONCompleterTests {
         #expect(isValidJSON(try completer.complete(#"{"a": "x\\"#)))
     }
 
+    @Test func handlesPartialSurrogatePairs() throws {
+        // Every prefix of a surrogate-pair escape (\uD83D\uDE00 = 😀) must complete to valid JSON.
+        #expect(try completer.complete(#""Hi \uD83D"#) == #""Hi ""#)
+        #expect(try completer.complete(#""Hi \uD83D\"#) == #""Hi ""#)
+        #expect(try completer.complete(#""Hi \uD83D\u"#) == #""Hi ""#)
+        #expect(try completer.complete(#""Hi \uD83D\uDE"#) == #""Hi ""#)
+        #expect(try completer.complete(#""Hi \uD83D\uDE0"#) == #""Hi ""#)
+        #expect(try completer.complete(#""Hi \uD83D\uDE00"#) == #""Hi \uD83D\uDE00""#)
+
+        // Works with lowercase hex and inside object values and keys too.
+        #expect(try completer.complete(#"{"emoji": "Hi \ud83d"#) == #"{"emoji": "Hi "}"#)
+        #expect(try completer.complete(#"{"emoji": "Hi \ud83d\ude"#) == #"{"emoji": "Hi "}"#)
+        #expect(try completer.complete(#"{"\uD83D"#) == #"{"": null}"#)
+
+        // Every character-by-character prefix of a JSON object with surrogate pairs decodes as JSON.
+        let full = #"{"emoji": "Hi \uD83D\uDE00 and \ud83c\udf89"}"#
+        var index = full.index(after: full.startIndex)
+        while index <= full.endIndex {
+            let prefix = String(full[..<index])
+            let completed = try completer.complete(prefix)
+            #expect(isValidJSON(completed), "Invalid JSON for prefix: \(prefix) -> \(completed)")
+            if index == full.endIndex { break }
+            index = full.index(after: index)
+        }
+
+        // GeneratedContent(json:) keeps structured object kind across partial surrogate pairs.
+        let partial = try GeneratedContent(json: #"{"emoji": "Hi \uD83D\uDE"#)
+        #expect(try partial.value(String.self, forProperty: "emoji") == "Hi ")
+    }
+
     @Test func handlesEmptyAndWhitespaceInput() throws {
         #expect(try completer.complete("") == "")
         #expect(try completer.complete("   ") == "   ")
