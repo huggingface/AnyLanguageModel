@@ -87,7 +87,15 @@ struct AnthropicToolResultReplayTests {
         let session = LanguageModelSession(
             profile: LanguageModelSession.Profile { WeatherTool() }
                 .model(Self.model(transport))
-                .historyTransform { $0 }
+                .historyTransform { entries in
+                    entries.map { entry in
+                        guard case .toolOutput(var output) = entry, output.id == "call_2" else {
+                            return entry
+                        }
+                        output.segments = [.text(.init(content: "REDACTED"))]
+                        return .toolOutput(output)
+                    }
+                }
         )
 
         try await Self.ask(session, "Weather in Paris and Tokyo?", streaming: streaming)
@@ -98,6 +106,10 @@ struct AnthropicToolResultReplayTests {
         let results = try #require(continuation[2]["content"] as? [[String: Any]])
         #expect(results.compactMap { $0["type"] as? String } == ["tool_result", "tool_result"])
         #expect(results.compactMap { $0["tool_use_id"] as? String } == ["call_1", "call_2"])
+        let texts = results.map { result -> String in
+            ((result["content"] as? [[String: Any]]) ?? []).compactMap { $0["text"] as? String }.joined()
+        }
+        #expect(texts == ["The weather in Paris is sunny and 72°F / 23°C", "REDACTED"])
     }
 
     @Test func stoppedParallelToolCallsReplayOutputsInOneUserMessage() async throws {
