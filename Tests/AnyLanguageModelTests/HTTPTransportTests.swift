@@ -47,6 +47,22 @@ struct HTTPTransportTests {
         #expect(response.content == "Hello")
     }
 
+    @Test func streamedEmptyCRLFLinesAreSkipped() async throws {
+        let transport = FakeTransport(replies: [
+            .init(chunks: [
+                "\r\n"
+                    + #"{"model":"m","created_at":"2026-10-18T10:00:00.000Z","message":{"role":"assistant","content":"Hel"},"done":false}"#
+                    + "\r\n\r\n",
+                #"{"model":"m","created_at":"2026-10-18T10:00:00.000Z","message":{"role":"assistant","content":"lo"},"done":true}"#
+                    + "\r\n\r\n",
+            ])
+        ])
+        let model = OllamaLanguageModel(baseURL: Self.ollama, model: "m", transport: transport)
+        let response = try await LanguageModelSession(model: model).streamResponse(to: "Hi").collect()
+
+        #expect(response.content == "Hello")
+    }
+
     @Test(arguments: [false, true])
     func incompleteOllamaTextThrows(streaming: Bool) async throws {
         let partial =

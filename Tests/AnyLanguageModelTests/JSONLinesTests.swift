@@ -31,4 +31,10 @@ struct JSONLinesTests {
         struct Line: Decodable { let a: Int }
         #expect(try JSONDecoder().decode(Line.self, from: Data(lines[0].utf8)).a == 1)
     }
+
+    @Test func emptyCRLFLinesAreSkipped() {
+        #expect(split(["\r\n{\"a\":1}\r\n\r\n"]) == ["{\"a\":1}\r"])
+        #expect(split(["\r", "\n{\"a\":1}\r", "\n\r", "\n"]) == ["{\"a\":1}\r"])
+        #expect(split(["{\"a\":1}\r\n\r"]) == ["{\"a\":1}\r"])
+    }
 }
