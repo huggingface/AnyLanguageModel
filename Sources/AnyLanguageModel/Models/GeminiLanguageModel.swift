@@ -552,7 +552,14 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         switch resolution {
                         case .stop:
                             state.entries.append(.toolCalls(callsEntry))
-                            continuation.yield(try state.stoppedSnapshot(provider: "Gemini"))
+                            continuation.yield(
+                                try state.stoppedSnapshot(
+                                    provider: "Gemini",
+                                    providerMetadata: state.responseText.isEmpty
+                                        ? stoppedResponseContentMetadata
+                                        : nil
+                                )
+                            )
                             continuation.finish()
                             return
                         case .invocations(let invocations):
