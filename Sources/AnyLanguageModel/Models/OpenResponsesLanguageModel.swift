@@ -142,21 +142,20 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                 var arr = try container.nestedUnkeyedContainer(forKey: key)
                 var names: [String] = []
                 while !arr.isAtEnd {
-                    do {
-                        let nested = try arr.nestedContainer(keyedBy: ToolDescriptorCodingKeys.self)
-                        let typeStr = try nested.decode(String.self, forKey: .type)
-                        guard typeStr == "function" else {
-                            throw DecodingError.dataCorruptedError(
-                                forKey: key,
-                                in: container,
-                                debugDescription: "Unsupported tool descriptor type: \(typeStr)"
-                            )
-                        }
-                        names.append(try nested.decode(String.self, forKey: .name))
-                    } catch {
-                        let name = try arr.decode(String.self)
+                    if let name = try? arr.decode(String.self) {
                         names.append(name)
+                        continue
                     }
+                    let nested = try arr.nestedContainer(keyedBy: ToolDescriptorCodingKeys.self)
+                    let typeStr = try nested.decode(String.self, forKey: .type)
+                    guard typeStr == "function" else {
+                        throw DecodingError.dataCorruptedError(
+                            forKey: key,
+                            in: container,
+                            debugDescription: "Unsupported tool descriptor type: \(typeStr)"
+                        )
+                    }
+                    names.append(try nested.decode(String.self, forKey: .name))
                 }
                 return names
             }

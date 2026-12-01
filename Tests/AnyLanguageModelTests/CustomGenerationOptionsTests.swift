@@ -745,6 +745,49 @@ struct OpenResponsesCustomOptionsTests {
         #expect(decodedAuto == autoMode)
     }
 
+    @Test func toolChoiceAllowedToolsRejectsInvalidDescriptors() throws {
+        typealias ToolChoice = OpenResponsesLanguageModel.CustomGenerationOptions.ToolChoice
+
+        // An unsupported descriptor type must fail rather than being swallowed by the string fallback.
+        let unsupportedWithTrailingString = """
+            {"type":"allowed_tools","tools":[{"type":"web_search","name":"search"},"fallback"]}
+            """
+        let unsupportedError = try #require(throws: DecodingError.self) {
+            try JSONDecoder().decode(ToolChoice.self, from: Data(unsupportedWithTrailingString.utf8))
+        }
+        guard case .dataCorrupted(let context) = unsupportedError else {
+            Issue.record("Expected dataCorrupted error, got \(unsupportedError)")
+            return
+        }
+        #expect(context.debugDescription.contains("Unsupported tool descriptor type: web_search"))
+
+        // Same when the unsupported descriptor is the only element.
+        let unsupportedSingle = """
+            {"type":"allowed_tools","tools":[{"type":"web_search","name":"search"}]}
+            """
+        let singleError = try #require(throws: DecodingError.self) {
+            try JSONDecoder().decode(ToolChoice.self, from: Data(unsupportedSingle.utf8))
+        }
+        guard case .dataCorrupted(let singleContext) = singleError else {
+            Issue.record("Expected dataCorrupted error, got \(singleError)")
+            return
+        }
+        #expect(singleContext.debugDescription.contains("Unsupported tool descriptor type: web_search"))
+
+        // A function descriptor missing "name" must throw rather than consuming a trailing string element.
+        let missingNameWithTrailingString = """
+            {"type":"allowed_tools","tools":[{"type":"function"},"fallback"]}
+            """
+        let missingNameError = try #require(throws: DecodingError.self) {
+            try JSONDecoder().decode(ToolChoice.self, from: Data(missingNameWithTrailingString.utf8))
+        }
+        guard case .keyNotFound(let key, _) = missingNameError else {
+            Issue.record("Expected keyNotFound error, got \(missingNameError)")
+            return
+        }
+        #expect(key.stringValue == "name")
+    }
+
     @Test func integrationWithGenerationOptions() {
         var options = GenerationOptions(temperature: 0.8)
         options[custom: OpenResponsesLanguageModel.self] = .init(
