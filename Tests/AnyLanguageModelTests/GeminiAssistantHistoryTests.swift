@@ -281,6 +281,45 @@ struct GeminiAssistantHistoryTests {
         )
     }
 
+    @Test(arguments: [false, true])
+    func aStoppedToolRoundWithoutTextOmitsEmptyModelMessage(streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.reply(parts: [Self.call], streaming: streaming),
+            try Self.reply(parts: [Self.text("Bye.")], streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: Self.model(transport), tools: [WeatherTool()])
+        session.toolExecutionDelegate = StoppingGeminiDelegate()
+        _ = try await Self.ask(session, "Weather?", streaming: streaming)
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        #expect(
+            try Self.labels(transport.bodies[1]) == [
+                "user: Weather?", "call #call-signature", "output", "user: Thanks",
+            ]
+        )
+    }
+
+    @Test(arguments: [false, true])
+    func aStoppedToolRoundWithSignedThoughtOmitsEmptyModelMessage(streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.reply(
+                parts: [Self.thought("THOUGHT", signature: "thought-signature"), Self.call],
+                streaming: streaming
+            ),
+            try Self.reply(parts: [Self.text("Bye.")], streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: Self.model(transport), tools: [WeatherTool()])
+        session.toolExecutionDelegate = StoppingGeminiDelegate()
+        _ = try await Self.ask(session, "Weather?", streaming: streaming)
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        #expect(
+            try Self.labels(transport.bodies[1]) == [
+                "user: Weather?", "model:  #thought-signature", "call #call-signature", "output", "user: Thanks",
+            ]
+        )
+    }
+
     /// A stopped stream's response is the round's text. The other builders can't read Gemini's
     /// text parts, so they send that response, once.
     @Test
