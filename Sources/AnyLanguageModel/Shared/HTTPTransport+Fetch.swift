@@ -72,6 +72,16 @@ public struct HTTPTransportError: Error, Sendable, CustomStringConvertible {
     }
 }
 
+/// Encodes a request body with its object keys sorted at every level,
+/// so the same request encodes to the same bytes every time.
+/// This keeps the prompt prefix stable,
+/// which lets a provider's prompt cache hit when it matches on that prefix.
+func encodeRequestBody(_ value: some Encodable) throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .sortedKeys
+    return try encoder.encode(value)
+}
+
 /// What every transport's requests to a model's provider are made of, written once on top of
 /// ``HTTPTransport/send(request:body:timeout:responseHandler:)``: an answer decoded from JSON,
 /// one decoded from each line of a stream as it arrives, and one from each event of a stream

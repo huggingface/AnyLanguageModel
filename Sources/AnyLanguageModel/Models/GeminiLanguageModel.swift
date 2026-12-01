@@ -312,7 +312,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 jsonMode: effectiveJsonMode
             )
 
-            let body = try JSONEncoder().encode(params)
+            let body = try encodeRequestBody(params)
 
             let response: GeminiGenerateContentResponse = try await transport.fetch(
                 HTTPRequest(method: .post, url: url, headerFields: headers),
@@ -505,7 +505,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             thinking: effectiveThinking,
                             jsonMode: effectiveJsonMode
                         )
-                        let body = try JSONEncoder().encode(params)
+                        let body = try encodeRequestBody(params)
                         let stream: AsyncThrowingStream<GeminiGenerateContentResponse, any Error> =
                             transport.fetchEventStream(
                                 HTTPRequest(method: .post, url: url, headerFields: headers),
