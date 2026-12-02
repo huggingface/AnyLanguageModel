@@ -1145,6 +1145,7 @@ import Foundation
                 let stream = resolved.stream
 
                 var chunks: [String] = []
+                var thinking = ""
                 var collectedToolCalls: [MLXLMCommon.ToolCall] = []
                 var rejectedToolCall: MLXLMCommon.RejectedToolCall?
 
@@ -1164,6 +1165,11 @@ import Foundation
                         collectedToolCalls.append(call)
                     case .rejectedToolCall(let rejection):
                         rejectedToolCall = rejectedToolCall ?? rejection
+                    case .reasoning(let text):
+                        thinking += text
+                    case .steering:
+                        // Only an MLX chat session emits steering events.
+                        break
                     }
                 }
                 // The stream ends early when the task is cancelled,
@@ -1190,10 +1196,19 @@ import Foundation
 
                 let assistantText = chunks.joined()
                 allTextChunks.append(assistantText)
+                let reasoning = thinking.isEmpty ? nil : Transcript.Reasoning.mlx(thinking)
 
                 // If there are tool calls, execute them and continue
                 if !collectedToolCalls.isEmpty {
                     try session.recordToolRound(toolRounds, completed: allEntries)
+                    if let reasoning {
+                        allEntries.append(.reasoning(reasoning))
+                        try await session.profileDidProduceEntries(
+                            [.reasoning(reasoning)],
+                            requestContext: requestContext,
+                            currentRoundEntries: allEntries
+                        )
+                    }
 
                     let (callsEntry, resolution) = try await resolveToolCalls(
                         collectedToolCalls,
@@ -1229,6 +1244,8 @@ import Foundation
                             continue
                         }
                     }
+                } else if let reasoning {
+                    allEntries.append(.reasoning(reasoning))
                 }
 
                 // No more tool calls, exit loop
@@ -1423,6 +1440,7 @@ import Foundation
                             let mlxStream = resolved.stream
 
                             let roundStartTextCount = accumulatedText.count
+                            var thinking = ""
                             var collectedToolCalls: [MLXLMCommon.ToolCall] = []
                             var rejectedToolCall: MLXLMCommon.RejectedToolCall?
 
@@ -1437,6 +1455,11 @@ import Foundation
                                     collectedToolCalls.append(call)
                                 case .rejectedToolCall(let rejection):
                                     rejectedToolCall = rejectedToolCall ?? rejection
+                                case .reasoning(let text):
+                                    thinking += text
+                                case .steering:
+                                    // Only an MLX chat session emits steering events.
+                                    break
                                 case .info(let info):
                                     usage.add(
                                         LocalGenerationUsage(
@@ -1461,9 +1484,25 @@ import Foundation
                                 session: session
                             )
 
-                            guard !collectedToolCalls.isEmpty else { break }
+                            let reasoning = thinking.isEmpty ? nil : Transcript.Reasoning.mlx(thinking)
+                            guard !collectedToolCalls.isEmpty else {
+                                // The final round's reasoning reaches the last snapshot.
+                                if let reasoning {
+                                    accumulatedEntries.append(.reasoning(reasoning))
+                                    yieldSnapshot()
+                                }
+                                break
+                            }
 
                             try session.recordToolRound(toolRounds, completed: accumulatedEntries)
+                            if let reasoning {
+                                accumulatedEntries.append(.reasoning(reasoning))
+                                try await session.profileDidProduceEntries(
+                                    [.reasoning(reasoning)],
+                                    requestContext: requestContext,
+                                    currentRoundEntries: accumulatedEntries
+                                )
+                            }
 
                             let (callsEntry, resolution) = try await resolveToolCalls(
                                 collectedToolCalls,
@@ -2265,6 +2304,13 @@ import Foundation
             return sampledToken.item(Int.self)
         }
     }
+    private extension Transcript.Reasoning {
+        /// The model's reasoning, as it streamed, with its delimiters already removed.
+        static func mlx(_ thinking: String) -> Self {
+            .init(origin: .mlx, segments: [.text(.init(content: thinking))])
+        }
+    }
+
     extension AnyLanguageModel.JSONValue {
         /// Recursively converts a `JSONValue` to its primitive Swift equivalent.
         func toSendable() -> any Sendable {
