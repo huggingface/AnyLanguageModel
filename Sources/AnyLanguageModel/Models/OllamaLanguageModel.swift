@@ -281,6 +281,7 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             let chatResponse = try reply.response()
             guard chatResponse.done else { throw OllamaError.incompleteResponse }
             usage.add(chatResponse.reportedUsage)
+            let roundText = chatResponse.message.content ?? ""
             let thinking = chatResponse.message.thinking ?? ""
             let reasoning = thinking.isEmpty ? nil : Transcript.Reasoning.ollama(thinking)
 
@@ -298,6 +299,7 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                     toolCalls,
                     requestContext: requestContext,
                     currentRoundEntries: entries,
+                    providerMetadata: assistantContentMetadata(roundText),
                     session: session
                 )
                 switch resolution {
@@ -307,13 +309,14 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         generating: type,
                         provider: "Ollama",
                         transcriptEntries: entries,
-                        requests: usage
+                        requests: usage,
+                        providerMetadata: stoppedResponseContentMetadata
                     )
                 case .invocations(let invocations):
                     inFlightMessages.append(
                         .init(
                             role: .assistant,
-                            content: chatResponse.message.content ?? "",
+                            content: roundText,
                             thinking: thinking.isEmpty ? nil : thinking,
                             toolCalls: try toolCalls.map { try JSONValue($0) }
                         )
@@ -335,19 +338,20 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         entries.append(.prompt(prompt))
                         inFlightMessages.append(ollamaUserMessage(prompt))
                     }
-                    if type == String.self { earlierText += chatResponse.message.content ?? "" }
+                    if type == String.self { earlierText += roundText }
                     continue
                 }
             }
 
             if let reasoning { entries.append(.reasoning(reasoning)) }
-            let text = earlierText + (chatResponse.message.content ?? "")
+            let text = earlierText + roundText
             if type == String.self {
                 return .init(
                     content: text as! Content,
                     rawContent: GeneratedContent(text),
                     transcriptEntries: ArraySlice(entries),
-                    requests: usage
+                    requests: usage,
+                    providerMetadata: responseContentMetadata(text, roundText: roundText)
                 )
             }
             let generatedContent = try GeneratedContent(json: text)
@@ -477,7 +481,10 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             if let piece = chunk.message.thinking { thinking += piece }
                             toolCalls.append(contentsOf: chunk.message.toolCalls ?? [])
                             if chunk.message.content != nil || chunk.reportedUsage != nil {
-                                if let snapshot = state.snapshot() { continuation.yield(snapshot) }
+                                let metadata = responseContentMetadata(state.responseText, roundText: state.text)
+                                if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                    continuation.yield(snapshot)
+                                }
                             }
                             if chunk.done {
                                 done = true
@@ -490,7 +497,10 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             // The final round's reasoning reaches the last snapshot.
                             if !thinking.isEmpty {
                                 state.entries.append(.reasoning(.ollama(thinking)))
-                                if let snapshot = state.snapshot() { continuation.yield(snapshot) }
+                                let metadata = responseContentMetadata(state.responseText, roundText: state.text)
+                                if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                    continuation.yield(snapshot)
+                                }
                             }
                             break
                         }
@@ -508,12 +518,22 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             toolCalls,
                             requestContext: requestContext,
                             currentRoundEntries: state.entries,
+                            providerMetadata: assistantContentMetadata(state.text),
                             session: session
                         )
                         switch resolution {
                         case .stop:
                             state.entries.append(.toolCalls(callsEntry))
-                            continuation.yield(try state.stoppedSnapshot(provider: "Ollama"))
+                            let metadata =
+                                state.responseText.isEmpty
+                                ? stoppedResponseContentMetadata
+                                : responseContentMetadata(state.responseText, roundText: "")
+                            continuation.yield(
+                                try state.stoppedSnapshot(
+                                    provider: "Ollama",
+                                    providerMetadata: metadata
+                                )
+                            )
                             continuation.finish()
                             return
                         case .invocations(let invocations):
@@ -543,7 +563,8 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 inFlightMessages.append(ollamaUserMessage(prompt))
                             }
                         }
-                        if let snapshot = state.snapshot() { continuation.yield(snapshot) }
+                        let metadata = responseContentMetadata(state.responseText, roundText: "")
+                        if let snapshot = state.snapshot(providerMetadata: metadata) { continuation.yield(snapshot) }
                         state.beginNextRound()
                     }
                     continuation.finish()
@@ -588,6 +609,7 @@ private func resolveToolCalls(
     _ toolCalls: [OllamaToolCall],
     requestContext: LanguageModelSession.RequestContext,
     currentRoundEntries: [Transcript.Entry],
+    providerMetadata: [String: String]? = nil,
     session: LanguageModelSession
 ) async throws -> (calls: Transcript.ToolCalls, outcome: ToolResolutionOutcome) {
     var transcriptCalls: [Transcript.ToolCall] = []
@@ -604,7 +626,7 @@ private func resolveToolCalls(
         )
     }
 
-    let callsEntry = Transcript.ToolCalls(transcriptCalls)
+    let callsEntry = Transcript.ToolCalls(transcriptCalls, providerMetadata: providerMetadata)
     let entries = currentRoundEntries + [.toolCalls(callsEntry)]
     switch try await session.resolveProfileToolCalls(
         transcriptCalls,
@@ -780,7 +802,7 @@ private extension Transcript {
         // A model's reasoning goes back with the assistant message it came before, as Ollama
         // takes it: a reasoning model goes on from its reasoning, not from nothing.
         var reasoning: String?
-        return try addingNotExecutedToolOutputs(to: Array(self)).compactMap { entry -> OllamaMessage? in
+        return try replayEntries.compactMap { entry -> OllamaMessage? in
             if case .reasoning(let entry) = entry {
                 // Only Ollama's own: another provider's reasoning is its own to replay.
                 if entry.origin == .ollama {
@@ -808,12 +830,23 @@ private extension Transcript {
             case .reasoning:
                 return nil
             case .response(let response):
-                role = .assistant
-                segments = response.segments
+                let (text, images) = convertSegmentsToOllama(response.segments)
+                // Omit the empty response left by a stopped or tool-only turn.
+                if text.isEmpty, images.isEmpty, thinking == nil,
+                    response.providerMetadata?[assistantContentMetadataKey] == ""
+                {
+                    return nil
+                }
+                return .init(
+                    role: .assistant,
+                    content: text,
+                    thinking: thinking,
+                    images: images.isEmpty ? nil : images
+                )
             case .toolCalls(let calls):
                 return .init(
                     role: .assistant,
-                    content: "",
+                    content: calls.providerMetadata?[assistantContentMetadataKey] ?? "",
                     thinking: thinking,
                     toolCalls: try calls.map { call in
                         try JSONValue(
@@ -838,7 +871,7 @@ private extension Transcript {
             return .init(
                 role: role,
                 content: text,
-                thinking: role == .assistant ? thinking : nil,
+                thinking: nil,
                 images: images.isEmpty ? nil : images
             )
         }
