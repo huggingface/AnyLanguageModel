@@ -1482,6 +1482,8 @@ mlxOptions.topK = 40
 mlxOptions.minP = 0.05
 mlxOptions.repetitionPenalty = 1.1
 mlxOptions.repetitionContextSize = 64
+mlxOptions.presencePenalty = 1.5
+mlxOptions.presenceContextSize = 64
 options[custom: MLXLanguageModel.self] = mlxOptions
 
 let response = try await session.respond(
@@ -1499,7 +1501,8 @@ By default, images are passed through without an explicit resize override
 You can also set `additionalContext` to provide extra JSON template variables
 for model-specific chat templates.
 
-The sampling fields (`topP`, `topK`, `minP`, `repetitionPenalty`, `repetitionContextSize`)
+The sampling fields (`topP`, `topK`, `minP`, `repetitionPenalty`, `repetitionContextSize`,
+`presencePenalty`, `presenceContextSize`)
 override the matching values from `GenerationOptions.sampling`.
 Leave them `nil` to inherit those values,
 or to use MLX's defaults when neither is set.

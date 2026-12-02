@@ -1143,6 +1143,8 @@ struct GeminiCustomOptionsTests {
             #expect(params.minP == 0)
             #expect(params.repetitionPenalty == Float(1.1))
             #expect(params.repetitionContextSize == 64)
+            #expect(params.presencePenalty == nil)
+            #expect(params.presenceContextSize == 20)
         }
 
         @Test(arguments: [false, true])
@@ -1175,7 +1177,9 @@ struct GeminiCustomOptionsTests {
                 topK: 0,
                 minP: 0.1,
                 repetitionPenalty: 1.0,
-                repetitionContextSize: 128
+                repetitionContextSize: 128,
+                presencePenalty: 1.5,
+                presenceContextSize: 64
             )
             let params = toStructuredGenerateParameters(options)
             #expect(params.temperature == Float(0.7))
@@ -1184,6 +1188,8 @@ struct GeminiCustomOptionsTests {
             #expect(params.minP == Float(0.1))
             #expect(params.repetitionPenalty == 1.0)
             #expect(params.repetitionContextSize == 128)
+            #expect(params.presencePenalty == Float(1.5))
+            #expect(params.presenceContextSize == 64)
         }
 
         @Test func codable() throws {

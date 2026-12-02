@@ -328,6 +328,16 @@ import Foundation
             /// Set this to `nil` to use `20` for regular generation or `64` for structured generation.
             public var repetitionContextSize: Int?
 
+            /// Additive penalty applied to tokens that appear in the recent context.
+            ///
+            /// Set this to `nil` or `0` to use no presence penalty.
+            public var presencePenalty: Float?
+
+            /// Number of recent tokens considered by the presence penalty.
+            ///
+            /// Set this to `nil` to use `20`.
+            public var presenceContextSize: Int?
+
             /// Creates MLX-specific generation options.
             ///
             /// - Parameters:
@@ -348,6 +358,8 @@ import Foundation
             ///     to neutralize the penalty explicitly.
             ///   - repetitionContextSize: Repetition-penalty token window. Defaults to `nil`
             ///     (`20` for regular generation or `64` for structured generation).
+            ///   - presencePenalty: Additive presence penalty. Defaults to `nil` (disabled).
+            ///   - presenceContextSize: Presence-penalty token window. Defaults to `nil` (`20`).
             public init(
                 kvCache: KVCache,
                 userInputProcessing: UserInputProcessing?,
@@ -356,7 +368,9 @@ import Foundation
                 topK: Int? = nil,
                 minP: Float? = nil,
                 repetitionPenalty: Float? = nil,
-                repetitionContextSize: Int? = nil
+                repetitionContextSize: Int? = nil,
+                presencePenalty: Float? = nil,
+                presenceContextSize: Int? = nil
             ) {
                 self.kvCache = kvCache
                 self.additionalContext = additionalContext
@@ -366,6 +380,8 @@ import Foundation
                 self.minP = minP
                 self.repetitionPenalty = repetitionPenalty
                 self.repetitionContextSize = repetitionContextSize
+                self.presencePenalty = presencePenalty
+                self.presenceContextSize = presenceContextSize
             }
 
             /// Default MLX generation options used when none are provided at runtime.
@@ -1641,6 +1657,8 @@ import Foundation
             minP: custom?.minP ?? 0.0,
             repetitionPenalty: custom?.repetitionPenalty,
             repetitionContextSize: custom?.repetitionContextSize ?? 20,
+            presencePenalty: custom?.presencePenalty,
+            presenceContextSize: custom?.presenceContextSize ?? 20,
             seed: derived.seed
         )
     }
@@ -1661,6 +1679,8 @@ import Foundation
             minP: custom?.minP ?? 0.0,
             repetitionPenalty: custom?.repetitionPenalty ?? 1.1,
             repetitionContextSize: custom?.repetitionContextSize ?? 64,
+            presencePenalty: custom?.presencePenalty,
+            presenceContextSize: custom?.presenceContextSize ?? 20,
             seed: derived.seed
         )
     }
