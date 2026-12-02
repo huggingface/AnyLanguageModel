@@ -443,21 +443,21 @@ import Testing
                 LlamaLanguageModel.makeSamplerChain(vocabularySize: llama_vocab_n_tokens(vocab), options: options)
             )
             defer { llama_sampler_free(sampler) }
-            var batch = llama_batch_init(Int32(promptTokens.count), 0, 1)
-            defer { llama_batch_free(batch) }
-            setBatch(&batch, tokens: promptTokens, startPosition: 0)
-            try #require(llama_decode(referenceContext, batch) == 0)
+            let batch = try #require(llama_batch_ext_init(referenceContext))
+            defer { llama_batch_ext_free(batch) }
+            try setBatch(batch, tokens: promptTokens, startPosition: 0)
+            try #require(llama_process(referenceContext, LLAMA_PROCESS_TYPE_DECODE, batch) == 0)
             var referencePieces: [String] = []
             var position = Int32(promptTokens.count)
             for _ in 0 ..< maxTokens {
-                let token = llama_sampler_sample(sampler, referenceContext, batch.n_tokens - 1)
+                let token = llama_sampler_sample(sampler, referenceContext, -1)
                 if llama_vocab_is_eog(vocab, token) { break }
                 if let piece = piece(token, vocab: vocab) {
                     referencePieces.append(piece)
                 }
-                setBatch(&batch, tokens: [token], startPosition: position)
+                try setBatch(batch, tokens: [token], startPosition: position)
                 position += 1
-                try #require(llama_decode(referenceContext, batch) == 0)
+                try #require(llama_process(referenceContext, LLAMA_PROCESS_TYPE_DECODE, batch) == 0)
             }
 
             #expect(!referencePieces.isEmpty)
@@ -499,16 +499,14 @@ import Testing
             return String(decoding: buffer.prefix(Int(count)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
         }
 
-        private func setBatch(_ batch: inout llama_batch, tokens: [llama_token], startPosition: Int32) {
-            batch.n_tokens = Int32(tokens.count)
-            for (index, token) in tokens.enumerated() {
-                batch.token[index] = token
-                batch.pos[index] = startPosition + Int32(index)
-                batch.n_seq_id[index] = 1
-                if let seqIDs = batch.seq_id, let seqID = seqIDs[index] {
-                    seqID[0] = 0
-                }
-                batch.logits[index] = index == tokens.count - 1 ? 1 : 0
+        private func setBatch(_ batch: OpaquePointer, tokens: [llama_token], startPosition: Int32) throws {
+            llama_batch_ext_clear(batch)
+            for (offset, token) in tokens.enumerated() {
+                let index = llama_batch_ext_add_token(batch, 0, token)
+                try #require(index >= 0)
+                var position = startPosition + Int32(offset)
+                try #require(llama_batch_ext_set_pos(batch, index, &position))
+                try #require(llama_batch_ext_set_output_logits(batch, index, offset == tokens.count - 1))
             }
         }
 
