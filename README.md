@@ -2061,6 +2061,15 @@ let response = try await session.respond(
 > [!TIP]
 > Gemini server tools are not available as client tools (`Tool`) for other models.
 
+## Apps Using AnyLanguageModel
+
+Shipping an app built on AnyLanguageModel?
+Open a pull request to add it here.
+
+- [Infinity Vaults](https://infinityvaults.com) -
+  Encrypted vault for iOS and iPadOS with an AI assistant
+  that runs on-device and connects to local and cloud providers
+
 ## Testing
 
 Run the test suite to verify everything works correctly:
