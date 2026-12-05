@@ -102,6 +102,11 @@ import Foundation
             }
         }
 
+        /// Stores a context that is already loaded for the key.
+        func insert(_ context: ModelContext, for key: String) {
+            cache.setObject(CachedModelState(.loaded(LoadedModelContext(context: context))), forKey: key as NSString)
+        }
+
         /// Removes a cached context for the key.
         func remove(for key: String) {
             cache.removeObject(forKey: key as NSString)
@@ -741,6 +746,13 @@ import Foundation
             GPUMemoryManager.shared.evictIfSafe()
         }
 
+        /// Makes `context` this model's loaded context, in place of the one it would load.
+        ///
+        /// Tests use this to run generation with a scripted model and tokenizer.
+        internal func insertIntoCache(_ context: ModelContext) {
+            modelCache.insert(context, for: directory?.absoluteString ?? modelId)
+        }
+
         /// Get or load model context with caching
         private func loadContext(modelId: String, hub: HubClient?, directory: URL?) async throws -> LoadedModelContext {
             let key = directory?.absoluteString ?? modelId
@@ -864,6 +876,16 @@ import Foundation
             )
         }
 
+        /// Trims the last `numTokens` tokens from a cache,
+        /// and returns whether it removed exactly that many.
+        ///
+        /// A cache can report that it's trimmable and still trim less,
+        /// as LFM2's convolution layers do past their rewind limit,
+        /// so the caller must not reuse the cache when this returns false.
+        private static func trimPromptCache(_ cache: [MLXLMCommon.KVCache], numTokens: Int) -> Bool {
+            MLXLMCommon.trimPromptCache(cache, numTokens: numTokens) == numTokens
+        }
+
         private func resolveCache(
             session: LanguageModelSession,
             lmInput: MLXLMCommon.LMInput,
@@ -889,13 +911,13 @@ import Foundation
                         canTrim: MLXLMCommon.canTrimPromptCache(entry.kvCache)
                     )
                 } ?? 0
-            if let existingEntry, cachedCount > 0 {
-                if cachedCount < existingEntry.prefillTokenCount {
-                    MLXLMCommon.trimPromptCache(
-                        existingEntry.kvCache,
-                        numTokens: existingEntry.prefillTokenCount - cachedCount
-                    )
-                }
+            // If the cache can't drop the tokens after the reused prefix, build a new one.
+            if let existingEntry, cachedCount > 0,
+                Self.trimPromptCache(
+                    existingEntry.kvCache,
+                    numTokens: existingEntry.prefillTokenCount - cachedCount
+                )
+            {
                 let partialText = Self.droppingCachedPrefix(of: lmInput.text, count: cachedCount)
                 return (
                     existingEntry.kvCache, MLXLMCommon.LMInput(text: partialText), fullTokens, cachedCount,
@@ -909,6 +931,22 @@ import Foundation
 
             let newCache = try context.model.newCache(parameters: generateParameters)
             return (newCache, lmInput, fullTokens, 0, nil)
+        }
+
+        /// Returns whether the prompt ends inside an open reasoning block,
+        /// as when DeepSeek-R1's chat template ends the prompt with `<think>`.
+        ///
+        /// The model then writes its thought without an opening delimiter,
+        /// so generation must start inside the block
+        /// for the thought to arrive as reasoning and not as text.
+        /// Pass the whole prompt: a cached prefix can hold part of the delimiter.
+        private static func promptEndsInsideReasoning(_ promptTokens: [Int32], context: ModelContext) -> Bool {
+            guard let config = context.configuration.reasoningConfig, !promptTokens.isEmpty else { return false }
+            return MLXLMCommon.ReasoningEventEmitter.promptEndsInsideReasoning(
+                promptTokens: promptTokens.map(Int.init),
+                config: config,
+                tokenizer: context.tokenizer
+            )
         }
 
         /// Starts generation, reusing the session's cache when it can.
@@ -950,7 +988,8 @@ import Foundation
                     modelConfiguration: context.configuration,
                     tokenizer: context.tokenizer,
                     iterator: iterator,
-                    toolCallPolicy: generateParameters.toolCallPolicy
+                    toolCallPolicy: generateParameters.toolCallPolicy,
+                    reasoningPrimedInside: Self.promptEndsInsideReasoning(resolved.fullTokens, context: context)
                 )
                 return (stream, task, resolved.cache, resolved.fullTokens, resolved.cachedTokenCount, state)
             }
@@ -987,12 +1026,9 @@ import Foundation
             // The next prompt encodes the response again through the chat template,
             // so keep only the prompt, or drop the entry if the cache can't be trimmed.
             let generatedCount = (cache.first?.offset ?? 0) - fullTokens.count
-            if generatedCount > 0 {
-                guard MLXLMCommon.canTrimPromptCache(cache) else {
-                    removeSessionCache(for: session)
-                    return
-                }
-                MLXLMCommon.trimPromptCache(cache, numTokens: generatedCount)
+            if generatedCount > 0, !Self.trimPromptCache(cache, numTokens: generatedCount) {
+                removeSessionCache(for: session)
+                return
             }
 
             let offset = cache.first?.offset ?? 0
@@ -1145,6 +1181,7 @@ import Foundation
                 let stream = resolved.stream
 
                 var chunks: [String] = []
+                var thinking = ""
                 var collectedToolCalls: [MLXLMCommon.ToolCall] = []
                 var rejectedToolCall: MLXLMCommon.RejectedToolCall?
 
@@ -1164,6 +1201,11 @@ import Foundation
                         collectedToolCalls.append(call)
                     case .rejectedToolCall(let rejection):
                         rejectedToolCall = rejectedToolCall ?? rejection
+                    case .reasoning(let text):
+                        thinking += text
+                    case .steering:
+                        // Only an MLX chat session emits steering events.
+                        break
                     }
                 }
                 // The stream ends early when the task is cancelled,
@@ -1190,10 +1232,19 @@ import Foundation
 
                 let assistantText = chunks.joined()
                 allTextChunks.append(assistantText)
+                let reasoning = thinking.isEmpty ? nil : Transcript.Reasoning.mlx(thinking)
 
                 // If there are tool calls, execute them and continue
                 if !collectedToolCalls.isEmpty {
                     try session.recordToolRound(toolRounds, completed: allEntries)
+                    if let reasoning {
+                        allEntries.append(.reasoning(reasoning))
+                        try await session.profileDidProduceEntries(
+                            [.reasoning(reasoning)],
+                            requestContext: requestContext,
+                            currentRoundEntries: allEntries
+                        )
+                    }
 
                     let (callsEntry, resolution) = try await resolveToolCalls(
                         collectedToolCalls,
@@ -1219,7 +1270,12 @@ import Foundation
                             for invocation in invocations {
                                 allEntries.append(.toolOutput(invocation.output))
                             }
-                            pendingChat += toolCallMessages(for: invocations, text: assistantText)
+                            pendingChat += toolCallMessages(
+                                for: invocations,
+                                text: assistantText,
+                                reasoning: thinking,
+                                reasoningConfig: context.configuration.reasoningConfig
+                            )
                             for prompt in try await pendingPrompts(in: session) {
                                 allEntries.append(.prompt(prompt))
                                 pendingChat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
@@ -1229,6 +1285,8 @@ import Foundation
                             continue
                         }
                     }
+                } else if let reasoning {
+                    allEntries.append(.reasoning(reasoning))
                 }
 
                 // No more tool calls, exit loop
@@ -1423,11 +1481,12 @@ import Foundation
                             let mlxStream = resolved.stream
 
                             let roundStartTextCount = accumulatedText.count
+                            var thinking = ""
                             var collectedToolCalls: [MLXLMCommon.ToolCall] = []
                             var rejectedToolCall: MLXLMCommon.RejectedToolCall?
 
                             for await item in mlxStream {
-                                if Task.isCancelled { break toolLoop }
+                                if Task.isCancelled { break }
 
                                 switch item {
                                 case .chunk(let text):
@@ -1437,6 +1496,11 @@ import Foundation
                                     collectedToolCalls.append(call)
                                 case .rejectedToolCall(let rejection):
                                     rejectedToolCall = rejectedToolCall ?? rejection
+                                case .reasoning(let text):
+                                    thinking += text
+                                case .steering:
+                                    // Only an MLX chat session emits steering events.
+                                    break
                                 case .info(let info):
                                     usage.add(
                                         LocalGenerationUsage(
@@ -1447,6 +1511,16 @@ import Foundation
                                     )
                                     yieldSnapshot()
                                 }
+                            }
+                            // As in `respond`, the stream ends early when the task is cancelled,
+                            // so the round is incomplete, and the cache may hold part of it.
+                            if Task.isCancelled {
+                                // Leaving the loop at the check above doesn't end the stream,
+                                // so generation would go on to its last token.
+                                resolved.task.cancel()
+                                await resolved.task.value
+                                removeSessionCache(for: session)
+                                throw CancellationError()
                             }
                             if let rejectedToolCall {
                                 removeSessionCache(for: session)
@@ -1461,9 +1535,25 @@ import Foundation
                                 session: session
                             )
 
-                            guard !collectedToolCalls.isEmpty else { break }
+                            let reasoning = thinking.isEmpty ? nil : Transcript.Reasoning.mlx(thinking)
+                            guard !collectedToolCalls.isEmpty else {
+                                // The final round's reasoning reaches the last snapshot.
+                                if let reasoning {
+                                    accumulatedEntries.append(.reasoning(reasoning))
+                                    yieldSnapshot()
+                                }
+                                break
+                            }
 
                             try session.recordToolRound(toolRounds, completed: accumulatedEntries)
+                            if let reasoning {
+                                accumulatedEntries.append(.reasoning(reasoning))
+                                try await session.profileDidProduceEntries(
+                                    [.reasoning(reasoning)],
+                                    requestContext: requestContext,
+                                    currentRoundEntries: accumulatedEntries
+                                )
+                            }
 
                             let (callsEntry, resolution) = try await resolveToolCalls(
                                 collectedToolCalls,
@@ -1486,7 +1576,9 @@ import Foundation
                                 }
                                 pendingChat += toolCallMessages(
                                     for: invocations,
-                                    text: String(accumulatedText.dropFirst(roundStartTextCount))
+                                    text: String(accumulatedText.dropFirst(roundStartTextCount)),
+                                    reasoning: thinking,
+                                    reasoningConfig: context.configuration.reasoningConfig
                                 )
                                 // As the transcript replays a prompt (`makeMLXChatMessage`).
                                 for prompt in try await pendingPrompts(in: session) {
@@ -1943,14 +2035,26 @@ import Foundation
     /// for each call, the assistant message that made it, then its result.
     /// The round's text goes with the first call.
     ///
+    /// The round's reasoning goes before that text, between the model's reasoning delimiters,
+    /// because `Chat.Message` can't carry it apart from the content,
+    /// and chat templates like Qwen3's read a thought from the text before the end delimiter.
+    ///
     /// Each call gets its own assistant message,
     /// because some chat templates, like Llama 3's,
     /// reject a message with more than one tool call.
     private func toolCallMessages(
         for invocations: [ToolInvocationResult],
-        text: String = ""
+        text: String = "",
+        reasoning: String = "",
+        reasoningConfig: ReasoningConfig? = nil
     ) -> [MLXLMCommon.Chat.Message] {
-        invocations.enumerated().flatMap { index, invocation -> [MLXLMCommon.Chat.Message] in
+        var content = text
+        // A labeled channel, like Gemma 4's, needs a label after its start delimiter,
+        // and Gemma 4's template doesn't read a thought from the content.
+        if !reasoning.isEmpty, let reasoningConfig, reasoningConfig.channel == nil {
+            content = reasoningConfig.startDelimiter + reasoning + reasoningConfig.endDelimiter + text
+        }
+        return invocations.enumerated().flatMap { index, invocation -> [MLXLMCommon.Chat.Message] in
             let call = invocation.call
             let arguments = try? JSONDecoder().decode(
                 [String: MLXLMCommon.JSONValue].self,
@@ -1961,7 +2065,7 @@ import Foundation
                 id: call.id
             )
             return [
-                .assistant(index == 0 ? text : "", toolCalls: [toolCall]),
+                .assistant(index == 0 ? content : "", toolCalls: [toolCall]),
                 .tool(toolOutputToJSON(invocation.output), id: call.id, name: call.toolName),
             ]
         }
@@ -2265,6 +2369,13 @@ import Foundation
             return sampledToken.item(Int.self)
         }
     }
+    private extension Transcript.Reasoning {
+        /// The model's reasoning, as it streamed, with its delimiters already removed.
+        static func mlx(_ thinking: String) -> Self {
+            .init(origin: .mlx, segments: [.text(.init(content: thinking))])
+        }
+    }
+
     extension AnyLanguageModel.JSONValue {
         /// Recursively converts a `JSONValue` to its primitive Swift equivalent.
         func toSendable() -> any Sendable {
