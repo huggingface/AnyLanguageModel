@@ -1481,7 +1481,7 @@ import Foundation
                             var rejectedToolCall: MLXLMCommon.RejectedToolCall?
 
                             for await item in mlxStream {
-                                if Task.isCancelled { break toolLoop }
+                                if Task.isCancelled { break }
 
                                 switch item {
                                 case .chunk(let text):
@@ -1506,6 +1506,13 @@ import Foundation
                                     )
                                     yieldSnapshot()
                                 }
+                            }
+                            // As in `respond`, the stream ends early when the task is cancelled,
+                            // so the round is incomplete, and the cache may hold part of it.
+                            if Task.isCancelled {
+                                await resolved.task.value
+                                removeSessionCache(for: session)
+                                throw CancellationError()
                             }
                             if let rejectedToolCall {
                                 removeSessionCache(for: session)
