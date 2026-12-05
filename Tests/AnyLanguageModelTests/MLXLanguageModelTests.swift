@@ -203,7 +203,10 @@ import Testing
             #expect(fresh.usage == final.usage)
             #expect(snapshots.count >= 2)
             #expect(snapshots.dropLast().last?.rawContent == final.rawContent)
-            #expect(snapshots.dropLast().last?.usage == .zero)
+            // The usage arrives with the last token, and the final round's reasoning after it.
+            // Qwen3 reasons through all 8 tokens, so its last two snapshots both have the usage.
+            let reasoned = final.transcriptEntries.contains { if case .reasoning = $0 { true } else { false } }
+            #expect(snapshots.dropLast().last?.usage == (reasoned ? final.usage : .zero))
         }
 
         @Test func sessionCacheReuseMatchesFreshSession() async throws {
@@ -835,6 +838,46 @@ import Testing
 
             let results = messages.filter { $0["role"] as? String == "tool" }.map { $0["content"] as? String }
             #expect(results == ["before\n<image>\nafter", "<image>"])
+        }
+    }
+
+    // These tests run a scripted model (`makeScriptedMLXModel`), so they download nothing,
+    // but they stay gated like the suite above: creating an `MLXArray` loads the Metal library.
+    @Suite("MLXLanguageModel scripted generation", .enabled(if: shouldRunMLXTests), .serialized)
+    struct MLXScriptedGenerationTests {
+        let options = GenerationOptions(sampling: .greedy)
+
+        @Test(arguments: [false, true])
+        func reasoningOnlyResponseKeepsItsReasoning(_ streaming: Bool) async throws {
+            let (model, _) = makeScriptedMLXModel(outputs: ["<think>thought</think>"])
+            let callbacks = Locked(0)
+            let session = LanguageModelSession(
+                profile: LanguageModelSession.Profile {}
+                    .model(model)
+                    .onReasoning { _ in callbacks.withLock { $0 += 1 } }
+            )
+            let entries: ArraySlice<Transcript.Entry>
+            if streaming {
+                var final: LanguageModelSession.ResponseStream<String>.Snapshot?
+                for try await snapshot in session.streamResponse(to: "Think.", options: options) {
+                    final = snapshot
+                }
+                entries = try #require(final).transcriptEntries
+            } else {
+                entries = try await session.respond(to: "Think.", options: options).transcriptEntries
+            }
+            #expect(mlxReasoning(in: entries) == ["thought"])
+            #expect(callbacks.withLock { $0 } == 1)
+            await model.removeFromCache()
+        }
+
+        private func mlxReasoning(in entries: ArraySlice<Transcript.Entry>) -> [String] {
+            entries.compactMap { entry in
+                guard case .reasoning(let reasoning) = entry, reasoning.origin == .mlx else { return nil }
+                return reasoning.segments.map { segment in
+                    if case .text(let text) = segment { text.content } else { "" }
+                }.joined()
+            }
         }
     }
 #endif  // MLX

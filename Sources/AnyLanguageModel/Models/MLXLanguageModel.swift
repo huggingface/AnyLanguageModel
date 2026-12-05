@@ -102,6 +102,11 @@ import Foundation
             }
         }
 
+        /// Stores a context that is already loaded for the key.
+        func insert(_ context: ModelContext, for key: String) {
+            cache.setObject(CachedModelState(.loaded(LoadedModelContext(context: context))), forKey: key as NSString)
+        }
+
         /// Removes a cached context for the key.
         func remove(for key: String) {
             cache.removeObject(forKey: key as NSString)
@@ -739,6 +744,13 @@ import Foundation
             await modelCache.removeAllAndCancel()
             sessionKVCache.removeAll()
             GPUMemoryManager.shared.evictIfSafe()
+        }
+
+        /// Makes `context` this model's loaded context, in place of the one it would load.
+        ///
+        /// Tests use this to run generation with a scripted model and tokenizer.
+        internal func insertIntoCache(_ context: ModelContext) {
+            modelCache.insert(context, for: directory?.absoluteString ?? modelId)
         }
 
         /// Get or load model context with caching
