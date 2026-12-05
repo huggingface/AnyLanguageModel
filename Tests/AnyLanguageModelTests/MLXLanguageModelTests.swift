@@ -46,6 +46,17 @@ import Testing
         // would keep generating. Bound every response so that one can't stall the suite.
         let boundedOptions = GenerationOptions(maximumResponseTokens: 512)
 
+        /// Turns off Qwen3's thinking through its chat template.
+        /// A thought goes to a reasoning entry and not to the response content,
+        /// so a small token limit can end before the model writes an answer.
+        private func withoutThinking(_ options: GenerationOptions) -> GenerationOptions {
+            var options = options
+            var custom = MLXLanguageModel.CustomGenerationOptions.default
+            custom.additionalContext = ["enable_thinking": .bool(false)]
+            options[custom: MLXLanguageModel.self] = custom
+            return options
+        }
+
         @Test func availabilityBecomesAvailableAfterSuccessfulLoad() async throws {
             await model.removeFromCache()
 
@@ -133,7 +144,7 @@ import Testing
         }
 
         @Test func prewarmedCacheIsReused() async throws {
-            let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 16)
+            let options = withoutThinking(GenerationOptions(sampling: .greedy, maximumResponseTokens: 16))
             let session = LanguageModelSession(
                 model: model,
                 instructions: "You are a terse assistant. Answer in one short sentence."
@@ -369,9 +380,11 @@ import Testing
         @Test func withGenerationOptions() async throws {
             let session = LanguageModelSession(model: model)
 
-            let options = GenerationOptions(
-                temperature: 0.7,
-                maximumResponseTokens: 32
+            let options = withoutThinking(
+                GenerationOptions(
+                    temperature: 0.7,
+                    maximumResponseTokens: 32
+                )
             )
 
             let response = try await session.respond(
@@ -705,6 +718,8 @@ import Testing
                 "user_name": JSONValue.string("Alice"),
                 "turn_count": JSONValue.int(3),
                 "verbose": JSONValue.bool(true),
+                // Qwen3's template reads this variable, so the answer shows that the context arrived.
+                "enable_thinking": JSONValue.bool(false),
             ]
             options[custom: MLXLanguageModel.self] = custom
 
