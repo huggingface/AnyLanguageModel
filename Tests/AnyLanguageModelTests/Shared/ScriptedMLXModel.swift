@@ -40,8 +40,7 @@
     /// Each generation pass writes the next output, then ends its turn.
     /// The template renders each message as its role, a newline, and its content,
     /// and ends the prompt with `generationPrompt`.
-    /// It renders an assistant message's `reasoning_content` in `<think>` tags, as Qwen3's does,
-    /// and doesn't render tools.
+    /// It renders a tool call as its name in `<tool_call>` tags, and doesn't render tools.
     ///
     /// - Parameters:
     ///   - rewindLimit: When set, the cache has a convolution layer like LFM2's,
@@ -88,9 +87,6 @@
             for message in DefaultMessageGenerator().generate(from: input) {
                 let role = message["role"] as? String ?? ""
                 var rendered = "\(role):\n"
-                if role == "assistant", let reasoning = message["reasoning_content"] as? String {
-                    rendered += "<think>\(reasoning)</think>"
-                }
                 rendered += message["content"] as? String ?? ""
                 for call in message["tool_calls"] as? [[String: any Sendable]] ?? [] {
                     let function = call["function"] as? [String: any Sendable] ?? [:]

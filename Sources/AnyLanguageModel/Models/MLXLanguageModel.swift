@@ -1270,7 +1270,12 @@ import Foundation
                             for invocation in invocations {
                                 allEntries.append(.toolOutput(invocation.output))
                             }
-                            pendingChat += toolCallMessages(for: invocations, text: assistantText)
+                            pendingChat += toolCallMessages(
+                                for: invocations,
+                                text: assistantText,
+                                reasoning: thinking,
+                                reasoningConfig: context.configuration.reasoningConfig
+                            )
                             for prompt in try await pendingPrompts(in: session) {
                                 allEntries.append(.prompt(prompt))
                                 pendingChat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
@@ -1571,7 +1576,9 @@ import Foundation
                                 }
                                 pendingChat += toolCallMessages(
                                     for: invocations,
-                                    text: String(accumulatedText.dropFirst(roundStartTextCount))
+                                    text: String(accumulatedText.dropFirst(roundStartTextCount)),
+                                    reasoning: thinking,
+                                    reasoningConfig: context.configuration.reasoningConfig
                                 )
                                 // As the transcript replays a prompt (`makeMLXChatMessage`).
                                 for prompt in try await pendingPrompts(in: session) {
@@ -2028,14 +2035,26 @@ import Foundation
     /// for each call, the assistant message that made it, then its result.
     /// The round's text goes with the first call.
     ///
+    /// The round's reasoning goes before that text, between the model's reasoning delimiters,
+    /// because `Chat.Message` can't carry it apart from the content,
+    /// and chat templates like Qwen3's read a thought from the text before the end delimiter.
+    ///
     /// Each call gets its own assistant message,
     /// because some chat templates, like Llama 3's,
     /// reject a message with more than one tool call.
     private func toolCallMessages(
         for invocations: [ToolInvocationResult],
-        text: String = ""
+        text: String = "",
+        reasoning: String = "",
+        reasoningConfig: ReasoningConfig? = nil
     ) -> [MLXLMCommon.Chat.Message] {
-        invocations.enumerated().flatMap { index, invocation -> [MLXLMCommon.Chat.Message] in
+        var content = text
+        // A labeled channel, like Gemma 4's, needs a label after its start delimiter,
+        // and Gemma 4's template doesn't read a thought from the content.
+        if !reasoning.isEmpty, let reasoningConfig, reasoningConfig.channel == nil {
+            content = reasoningConfig.startDelimiter + reasoning + reasoningConfig.endDelimiter + text
+        }
+        return invocations.enumerated().flatMap { index, invocation -> [MLXLMCommon.Chat.Message] in
             let call = invocation.call
             let arguments = try? JSONDecoder().decode(
                 [String: MLXLMCommon.JSONValue].self,
@@ -2046,7 +2065,7 @@ import Foundation
                 id: call.id
             )
             return [
-                .assistant(index == 0 ? text : "", toolCalls: [toolCall]),
+                .assistant(index == 0 ? content : "", toolCalls: [toolCall]),
                 .tool(toolOutputToJSON(invocation.output), id: call.id, name: call.toolName),
             ]
         }

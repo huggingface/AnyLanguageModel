@@ -925,6 +925,45 @@ import Testing
             await model.removeFromCache()
         }
 
+        // Qwen3's template renders the thought of a tool round's assistant message
+        // when it reads the thought from the text before `</think>`.
+        @Test(arguments: [false, true])
+        func toolRoundReasoningIsSentBackInTheContent(_ streaming: Bool) async throws {
+            let (model, log) = makeScriptedMLXModel(outputs: [
+                #"<think>thought</think><tool_call>{"name": "getWeather", "arguments": {"city": "Paris"}}</tool_call>"#,
+                "answer",
+            ])
+            let session = LanguageModelSession(model: model, tools: [WeatherTool()])
+            let response = try await respond(session, to: "Weather in Paris?", streaming: streaming)
+            #expect(response.content == "answer")
+            #expect(mlxReasoning(in: response.transcriptEntries) == ["thought"])
+            let prompts = log.promptTexts
+            try #require(prompts.count == 2)
+            #expect(prompts[1].contains("assistant:\n<think>thought</think><tool_call>getWeather</tool_call>"))
+            await model.removeFromCache()
+        }
+
+        // Gemma 4's labeled channels need a label, and its template doesn't read a thought from the content.
+        @Test(arguments: [false, true])
+        func toolRoundReasoningInALabeledChannelStaysOutOfTheContent(_ streaming: Bool) async throws {
+            let (model, log) = makeScriptedMLXModel(
+                outputs: [
+                    #"<|channel>thought\#nthought<channel|><tool_call>{"name": "getWeather", "arguments": {"city": "Paris"}}</tool_call>"#,
+                    "answer",
+                ],
+                reasoning: .gemma4
+            )
+            let session = LanguageModelSession(model: model, tools: [WeatherTool()])
+            let response = try await respond(session, to: "Weather in Paris?", streaming: streaming)
+            #expect(response.content == "answer")
+            #expect(mlxReasoning(in: response.transcriptEntries) == ["thought"])
+            let prompts = log.promptTexts
+            try #require(prompts.count == 2)
+            #expect(prompts[1].contains("assistant:\n<tool_call>getWeather</tool_call>"))
+            #expect(!prompts[1].contains("thought"))
+            await model.removeFromCache()
+        }
+
         private func respond(
             _ session: LanguageModelSession,
             to prompt: String,
