@@ -923,6 +923,22 @@ import Foundation
             return (newCache, lmInput, fullTokens, 0, nil)
         }
 
+        /// Returns whether the prompt ends inside an open reasoning block,
+        /// as when DeepSeek-R1's chat template ends the prompt with `<think>`.
+        ///
+        /// The model then writes its thought without an opening delimiter,
+        /// so generation must start inside the block
+        /// for the thought to arrive as reasoning and not as text.
+        /// Pass the whole prompt: a cached prefix can hold part of the delimiter.
+        private static func promptEndsInsideReasoning(_ promptTokens: [Int32], context: ModelContext) -> Bool {
+            guard let config = context.configuration.reasoningConfig, !promptTokens.isEmpty else { return false }
+            return MLXLMCommon.ReasoningEventEmitter.promptEndsInsideReasoning(
+                promptTokens: promptTokens.map(Int.init),
+                config: config,
+                tokenizer: context.tokenizer
+            )
+        }
+
         /// Starts generation, reusing the session's cache when it can.
         ///
         /// Some models, such as Qwen3-VL, need model state along with a reused cache.
@@ -962,7 +978,8 @@ import Foundation
                     modelConfiguration: context.configuration,
                     tokenizer: context.tokenizer,
                     iterator: iterator,
-                    toolCallPolicy: generateParameters.toolCallPolicy
+                    toolCallPolicy: generateParameters.toolCallPolicy,
+                    reasoningPrimedInside: Self.promptEndsInsideReasoning(resolved.fullTokens, context: context)
                 )
                 return (stream, task, resolved.cache, resolved.fullTokens, resolved.cachedTokenCount, state)
             }

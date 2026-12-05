@@ -871,6 +871,48 @@ import Testing
             await model.removeFromCache()
         }
 
+        // DeepSeek-R1's template ends the prompt with `<think>`,
+        // so the model's thought has no opening delimiter.
+        @Test(arguments: [false, true])
+        func thoughtAfterAPrefilledDelimiterIsReasoning(_ streaming: Bool) async throws {
+            let (model, _) = makeScriptedMLXModel(
+                outputs: ["thought</think>answer"],
+                generationPrompt: "assistant:\n<think>",
+                reasoning: .alwaysOnThinking
+            )
+            let response = try await respond(LanguageModelSession(model: model), to: "Hi.", streaming: streaming)
+            #expect(response.content == "answer")
+            #expect(mlxReasoning(in: response.transcriptEntries) == ["thought"])
+            await model.removeFromCache()
+        }
+
+        @Test(arguments: [false, true])
+        func thoughtAfterAPrefilledDelimiterIsReasoningWithACachedPrompt(_ streaming: Bool) async throws {
+            let (model, _) = makeScriptedMLXModel(
+                outputs: ["thought</think>answer", "second thought</think>second answer"],
+                generationPrompt: "assistant:\n<think>",
+                reasoning: .alwaysOnThinking
+            )
+            let session = LanguageModelSession(model: model)
+            _ = try await respond(session, to: "Hi.", streaming: streaming)
+            let response = try await respond(session, to: "Again.", streaming: streaming)
+            #expect(response.usage.input.cachedTokenCount > 0)
+            #expect(response.content == "second answer")
+            #expect(mlxReasoning(in: response.transcriptEntries) == ["second thought"])
+            await model.removeFromCache()
+        }
+
+        private func respond(
+            _ session: LanguageModelSession,
+            to prompt: String,
+            streaming: Bool
+        ) async throws -> LanguageModelSession.Response<String> {
+            if streaming {
+                return try await session.streamResponse(to: prompt, options: options).collect()
+            }
+            return try await session.respond(to: prompt, options: options)
+        }
+
         private func mlxReasoning(in entries: ArraySlice<Transcript.Entry>) -> [String] {
             entries.compactMap { entry in
                 guard case .reasoning(let reasoning) = entry, reasoning.origin == .mlx else { return nil }
