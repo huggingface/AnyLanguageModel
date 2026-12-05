@@ -42,10 +42,15 @@
     /// and ends the prompt with `generationPrompt`.
     /// It renders an assistant message's `reasoning_content` in `<think>` tags, as Qwen3's does,
     /// and doesn't render tools.
+    ///
+    /// - Parameters:
+    ///   - rewindLimit: When set, the cache has a convolution layer like LFM2's,
+    ///     which can rewind no more than this many tokens.
     func makeScriptedMLXModel(
         outputs: [String],
         generationPrompt: String = "assistant:\n",
-        reasoning: ReasoningConfig = QwenReasoningProtocol.qwen3
+        reasoning: ReasoningConfig = QwenReasoningProtocol.qwen3,
+        rewindLimit: Int? = nil
     ) -> (model: MLXLanguageModel, log: ScriptedMLXLog) {
         let log = ScriptedMLXLog()
         let context = ModelContext(
@@ -57,6 +62,7 @@
             ),
             model: ScriptedModel(
                 outputs: outputs.map { scriptedTokens($0) + [ScriptedTokenizer.endOfTurn] },
+                rewindLimit: rewindLimit,
                 log: log
             ),
             processor: ScriptedTemplate(generationPrompt: generationPrompt, log: log),
@@ -133,18 +139,21 @@
     /// Writes one scripted output for each generation pass.
     private final class ScriptedModel: Module, MLXLMCommon.LanguageModel {
         let outputs: [[Int]]
+        let rewindLimit: Int?
         let log: ScriptedMLXLog
         private var pass = -1
         private var index = 0
 
-        init(outputs: [[Int]], log: ScriptedMLXLog) {
+        init(outputs: [[Int]], rewindLimit: Int?, log: ScriptedMLXLog) {
             self.outputs = outputs
+            self.rewindLimit = rewindLimit
             self.log = log
             super.init()
         }
 
         func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
-            [KVCacheSimple()]
+            guard let rewindLimit else { return [KVCacheSimple()] }
+            return [KVCacheSimple(), RewindableConvolutionCache(stateLength: 1, rollbackCapacity: rewindLimit)]
         }
 
         func prepare(
@@ -163,9 +172,14 @@
 
         func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
             let length = inputs.size
-            if let cache = cache?.first {
-                let entries = MLXArray.zeros([1, 1, length, 1])
-                _ = cache.update(keys: entries, values: entries)
+            for layer in cache ?? [] {
+                if let convolution = layer as? RewindableConvolutionCache {
+                    let state = MLXArray.zeros([1, 1, 1])
+                    convolution.record(input: MLXArray.zeros([1, length, 1]), initialState: state, currentState: state)
+                } else {
+                    let entries = MLXArray.zeros([1, 1, length, 1])
+                    _ = layer.update(keys: entries, values: entries)
+                }
             }
             let output = outputs[min(pass, outputs.count - 1)]
             let token = output[min(index, output.count - 1)]

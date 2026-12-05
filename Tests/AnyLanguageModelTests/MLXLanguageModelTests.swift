@@ -902,6 +902,29 @@ import Testing
             await model.removeFromCache()
         }
 
+        // LFM2's convolution layers rewind at most 64 tokens.
+        // The prompt ends with text that the next prompt doesn't repeat,
+        // so reusing the cache for the next prompt means rewinding past that text.
+        @Test(arguments: [10, 80])
+        func cacheThatCantRewindFarEnoughIsRebuilt(rewind: Int) async throws {
+            let (model, log) = makeScriptedMLXModel(
+                outputs: ["ok"],
+                generationPrompt: "assistant:\n" + String(repeating: ".", count: rewind),
+                rewindLimit: 64
+            )
+            let session = LanguageModelSession(model: model)
+            _ = try await session.respond(to: "Hi.", options: options)
+            let second = try await session.respond(to: "Again.", options: options)
+            // Each pass evaluates the prompt that follows the tokens in its cache.
+            #expect(log.passes.map { $0.cachedTokenCount + $0.inputTokenCount } == log.prompts.map(\.count))
+            if rewind <= 64 {
+                #expect(second.usage.input.cachedTokenCount > 0)
+            } else {
+                #expect(second.usage.input.cachedTokenCount == 0)
+            }
+            await model.removeFromCache()
+        }
+
         private func respond(
             _ session: LanguageModelSession,
             to prompt: String,

@@ -876,6 +876,16 @@ import Foundation
             )
         }
 
+        /// Trims the last `numTokens` tokens from a cache,
+        /// and returns whether it removed exactly that many.
+        ///
+        /// A cache can report that it's trimmable and still trim less,
+        /// as LFM2's convolution layers do past their rewind limit,
+        /// so the caller must not reuse the cache when this returns false.
+        private static func trimPromptCache(_ cache: [MLXLMCommon.KVCache], numTokens: Int) -> Bool {
+            MLXLMCommon.trimPromptCache(cache, numTokens: numTokens) == numTokens
+        }
+
         private func resolveCache(
             session: LanguageModelSession,
             lmInput: MLXLMCommon.LMInput,
@@ -901,13 +911,13 @@ import Foundation
                         canTrim: MLXLMCommon.canTrimPromptCache(entry.kvCache)
                     )
                 } ?? 0
-            if let existingEntry, cachedCount > 0 {
-                if cachedCount < existingEntry.prefillTokenCount {
-                    MLXLMCommon.trimPromptCache(
-                        existingEntry.kvCache,
-                        numTokens: existingEntry.prefillTokenCount - cachedCount
-                    )
-                }
+            // If the cache can't drop the tokens after the reused prefix, build a new one.
+            if let existingEntry, cachedCount > 0,
+                Self.trimPromptCache(
+                    existingEntry.kvCache,
+                    numTokens: existingEntry.prefillTokenCount - cachedCount
+                )
+            {
                 let partialText = Self.droppingCachedPrefix(of: lmInput.text, count: cachedCount)
                 return (
                     existingEntry.kvCache, MLXLMCommon.LMInput(text: partialText), fullTokens, cachedCount,
@@ -1016,12 +1026,9 @@ import Foundation
             // The next prompt encodes the response again through the chat template,
             // so keep only the prompt, or drop the entry if the cache can't be trimmed.
             let generatedCount = (cache.first?.offset ?? 0) - fullTokens.count
-            if generatedCount > 0 {
-                guard MLXLMCommon.canTrimPromptCache(cache) else {
-                    removeSessionCache(for: session)
-                    return
-                }
-                MLXLMCommon.trimPromptCache(cache, numTokens: generatedCount)
+            if generatedCount > 0, !Self.trimPromptCache(cache, numTokens: generatedCount) {
+                removeSessionCache(for: session)
+                return
             }
 
             let offset = cache.first?.offset ?? 0
