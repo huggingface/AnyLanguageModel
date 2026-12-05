@@ -1510,6 +1510,9 @@ import Foundation
                             // As in `respond`, the stream ends early when the task is cancelled,
                             // so the round is incomplete, and the cache may hold part of it.
                             if Task.isCancelled {
+                                // Leaving the loop at the check above doesn't end the stream,
+                                // so generation would go on to its last token.
+                                resolved.task.cancel()
                                 await resolved.task.value
                                 removeSessionCache(for: session)
                                 throw CancellationError()
