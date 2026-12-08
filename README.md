@@ -155,7 +155,7 @@ dependencies: [
 >         traits: ["CoreML", "MLX", "Llama"]
 >     ),
 >     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.0.0"),           // CoreML
->     .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.32.3")), // MLX
+>     .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.33.0")), // MLX
 >     .package(url: "https://github.com/mattt/llama.swift", .upToNextMajor(from: "3.0.0")),        // Llama
 > ]
 > ```
@@ -876,6 +876,10 @@ and when a session replays its transcript:
   or `reasoning` and `reasoning_details` (OpenRouter and Vercel AI Gateway).
   Hosts that serve Chat Completions don't agree on these fields,
   so an entry goes back only in requests to the host that wrote it.
+
+`MLXLanguageModel` populates these entries too, but doesn't replay them from the transcript.
+During a response's tool rounds,
+it sends each thought back to models that mark it with tags in their text, such as Qwen3's `<think>`.
 
 For example, with Anthropic:
 
