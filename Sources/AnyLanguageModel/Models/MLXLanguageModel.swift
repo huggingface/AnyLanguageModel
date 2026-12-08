@@ -494,13 +494,24 @@ import Foundation
             private let lock = NSLock()
             private var buckets: [ObjectIdentifier: SessionBucket] = [:]
 
-            func entry(
+            /// Removes and returns the entry, so that no other request can use it.
+            func take(
                 for session: LanguageModelSession,
                 modelKey: String
             ) -> SessionCacheEntry? {
                 lock.withLock {
                     reapDeadSessionsLocked()
-                    return buckets[ObjectIdentifier(session)]?.modelEntries[modelKey]
+                    let id = ObjectIdentifier(session)
+                    guard var bucket = buckets[id] else {
+                        return nil
+                    }
+                    let entry = bucket.modelEntries.removeValue(forKey: modelKey)
+                    if bucket.modelEntries.isEmpty {
+                        buckets[id] = nil
+                    } else {
+                        buckets[id] = bucket
+                    }
+                    return entry
                 }
             }
 
@@ -520,25 +531,6 @@ import Foundation
                         )
                     bucket.modelEntries[modelKey] = entry
                     buckets[id] = bucket
-                }
-            }
-
-            func removeEntry(
-                for session: LanguageModelSession,
-                modelKey: String
-            ) {
-                lock.withLock {
-                    reapDeadSessionsLocked()
-                    let id = ObjectIdentifier(session)
-                    guard var bucket = buckets[id] else {
-                        return
-                    }
-                    bucket.modelEntries[modelKey] = nil
-                    if bucket.modelEntries.isEmpty {
-                        buckets[id] = nil
-                    } else {
-                        buckets[id] = bucket
-                    }
                 }
             }
 
@@ -789,16 +781,12 @@ import Foundation
             Self.sessionKey(model: self)
         }
 
-        private func getSessionCache(for session: LanguageModelSession) -> SessionCacheEntry? {
-            Self.sessionKVCache.entry(for: session, modelKey: modelSessionCacheKey())
+        private func takeSessionCache(for session: LanguageModelSession) -> SessionCacheEntry? {
+            Self.sessionKVCache.take(for: session, modelKey: modelSessionCacheKey())
         }
 
         private func setSessionCache(_ entry: SessionCacheEntry, for session: LanguageModelSession) {
             Self.sessionKVCache.set(entry, for: session, modelKey: modelSessionCacheKey())
-        }
-
-        private func removeSessionCache(for session: LanguageModelSession) {
-            Self.sessionKVCache.removeEntry(for: session, modelKey: modelSessionCacheKey())
         }
 
         private static func removeSessionCaches(forModelKey modelKey: String) {
@@ -841,8 +829,7 @@ import Foundation
         /// leaving at least one current token to evaluate.
         /// Reusing less than the whole cache requires trimming it, so `canTrim` must be true.
         ///
-        /// A cache whose offset no longer matches the stored prefix was changed
-        /// by a request that ended before storing it, such as a cancelled stream.
+        /// A cache whose offset doesn't match the stored prefix can't be reused.
         internal static func reusablePrefixTokenCount(
             prefixTokens: [Int32],
             prefillTokenCount: Int,
@@ -886,6 +873,13 @@ import Foundation
             MLXLMCommon.trimPromptCache(cache, numTokens: numTokens) == numTokens
         }
 
+        /// Returns the cache for a request, with the part of the prompt that the cache doesn't hold.
+        ///
+        /// This takes the session's cache out of the store,
+        /// and only a request that completes puts its cache back.
+        /// A cancelled stream lets go of the session while its generation is still stopping,
+        /// so the next request must not share the cache that the generation writes to,
+        /// and the stream must not remove the cache that the next request stores.
         private func resolveCache(
             session: LanguageModelSession,
             lmInput: MLXLMCommon.LMInput,
@@ -897,7 +891,7 @@ import Foundation
         ) {
             let signature = cacheSignature(from: generateParameters)
             let fullTokens = tokens(from: lmInput)
-            let existingEntry = getSessionCache(for: session)
+            let existingEntry = takeSessionCache(for: session)
 
             let cachedCount =
                 existingEntry.map { entry in
@@ -925,10 +919,6 @@ import Foundation
                 )
             }
 
-            if existingEntry != nil {
-                removeSessionCache(for: session)
-            }
-
             let newCache = try context.model.newCache(parameters: generateParameters)
             return (newCache, lmInput, fullTokens, 0, nil)
         }
@@ -954,7 +944,7 @@ import Foundation
         /// Some models, such as Qwen3-VL, need model state along with a reused cache.
         /// The session cache keeps the state from the request that filled it.
         /// If a model still throws `ContinuationStateError`,
-        /// drop the session cache and start from an empty one.
+        /// start again from an empty cache.
         private func startGeneration(
             session: LanguageModelSession,
             lmInput: MLXLMCommon.LMInput,
@@ -1003,7 +993,6 @@ import Foundation
             do {
                 return try start(resolved)
             } catch is MLXLMCommon.ContinuationStateError where resolved.cachedTokenCount > 0 {
-                removeSessionCache(for: session)
                 return try start(
                     resolveCache(
                         session: session,
@@ -1024,17 +1013,15 @@ import Foundation
         ) {
             // After generation, the cache also holds the response tokens.
             // The next prompt encodes the response again through the chat template,
-            // so keep only the prompt, or drop the entry if the cache can't be trimmed.
+            // so keep only the prompt, or store nothing if the cache can't be trimmed.
             let generatedCount = (cache.first?.offset ?? 0) - fullTokens.count
             if generatedCount > 0, !Self.trimPromptCache(cache, numTokens: generatedCount) {
-                removeSessionCache(for: session)
                 return
             }
 
             let offset = cache.first?.offset ?? 0
             let prefillCount = max(0, min(offset, fullTokens.count))
             guard prefillCount > 0 else {
-                removeSessionCache(for: session)
                 return
             }
 
@@ -1212,14 +1199,12 @@ import Foundation
                 // so the text is incomplete and stays out of the transcript.
                 // Generation goes on for a moment after the stream ends,
                 // so wait until it stops using the model and cache.
-                // The cache may hold part of the response, so it isn't kept.
+                // The cache may hold part of the response, so it isn't stored.
                 if Task.isCancelled {
                     await resolved.task.value
-                    removeSessionCache(for: session)
                     throw CancellationError()
                 }
                 if let rejectedToolCall {
-                    removeSessionCache(for: session)
                     throw MLXLMCommon.RejectedToolCallError(rejectedToolCall)
                 }
                 storeSessionCache(
@@ -1472,6 +1457,9 @@ import Foundation
                                 additionalContext: additionalContext
                             )
                             let lmInput = try await context.processor.prepare(input: userInput)
+                            // After cancellation, such as while a tool ran,
+                            // the session's cache belongs to the next request.
+                            try Task.checkCancellation()
                             let resolved = try startGeneration(
                                 session: session,
                                 lmInput: lmInput,
@@ -1519,11 +1507,9 @@ import Foundation
                                 // so generation would go on to its last token.
                                 resolved.task.cancel()
                                 await resolved.task.value
-                                removeSessionCache(for: session)
                                 throw CancellationError()
                             }
                             if let rejectedToolCall {
-                                removeSessionCache(for: session)
                                 throw MLXLMCommon.RejectedToolCallError(rejectedToolCall)
                             }
 
@@ -1599,6 +1585,9 @@ import Foundation
                     }
                 }
                 continuation.onTermination = { _ in
+                    // Cancel before another request can start on the session,
+                    // so that the task doesn't store its cache over the request's.
+                    task.cancel()
                     didEndScope.withLock { done in
                         if !done {
                             GPUMemoryManager.shared.markIdle(scope: generationScope)
@@ -1611,7 +1600,6 @@ import Foundation
                             done = true
                         }
                     }
-                    task.cancel()
                 }
             }
 

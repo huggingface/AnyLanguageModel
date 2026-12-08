@@ -35,6 +35,28 @@
         }
     }
 
+    /// Stops a scripted MLX model in the middle of its first generation pass.
+    ///
+    /// Pass it to `makeScriptedMLXModel`.
+    /// The tokens that came before the pause reach the response.
+    final class ScriptedMLXPause: Sendable {
+        private let semaphore = DispatchSemaphore(value: 0)
+        private let (reached, reachedContinuation) = AsyncStream<Void>.makeStream()
+
+        /// Waits until the model pauses.
+        func waitUntilReached() async {
+            for await _ in reached { break }
+        }
+
+        /// Lets the model go on.
+        func resume() { semaphore.signal() }
+
+        fileprivate func pause() {
+            reachedContinuation.yield()
+            semaphore.wait()
+        }
+    }
+
     /// Returns an `MLXLanguageModel` that runs a scripted model, needing no download.
     ///
     /// Each generation pass writes the next output, then ends its turn.
@@ -45,11 +67,18 @@
     /// - Parameters:
     ///   - rewindLimit: When set, the cache has a convolution layer like LFM2's,
     ///     which can rewind no more than this many tokens.
+    ///   - replacing: When set, the scripted model takes the place of the one that this model runs.
+    ///     A request that already runs keeps its own.
+    ///   - pause: When set, stops the model in its first pass.
+    ///   - onDeinit: Runs when nothing uses the scripted model any longer.
     func makeScriptedMLXModel(
         outputs: [String],
         generationPrompt: String = "assistant:\n",
         reasoning: ReasoningConfig = QwenReasoningProtocol.qwen3,
-        rewindLimit: Int? = nil
+        rewindLimit: Int? = nil,
+        replacing replaced: MLXLanguageModel? = nil,
+        pause: ScriptedMLXPause? = nil,
+        onDeinit: @escaping @Sendable () -> Void = {}
     ) -> (model: MLXLanguageModel, log: ScriptedMLXLog) {
         let log = ScriptedMLXLog()
         let context = ModelContext(
@@ -62,12 +91,14 @@
             model: ScriptedModel(
                 outputs: outputs.map { scriptedTokens($0) + [ScriptedTokenizer.endOfTurn] },
                 rewindLimit: rewindLimit,
-                log: log
+                log: log,
+                pause: pause,
+                onDeinit: onDeinit
             ),
             processor: ScriptedTemplate(generationPrompt: generationPrompt, log: log),
             tokenizer: ScriptedTokenizer()
         )
-        let model = MLXLanguageModel(modelId: "scripted-\(UUID().uuidString)")
+        let model = replaced ?? MLXLanguageModel(modelId: "scripted-\(UUID().uuidString)")
         model.insertIntoCache(context)
         return (model, log)
     }
@@ -137,15 +168,27 @@
         let outputs: [[Int]]
         let rewindLimit: Int?
         let log: ScriptedMLXLog
+        let pause: ScriptedMLXPause?
+        let onDeinit: @Sendable () -> Void
         private var pass = -1
         private var index = 0
 
-        init(outputs: [[Int]], rewindLimit: Int?, log: ScriptedMLXLog) {
+        init(
+            outputs: [[Int]],
+            rewindLimit: Int?,
+            log: ScriptedMLXLog,
+            pause: ScriptedMLXPause?,
+            onDeinit: @escaping @Sendable () -> Void
+        ) {
             self.outputs = outputs
             self.rewindLimit = rewindLimit
             self.log = log
+            self.pause = pause
+            self.onDeinit = onDeinit
             super.init()
         }
+
+        deinit { onDeinit() }
 
         func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
             guard let rewindLimit else { return [KVCacheSimple()] }
@@ -167,6 +210,8 @@
         }
 
         func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
+            // The first tokens are evaluated before the response's stream starts.
+            if pass == 0, index == 4 { pause?.pause() }
             let length = inputs.size
             for layer in cache ?? [] {
                 if let convolution = layer as? RewindableConvolutionCache {

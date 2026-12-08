@@ -940,6 +940,84 @@ import Testing
             await model.removeFromCache()
         }
 
+        // A cancelled stream lets go of the session at once, but its task ends later.
+        // The pause and the tool hold the task back until another request has stored its cache.
+        @Test(arguments: [false, true])
+        func cancelledStreamLeavesTheNextRequestsCache(duringTool: Bool) async throws {
+            let pause = ScriptedMLXPause()
+            let tool = HeldTool()
+            let (ended, endedContinuation) = AsyncStream<Void>.makeStream()
+            let model = makeScriptedMLXModel(
+                outputs: duringTool
+                    ? [#"<tool_call>{"name": "hold", "arguments": {"city": "Paris"}}</tool_call>"#, "late"]
+                    : ["a long answer"],
+                pause: duringTool ? nil : pause,
+                onDeinit: { endedContinuation.finish() }
+            ).model
+            let session = LanguageModelSession(model: model, tools: [tool])
+            let stream = session.streamResponse(to: "Hi.", options: options)
+            let consumer = Task { for try await _ in stream {} }
+            if duringTool {
+                await tool.waitUntilCalled()
+            } else {
+                await pause.waitUntilReached()
+            }
+            consumer.cancel()
+            _ = await consumer.result
+            await session.waitForResponseCompletion()
+
+            // Only the cancelled stream still uses the first scripted model after this.
+            let (_, log) = makeScriptedMLXModel(outputs: ["ok"], replacing: model)
+            _ = try await session.respond(to: "Again.", options: options)
+            pause.resume()
+            tool.resume()
+            for await _ in ended {}
+
+            let response = try await session.respond(to: "Once more.", options: options)
+            #expect(response.content == "ok")
+            #expect(response.usage.input.cachedTokenCount > 0)
+            // Each pass evaluates the prompt that follows the tokens in its cache.
+            #expect(log.passes.map { $0.cachedTokenCount + $0.inputTokenCount } == log.prompts.map(\.count))
+            await model.removeFromCache()
+        }
+
+        /// A tool that ignores cancellation and returns only when the test says so.
+        struct HeldTool: Tool {
+            let name = "hold"
+            let description = "Waits"
+            private let called = AsyncStream<Void>.makeStream()
+            private let held = Locked<(resumed: Bool, continuation: CheckedContinuation<Void, Never>?)>((false, nil))
+
+            @Generable
+            struct Arguments {
+                var city: String
+            }
+
+            func call(arguments: Arguments) async throws -> String {
+                called.continuation.yield()
+                await withCheckedContinuation { continuation in
+                    let resumed = held.withLock { held in
+                        if !held.resumed { held.continuation = continuation }
+                        return held.resumed
+                    }
+                    if resumed { continuation.resume() }
+                }
+                return "done"
+            }
+
+            func waitUntilCalled() async {
+                for await _ in called.stream { break }
+            }
+
+            func resume() {
+                let continuation = held.withLock { held in
+                    held.resumed = true
+                    return held.continuation
+                }
+                continuation?.resume()
+            }
+        }
+
         // Qwen3's template renders the thought of a tool round's assistant message
         // when it reads the thought from the text before `</think>`.
         @Test(arguments: [false, true])
