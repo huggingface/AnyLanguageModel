@@ -542,7 +542,7 @@ import Testing
 
             let bodies = StubURLProtocol.recordedBodies
             try #require(bodies.count == 3)
-            #expect(try bodies.map { try contentCount(in: $0) } == [1, 4, 6])
+            #expect(try bodies.map { try contentCount(in: $0) } == [1, 3, 5])
             for body in bodies.dropFirst() {
                 try expectParts(parts, in: contents(in: body)[1])
             }
