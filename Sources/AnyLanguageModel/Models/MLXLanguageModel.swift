@@ -2039,7 +2039,11 @@ import Foundation
         var content = text
         // A labeled channel, like Gemma 4's, needs a label after its start delimiter,
         // and Gemma 4's template doesn't read a thought from the content.
-        if !reasoning.isEmpty, let reasoningConfig, reasoningConfig.channel == nil {
+        // Muse Glimmer's start delimiter is the end of an Onyx frame's header,
+        // which can't go inside the frame that holds the content.
+        if !reasoning.isEmpty, let reasoningConfig, reasoningConfig.channel == nil,
+            reasoningConfig.startDelimiter != OnyxReasoningProtocol.frames.startDelimiter
+        {
             content = reasoningConfig.startDelimiter + reasoning + reasoningConfig.endDelimiter + text
         }
         return invocations.enumerated().flatMap { index, invocation -> [MLXLMCommon.Chat.Message] in

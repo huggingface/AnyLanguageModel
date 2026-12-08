@@ -877,6 +877,10 @@ and when a session replays its transcript:
   Hosts that serve Chat Completions don't agree on these fields,
   so an entry goes back only in requests to the host that wrote it.
 
+`MLXLanguageModel` populates these entries too, but doesn't replay them from the transcript.
+During a response's tool rounds,
+it sends each thought back to models that mark it with tags in their text, such as Qwen3's `<think>`.
+
 For example, with Anthropic:
 
 ```swift

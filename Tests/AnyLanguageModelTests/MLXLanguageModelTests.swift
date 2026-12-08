@@ -7,6 +7,8 @@ import Testing
     import class MLX.MLXArray
     import struct MLXLMCommon.DefaultMessageGenerator
     import struct MLXLMCommon.LMInput
+    import enum MLXLMCommon.OnyxReasoningProtocol
+    import struct MLXLMCommon.ReasoningConfig
     import struct MLXLMCommon.ToolCall
 
     private let shouldRunMLXTests = {
@@ -1037,14 +1039,25 @@ import Testing
         }
 
         // Gemma 4's labeled channels need a label, and its template doesn't read a thought from the content.
-        @Test(arguments: [false, true])
-        func toolRoundReasoningInALabeledChannelStaysOutOfTheContent(_ streaming: Bool) async throws {
+        // Muse Glimmer's start delimiter belongs to a frame's header.
+        @Test(
+            arguments: [
+                (ReasoningConfig.gemma4, "<|channel>thought\nthought<channel|>"),
+                (OnyxReasoningProtocol.glimmer, "to=self<|message|>thought<|eom|>"),
+            ],
+            [false, true]
+        )
+        func toolRoundReasoningWithoutTextDelimitersStaysOutOfTheContent(
+            _ protocolAndThought: (reasoning: ReasoningConfig, thought: String),
+            streaming: Bool
+        ) async throws {
             let (model, log) = makeScriptedMLXModel(
                 outputs: [
-                    #"<|channel>thought\#nthought<channel|><tool_call>{"name": "getWeather", "arguments": {"city": "Paris"}}</tool_call>"#,
+                    protocolAndThought.thought
+                        + #"<tool_call>{"name": "getWeather", "arguments": {"city": "Paris"}}</tool_call>"#,
                     "answer",
                 ],
-                reasoning: .gemma4
+                reasoning: protocolAndThought.reasoning
             )
             let session = LanguageModelSession(model: model, tools: [WeatherTool()])
             let response = try await respond(session, to: "Weather in Paris?", streaming: streaming)
