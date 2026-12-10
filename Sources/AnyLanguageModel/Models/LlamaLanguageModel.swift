@@ -1969,6 +1969,7 @@ import Foundation
                 cachedTokenCount: startIndex
             )
             var decodedTokens = promptTokens
+            var utf8 = UTF8PieceDecoder()
 
             for _ in 0 ..< maxTokens {
                 #if DEBUG
@@ -1990,9 +1991,12 @@ import Foundation
                 }
 
                 // Convert token to text and yield it
-                if let tokenText = tokenToText(vocab: vocab, token: nextToken) {
-                    guard onToken(tokenText) else {
-                        break
+                if let piece = tokenToBytes(vocab: vocab, token: nextToken) {
+                    let tokenText = utf8.append(piece)
+                    if !tokenText.isEmpty {
+                        guard onToken(tokenText) else {
+                            break
+                        }
                     }
                 }
 
@@ -2015,6 +2019,8 @@ import Foundation
                 decodedTokens.append(nextToken)
             }
 
+            let tail = utf8.finish()
+            if !tail.isEmpty { _ = onToken(tail) }
             recordCachedTokens(decodedTokens, context: context)
             return counts.value
         }
@@ -2129,6 +2135,7 @@ import Foundation
             }
             defer { llama_sampler_free(samplerPtr) }
 
+            var utf8 = UTF8PieceDecoder()
             var batch = llama_batch_init(1, 0, 1)
             defer { llama_batch_free(batch) }
 
@@ -2150,9 +2157,12 @@ import Foundation
                     break
                 }
 
-                if let tokenText = tokenToText(vocab: vocab, token: nextToken) {
-                    guard onToken(tokenText) else {
-                        break
+                if let piece = tokenToBytes(vocab: vocab, token: nextToken) {
+                    let tokenText = utf8.append(piece)
+                    if !tokenText.isEmpty {
+                        guard onToken(tokenText) else {
+                            break
+                        }
                     }
                 }
 
@@ -2172,6 +2182,8 @@ import Foundation
                 }
                 sampleIndex = 0
             }
+            let tail = utf8.finish()
+            if !tail.isEmpty { _ = onToken(tail) }
             return counts.value
         }
 
@@ -2608,7 +2620,7 @@ import Foundation
             return Array(UnsafeBufferPointer(start: tokens, count: Int(tokenCount)))
         }
 
-        private func tokenToText(vocab: OpaquePointer, token: llama_token) -> String? {
+        private func tokenToBytes(vocab: OpaquePointer, token: llama_token) -> [UInt8]? {
             // First attempt with a reasonable buffer
             var cap: Int32 = 64
             var buf = UnsafeMutablePointer<CChar>.allocate(capacity: Int(cap))
@@ -2641,11 +2653,15 @@ import Foundation
             let count = Int(max(0, written))
             if count == 0 { return nil }
 
-            // Create String from exact byte count (no reliance on NUL termination)
+            // Exact byte count (no reliance on NUL termination). A piece may end mid-character.
             let rawPtr = UnsafeRawPointer(buf)
             let u8Ptr = rawPtr.assumingMemoryBound(to: UInt8.self)
             let bytes = UnsafeBufferPointer(start: u8Ptr, count: count)
-            return String(decoding: bytes, as: UTF8.self)
+            return Array(bytes)
+        }
+
+        private func tokenToText(vocab: OpaquePointer, token: llama_token) -> String? {
+            tokenToBytes(vocab: vocab, token: token).map { String(decoding: $0, as: UTF8.self) }
         }
     }
 
@@ -2692,3 +2708,45 @@ import Foundation
         }
     }
 #endif  // Llama
+
+/// Joins token pieces into text without splitting a multi-byte UTF-8 character across two
+/// pieces, which would otherwise decode as U+FFFD (an emoji is often two tokens).
+struct UTF8PieceDecoder {
+    private var pending: [UInt8] = []
+
+    mutating func append(_ bytes: [UInt8]) -> String {
+        pending.append(contentsOf: bytes)
+        let cut = Self.completePrefixLength(pending)
+        guard cut > 0 else { return "" }
+        let text = String(decoding: pending[..<cut], as: UTF8.self)
+        pending.removeFirst(cut)
+        return text
+    }
+
+    mutating func finish() -> String {
+        defer { pending.removeAll() }
+        return pending.isEmpty ? "" : String(decoding: pending, as: UTF8.self)
+    }
+
+    static func completePrefixLength(_ bytes: [UInt8]) -> Int {
+        let count = bytes.count
+        var index = count - 1
+        let floor = max(0, count - 3)
+        while index >= floor {
+            let byte = bytes[index]
+            if byte & 0b1100_0000 == 0b1000_0000 {
+                index -= 1
+                continue
+            }
+            let needed: Int
+            switch byte {
+            case 0xC2 ... 0xDF: needed = 2
+            case 0xE0 ... 0xEF: needed = 3
+            case 0xF0 ... 0xF4: needed = 4
+            default: return count
+            }
+            return count - index < needed ? index : count
+        }
+        return count
+    }
+}
