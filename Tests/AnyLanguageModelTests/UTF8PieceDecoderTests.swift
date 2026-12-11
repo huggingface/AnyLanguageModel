@@ -55,4 +55,52 @@ struct UTF8PieceDecoderTests {
         #expect(decoder.finish() == "\u{FFFD}")
         #expect(decoder.finish() == "")
     }
+
+    @Test func doesNotCallBackAfterStop() {
+        var decoder = UTF8PieceDecoder()
+        var received: [String] = []
+        func onToken(_ text: String) -> Bool {
+            received.append(text)
+            return false
+        }
+
+        let shouldContinue = decoder.append(Array("</tool_call>".utf8) + [0xF0], to: onToken)
+        #expect(!shouldContinue)
+        decoder.finish(to: onToken)
+        #expect(received == ["</tool_call>"])
+    }
+
+    @Test func deliversASplitCharacterOnce() {
+        var decoder = UTF8PieceDecoder()
+        var received: [String] = []
+        func onToken(_ text: String) -> Bool {
+            received.append(text)
+            return true
+        }
+
+        let bytes = Array("😀".utf8)
+        let first = decoder.append(Array(bytes.prefix(2)), to: onToken)
+        #expect(first)
+        #expect(received.isEmpty)
+        let second = decoder.append(Array(bytes.suffix(2)), to: onToken)
+        #expect(second)
+        decoder.finish(to: onToken)
+        #expect(received == ["😀"])
+    }
+
+    @Test func deliversAnUnfinishedCharacterAtTheEndOnce() {
+        var decoder = UTF8PieceDecoder()
+        var received: [String] = []
+        func onToken(_ text: String) -> Bool {
+            received.append(text)
+            return true
+        }
+
+        let shouldContinue = decoder.append([0xF0, 0x9F], to: onToken)
+        #expect(shouldContinue)
+        #expect(received.isEmpty)
+        decoder.finish(to: onToken)
+        decoder.finish(to: onToken)
+        #expect(received == ["\u{FFFD}"])
+    }
 }

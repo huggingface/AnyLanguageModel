@@ -1992,12 +1992,7 @@ import Foundation
 
                 // Convert token to text and yield it
                 if let piece = tokenToBytes(vocab: vocab, token: nextToken) {
-                    let tokenText = utf8.append(piece)
-                    if !tokenText.isEmpty {
-                        guard onToken(tokenText) else {
-                            break
-                        }
-                    }
+                    guard utf8.append(piece, to: onToken) else { break }
                 }
 
                 // Prepare batch for next token
@@ -2019,8 +2014,7 @@ import Foundation
                 decodedTokens.append(nextToken)
             }
 
-            let tail = utf8.finish()
-            if !tail.isEmpty { _ = onToken(tail) }
+            utf8.finish(to: onToken)
             recordCachedTokens(decodedTokens, context: context)
             return counts.value
         }
@@ -2158,12 +2152,7 @@ import Foundation
                 }
 
                 if let piece = tokenToBytes(vocab: vocab, token: nextToken) {
-                    let tokenText = utf8.append(piece)
-                    if !tokenText.isEmpty {
-                        guard onToken(tokenText) else {
-                            break
-                        }
-                    }
+                    guard utf8.append(piece, to: onToken) else { break }
                 }
 
                 batch.n_tokens = 1
@@ -2182,8 +2171,7 @@ import Foundation
                 }
                 sampleIndex = 0
             }
-            let tail = utf8.finish()
-            if !tail.isEmpty { _ = onToken(tail) }
+            utf8.finish(to: onToken)
             return counts.value
         }
 
@@ -2726,6 +2714,20 @@ struct UTF8PieceDecoder {
     mutating func finish() -> String {
         defer { pending.removeAll() }
         return pending.isEmpty ? "" : String(decoding: pending, as: UTF8.self)
+    }
+
+    mutating func append(_ bytes: [UInt8], to onToken: (String) -> Bool) -> Bool {
+        let text = append(bytes)
+        guard text.isEmpty || onToken(text) else {
+            pending.removeAll()
+            return false
+        }
+        return true
+    }
+
+    mutating func finish(to onToken: (String) -> Bool) {
+        let tail = finish()
+        if !tail.isEmpty { _ = onToken(tail) }
     }
 
     static func completePrefixLength(_ bytes: [UInt8]) -> Int {
