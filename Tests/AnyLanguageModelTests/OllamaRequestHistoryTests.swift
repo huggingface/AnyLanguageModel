@@ -182,6 +182,132 @@ import Testing
                 String(describing: error).contains("model requires more system memory")
             }
         }
+
+        private static let weatherCall =
+            #""tool_calls": [{"id": "call_1", "function": {"name": "getWeather", "arguments": {"city": "Paris"}}}]"#
+
+        @Test(arguments: [false, true])
+        func toolRoundTextReplaysOnTheToolCallMessageWithoutDuplication(streaming: Bool) async throws {
+            let call = Self.weatherCall
+            if streaming {
+                let toolCall = """
+                    {"model": "test", "created_at": "2026-10-03T00:00:00.000Z", "message": {"role": "assistant", "content": "Checking. "}, "done": false}
+                    {"model": "test", "created_at": "2026-10-03T00:00:00.000Z", "message": {"role": "assistant", "content": "", \(call)}, "done": false}
+                    {"model": "test", "created_at": "2026-10-03T00:00:00.000Z", "message": {"role": "assistant", "content": ""}, "done": true}
+
+                    """
+                let sunny = """
+                    {"model": "test", "created_at": "2026-10-03T00:00:00.000Z", "message": {"role": "assistant", "content": "Sunny."}, "done": true}
+
+                    """
+                let bye = """
+                    {"model": "test", "created_at": "2026-10-03T00:00:00.000Z", "message": {"role": "assistant", "content": "Bye."}, "done": true}
+
+                    """
+                OllamaHistoryURLProtocol.reset(responses: [toolCall, sunny, bye])
+            } else {
+                let toolCall = """
+                    {"model": "test", "created_at": "2026-10-03T00:00:00.000Z", "message": {"role": "assistant", "content": "Checking. ", \(call)}, "done": true}
+                    """
+                OllamaHistoryURLProtocol.reset(responses: [toolCall, response("Sunny."), response("Bye.")])
+            }
+
+            let model = OllamaLanguageModel(model: "test", session: OllamaHistoryURLProtocol.makeSession())
+            let session = LanguageModelSession(model: model, tools: [WeatherTool()])
+            let first =
+                if streaming {
+                    try await session.streamResponse(to: "Weather?").collect().content
+                } else {
+                    try await session.respond(to: "Weather?").content
+                }
+            _ = try await session.respond(to: "Thanks")
+
+            #expect(first == "Checking. Sunny.")
+            let bodies = OllamaHistoryURLProtocol.recordedBodies
+            try #require(bodies.count == 3)
+            func messages(_ body: Data) throws -> [[String: Any]] {
+                let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+                return try #require(json["messages"] as? [[String: Any]])
+            }
+            let inFlight = try messages(bodies[1])
+            let replayed = try messages(bodies[2])
+            #expect(inFlight.map { $0["role"] as? String } == ["user", "assistant", "tool"])
+            #expect(inFlight[1]["content"] as? String == "Checking. ")
+            #expect(replayed.map { $0["role"] as? String } == ["user", "assistant", "tool", "assistant", "user"])
+            #expect(replayed[1]["content"] as? String == "Checking. ")
+            #expect(replayed[3]["content"] as? String == "Sunny.")
+        }
+
+        @Test func editedResponseReplaysCallerTextAndClearsToolRoundText() async throws {
+            let call = Self.weatherCall
+            let toolCall = """
+                {"model": "test", "created_at": "2026-10-03T00:00:00.000Z", "message": {"role": "assistant", "content": "Checking. ", \(call)}, "done": true}
+                """
+            OllamaHistoryURLProtocol.reset(responses: [toolCall, response("Sunny."), response("Bye.")])
+
+            let model = OllamaLanguageModel(model: "test", session: OllamaHistoryURLProtocol.makeSession())
+            let firstSession = LanguageModelSession(model: model, tools: [WeatherTool()])
+            _ = try await firstSession.respond(to: "Weather?")
+
+            let editedEntries = firstSession.transcript.map { entry -> Transcript.Entry in
+                guard case .response(var response) = entry else { return entry }
+                response.segments = [.text(.init(content: "Summary: sunny."))]
+                return .response(response)
+            }
+            let secondSession = LanguageModelSession(
+                model: model,
+                tools: [WeatherTool()],
+                transcript: Transcript(entries: editedEntries)
+            )
+            _ = try await secondSession.respond(to: "Thanks")
+
+            let bodies = OllamaHistoryURLProtocol.recordedBodies
+            try #require(bodies.count == 3)
+            let json = try #require(try JSONSerialization.jsonObject(with: bodies[2]) as? [String: Any])
+            let messages = try #require(json["messages"] as? [[String: Any]])
+            #expect(messages.map { $0["role"] as? String } == ["user", "assistant", "tool", "assistant", "user"])
+            #expect(messages[1]["content"] as? String == "")
+            #expect(messages[3]["content"] as? String == "Summary: sunny.")
+        }
+
+        @Test(arguments: [false, true])
+        func stoppedToolRoundReplaysRoundTextWithoutEmptyAssistantMessage(streaming: Bool) async throws {
+            let call = Self.weatherCall
+            if streaming {
+                let toolCall = """
+                    {"model": "test", "created_at": "2026-10-03T00:00:00.000Z", "message": {"role": "assistant", "content": "Checking. "}, "done": false}
+                    {"model": "test", "created_at": "2026-10-03T00:00:00.000Z", "message": {"role": "assistant", "content": "", \(call)}, "done": true}
+
+                    """
+                let bye = """
+                    {"model": "test", "created_at": "2026-10-03T00:00:00.000Z", "message": {"role": "assistant", "content": "Bye."}, "done": true}
+
+                    """
+                OllamaHistoryURLProtocol.reset(responses: [toolCall, bye])
+            } else {
+                let toolCall = """
+                    {"model": "test", "created_at": "2026-10-03T00:00:00.000Z", "message": {"role": "assistant", "content": "Checking. ", \(call)}, "done": true}
+                    """
+                OllamaHistoryURLProtocol.reset(responses: [toolCall, response("Bye.")])
+            }
+
+            let model = OllamaLanguageModel(model: "test", session: OllamaHistoryURLProtocol.makeSession())
+            let session = LanguageModelSession(model: model, tools: [WeatherTool()])
+            session.toolExecutionDelegate = StopToolExecutionDelegate()
+            if streaming {
+                for try await _ in session.streamResponse(to: "Weather?") {}
+            } else {
+                _ = try await session.respond(to: "Weather?")
+            }
+            _ = try await session.respond(to: "Thanks")
+
+            let bodies = OllamaHistoryURLProtocol.recordedBodies
+            try #require(bodies.count == 2)
+            let json = try #require(try JSONSerialization.jsonObject(with: bodies[1]) as? [String: Any])
+            let messages = try #require(json["messages"] as? [[String: Any]])
+            #expect(messages.map { $0["role"] as? String } == ["user", "assistant", "tool", "user"])
+            #expect(messages[1]["content"] as? String == "Checking. ")
+        }
     }
 
     @Generable
