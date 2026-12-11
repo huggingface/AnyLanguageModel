@@ -401,9 +401,10 @@ import Testing
         /// The penalties sampler counts accepted tokens, so a second accept changes them.
         ///
         /// The fixture depends on the model.
-        /// With Qwen3-4B Q4_K_M, a second accept makes the lists differ at index 15,
+        /// With Qwen3-4B Q4_K_M, a second accept changes the generated text
+        /// starting at the sixteenth sampled token,
         /// because the frequency penalty counts each earlier token twice.
-        /// If another model makes the same pieces either way, change the prompt or the options.
+        /// If another model makes the same text either way, change the prompt or the options.
         @Test func tokenLoopAcceptsEachTokenOnce() async throws {
             try await model.ensureModelLoaded()
             let llamaModel = try #require(model.model)
@@ -447,24 +448,30 @@ import Testing
             defer { llama_batch_free(batch) }
             setBatch(&batch, tokens: promptTokens, startPosition: 0)
             try #require(llama_decode(referenceContext, batch) == 0)
-            var referencePieces: [String] = []
+            var referenceBytes: [UInt8] = []
             var position = Int32(promptTokens.count)
             for _ in 0 ..< maxTokens {
                 let token = llama_sampler_sample(sampler, referenceContext, batch.n_tokens - 1)
                 if llama_vocab_is_eog(vocab, token) { break }
-                if let piece = piece(token, vocab: vocab) {
-                    referencePieces.append(piece)
+                if let bytes = pieceBytes(token, vocab: vocab) {
+                    referenceBytes.append(contentsOf: bytes)
                 }
                 setBatch(&batch, tokens: [token], startPosition: position)
                 position += 1
                 try #require(llama_decode(referenceContext, batch) == 0)
             }
 
-            #expect(!referencePieces.isEmpty)
-            let firstDifference = zip(packagePieces, referencePieces).enumerated().first { $1.0 != $1.1 }?.offset
+            #expect(!referenceBytes.isEmpty)
+            let packageText = packagePieces.joined()
+            let referenceText = String(decoding: referenceBytes, as: UTF8.self)
+            let firstDifference =
+                zip(packageText, referenceText).enumerated().first {
+                    $1.0 != $1.1
+                }?.offset
+                ?? min(packageText.count, referenceText.count)
             #expect(
-                packagePieces == referencePieces,
-                "The pieces first differ at index \(firstDifference.map(String.init) ?? "end")"
+                packageText == referenceText,
+                "The generated text first differs at character offset \(firstDifference)"
             )
         }
 
@@ -488,7 +495,7 @@ import Testing
             return Array(tokens.prefix(Int(count)))
         }
 
-        private func piece(_ token: llama_token, vocab: OpaquePointer) -> String? {
+        private func pieceBytes(_ token: llama_token, vocab: OpaquePointer) -> [UInt8]? {
             var buffer = [CChar](repeating: 0, count: 64)
             var count = llama_token_to_piece(vocab, token, &buffer, Int32(buffer.count), 0, false)
             if count < 0 {
@@ -496,7 +503,7 @@ import Testing
                 count = llama_token_to_piece(vocab, token, &buffer, Int32(buffer.count), 0, false)
             }
             guard count > 0 else { return nil }
-            return String(decoding: buffer.prefix(Int(count)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            return buffer.prefix(Int(count)).map { UInt8(bitPattern: $0) }
         }
 
         private func setBatch(_ batch: inout llama_batch, tokens: [llama_token], startPosition: Int32) {
