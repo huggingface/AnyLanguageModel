@@ -1249,21 +1249,28 @@ private struct OpenResponsesToolCall: Sendable {
 }
 
 private func parseOpenResponsesToolCall(from obj: [String: JSONValue]) -> OpenResponsesToolCall? {
-    let idOpt = (obj["call_id"] ?? obj["id"]).flatMap {
-        if case .string(let s) = $0 { return s } else { return nil }
-    }
+    let idOpt = [obj["call_id"], obj["id"]].compactMap { value -> String? in
+        guard case .string(let s)? = value, !s.isEmpty else { return nil }
+        return s
+    }.first
     let nameOpt = obj["name"].flatMap {
         if case .string(let s) = $0 { return s } else { return nil }
     }
-    guard let id = idOpt, !id.isEmpty,
+    guard let id = idOpt,
         let name = nameOpt, !name.isEmpty
     else { return nil }
+    let payload: JSONValue? =
+        if let arguments = obj["arguments"], !arguments.isNull {
+            arguments
+        } else {
+            obj["input"]
+        }
     let args: String?
-    if let a = obj["arguments"] {
-        switch a {
+    if let payload {
+        switch payload {
         case .string(let s): args = s
         case .object(let o):
-            args = (try? JSONEncoder().encode(JSONValue.object(o))).flatMap {
+            args = (try? encodeRequestBody(JSONValue.object(o))).flatMap {
                 String(data: $0, encoding: .utf8)
             }
         default: args = nil
@@ -1274,47 +1281,37 @@ private func parseOpenResponsesToolCall(from obj: [String: JSONValue]) -> OpenRe
     return OpenResponsesToolCall(id: id, name: name, arguments: args)
 }
 
-private func collectOpenResponsesToolCalls(from value: JSONValue, into result: inout [OpenResponsesToolCall]) {
-    switch value {
-    case .object(let obj):
-        let typeStr: String? = obj["type"].flatMap {
-            if case .string(let s) = $0 { return s } else { return nil }
-        }
-        if let typeStr {
-            if typeStr == "function_call" || typeStr == "tool_call" || typeStr == "tool_use" {
-                if let call = parseOpenResponsesToolCall(from: obj) {
-                    result.append(call)
-                }
-            }
-            if typeStr == "message",
-                let content = obj["content"]
-            {
-                switch content {
-                case .array(let arr):
-                    for item in arr { collectOpenResponsesToolCalls(from: item, into: &result) }
-                default:
-                    collectOpenResponsesToolCalls(from: content, into: &result)
-                }
-            }
-        }
-        for (key, v) in obj {
-            if key == "content", let typeStr, typeStr == "message" {
-                continue
-            }
-            collectOpenResponsesToolCalls(from: v, into: &result)
-        }
-    case .array(let arr):
-        for item in arr { collectOpenResponsesToolCalls(from: item, into: &result) }
-    default:
-        break
-    }
+private func isOpenResponsesToolCallType(_ type: String) -> Bool {
+    type == "function_call" || type == "tool_call" || type == "tool_use"
 }
 
 private func extractToolCallsFromOutput(_ output: [JSONValue]?) -> [OpenResponsesToolCall] {
     guard let output else { return [] }
     var result: [OpenResponsesToolCall] = []
     for item in output {
-        collectOpenResponsesToolCalls(from: item, into: &result)
+        guard case .object(let obj) = item,
+            case .string(let typeStr)? = obj["type"]
+        else { continue }
+        if isOpenResponsesToolCallType(typeStr) {
+            if let call = parseOpenResponsesToolCall(from: obj) {
+                result.append(call)
+            }
+        } else if typeStr == "message", let content = obj["content"] {
+            let blocks: [JSONValue]
+            switch content {
+            case .array(let array): blocks = array
+            case .object: blocks = [content]
+            default: continue
+            }
+            for block in blocks {
+                guard case .object(let blockObj) = block,
+                    case .string(let blockType)? = blockObj["type"],
+                    isOpenResponsesToolCallType(blockType),
+                    let call = parseOpenResponsesToolCall(from: blockObj)
+                else { continue }
+                result.append(call)
+            }
+        }
     }
     return result
 }
