@@ -384,6 +384,42 @@ import Foundation
         }
 
         /// Controls GPU buffer-pool limits during active and idle phases.
+        ///
+        /// MLX keeps freed GPU buffers in a cache so that later allocations can reuse them.
+        /// `MLX.Memory.cacheLimit` sets the largest size of that cache.
+        /// The limit is one setting for the whole process:
+        /// all `MLXLanguageModel` instances, your app,
+        /// and any other package that uses MLX read and write the same value.
+        ///
+        /// `MLXLanguageModel` sets the limit at these times:
+        ///
+        /// - When you create a model and no generation is active,
+        ///   the model sets the idle limit.
+        /// - When a generation starts in `respond`, `streamResponse`, or a session prewarm,
+        ///   the model sets the largest ``activeCacheLimit`` of all active generations.
+        /// - When a generation ends,
+        ///   the model sets the largest active limit of the generations that remain,
+        ///   or the idle limit if no generation remains.
+        /// - When you call `removeFromCache()` or `removeAllFromCache()`
+        ///   and no generation is active, the model sets the idle limit.
+        ///   If ``clearCacheOnEviction`` is `true`,
+        ///   the model also calls `MLX.Memory.clearCache()`,
+        ///   which frees all cached buffers in the process.
+        ///
+        /// The idle limit is the largest ``idleCacheLimit``
+        /// of all configurations that models in the process have used.
+        /// The idle limit does not decrease when you remove a model from the cache.
+        /// The ``clearCacheOnEviction`` value comes from the same configuration.
+        ///
+        /// The model does not read the current limit before it changes it,
+        /// and it does not restore an earlier value.
+        /// If your app or another package sets `MLX.Memory.cacheLimit`,
+        /// the model replaces that value at its next change.
+        /// Code that sets the limit during a generation
+        /// also replaces the value that the model set.
+        /// To use one limit in the whole process,
+        /// give all models a configuration that sets that value as both limits,
+        /// and do not set `MLX.Memory.cacheLimit` in other code.
         public struct GPUMemoryConfiguration: Sendable, Hashable {
             /// The cache limit applied while at least one generation is active.
             public var activeCacheLimit: Int
@@ -684,6 +720,10 @@ import Foundation
         public let directory: URL?
 
         /// GPU memory behavior used for this model's generation scopes.
+        ///
+        /// The model applies these limits to MLX's cache limit,
+        /// which is one setting for the whole process.
+        /// See ``GPUMemoryConfiguration`` for when the model changes the limit.
         public let gpuMemory: GPUMemoryConfiguration
 
         /// Creates an MLX language model.

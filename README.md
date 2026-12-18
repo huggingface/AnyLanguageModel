@@ -1517,6 +1517,31 @@ let model = MLXLanguageModel(
 )
 ```
 
+The configuration controls MLX's cache limit (`MLX.Memory.cacheLimit`),
+which is one setting for the whole process.
+All `MLXLanguageModel` instances, your app,
+and any other package that uses MLX share the same value.
+The model sets the idle limit when you create it and no generation is active,
+the active limit when a generation starts,
+and the idle limit again when the last active generation ends
+or when you remove a model from the cache.
+With more than one configuration,
+the model uses the largest active limit of the active generations
+and the largest idle limit of all configurations in the process.
+The model does not restore an earlier value,
+so a limit that your app or another package sets
+stays in effect only until the model's next change.
+To use one limit in the whole process,
+give all models a configuration with that value as both limits:
+
+```swift
+let limit = 256 * 1024 * 1024
+let model = MLXLanguageModel(
+    modelId: "mlx-community/Qwen3.5-4B-MLX-4bit",
+    gpuMemory: .init(activeCacheLimit: limit, idleCacheLimit: limit)
+)
+```
+
 Vision support depends on the specific MLX model you load.
 Use a vision‑capable model for multimodal prompts
 (for example, a VLM variant).
