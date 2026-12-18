@@ -59,9 +59,13 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
     /// )
     /// ```
     ///
-    /// - Important: Custom sampling parameters in this type are sent directly to the API
-    ///   and do not override equivalent settings in ``GenerationOptions``. Both values
-    ///   will be included in the request if set; the API determines which takes precedence.
+    /// - Important: The model never sends ``GenerationOptions/sampling`` or its seed to the API.
+    ///   To set nucleus sampling or a seed, use ``topP`` and ``seed`` in this type.
+    ///   The model sends ``GenerationOptions/temperature`` and the options in this type
+    ///   as separate request parameters, so neither overrides the other;
+    ///   a key in ``extraBody`` replaces the request parameter with the same name.
+    ///   The Responses API variant sends only the options that the Responses API takes,
+    ///   so it ignores ``seed``, the penalties, ``stopSequences``, and ``logitBias``.
     public struct CustomGenerationOptions: AnyLanguageModel.CustomGenerationOptions, Codable {
         // MARK: - Sampling Parameters
 

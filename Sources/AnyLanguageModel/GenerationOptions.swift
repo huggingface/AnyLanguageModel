@@ -89,6 +89,34 @@ public struct GenerationOptions: Sendable, Equatable {
     /// response every time, but other strategies offer results that often
     /// sound more natural to a person.
     ///
+    /// The sampling strategy tunes the output,
+    /// so a model that can't apply it ignores it and throws no error.
+    /// Models handle it as follows:
+    ///
+    /// - ``SystemLanguageModel``, ``PrivateCloudComputeLanguageModel``, and ``FoundationLanguageModel``
+    ///   pass the strategy and its seed to Foundation Models.
+    /// - ``OllamaLanguageModel`` sends a top-k count as `top_k`,
+    ///   a probability threshold as `top_p`, and a seed as `seed`.
+    ///   Ollama has no greedy setting,
+    ///   so for ``SamplingMode/greedy`` the model sends a temperature of `0` in place of ``temperature``.
+    ///   A custom option with the same key replaces each of these values.
+    /// - `MLXLanguageModel` applies a top-k count, a probability threshold, and a seed.
+    ///   Its `topK` and `topP` custom options replace the count and the threshold.
+    ///   For ``SamplingMode/greedy``, it uses a temperature of `0` in place of ``temperature``.
+    /// - `LlamaLanguageModel` applies each strategy.
+    ///   With a strategy, it doesn't use its `topK` and `topP` custom options,
+    ///   and the strategy's seed replaces its `seed` custom option.
+    ///   Its `mirostat` custom option replaces the strategy and the strategy's seed.
+    /// - `CoreMLLanguageModel` applies each strategy and ignores the seed.
+    ///   Without a strategy, it picks the most likely token for a text response,
+    ///   and samples with a probability threshold of `0.95` for a structured response.
+    /// - ``AnthropicLanguageModel``, ``GeminiLanguageModel``, ``OpenAILanguageModel``,
+    ///   and ``OpenResponsesLanguageModel`` ignore the strategy and its seed.
+    ///   To set them, use the custom options of the model:
+    ///   `topP` and `topK` for ``AnthropicLanguageModel``,
+    ///   `topP` and `seed` for ``OpenAILanguageModel``, which sends `seed` only to the Chat Completions API,
+    ///   and `topP` for ``OpenResponsesLanguageModel``.
+    ///
     /// - Note: Leaving the `sampling` nil lets the system choose a
     ///   a reasonable default on your behalf.
     public var sampling: SamplingMode?
@@ -114,6 +142,27 @@ public struct GenerationOptions: Sendable, Equatable {
     /// The net effect is that low temperatures manifest as more stable and
     /// predictable responses, while high temperatures give the model more
     /// creative license.
+    ///
+    /// No model checks the value or limits it to a range.
+    /// Models handle it as follows:
+    ///
+    /// - ``SystemLanguageModel``, ``PrivateCloudComputeLanguageModel``, and ``FoundationLanguageModel``
+    ///   pass it to Foundation Models.
+    /// - ``OpenAILanguageModel``, ``OpenResponsesLanguageModel``, ``AnthropicLanguageModel``,
+    ///   and ``GeminiLanguageModel`` send it as the API's `temperature` setting,
+    ///   and the API can reject a value outside its range.
+    /// - ``OllamaLanguageModel`` sends it as the `temperature` option,
+    ///   except with ``SamplingMode/greedy``, for which it sends `0`.
+    ///   A `temperature` key in its custom options replaces both.
+    /// - `MLXLanguageModel` applies it, except with ``SamplingMode/greedy``, for which it uses `0`.
+    ///   Without a temperature, it uses `0.6` for a text response and `0.2` for a structured response.
+    /// - `LlamaLanguageModel` applies it, except with ``SamplingMode/greedy``, which uses no temperature.
+    ///   Its `temperature` custom option replaces it.
+    ///   Without either, it uses `0.8` for a text response and `0.2` for a structured response.
+    /// - `CoreMLLanguageModel` applies a temperature above `0` when it samples:
+    ///   with a random ``sampling`` strategy, and in a structured response without ``SamplingMode/greedy``.
+    ///   Otherwise it picks the most likely token, which no temperature changes.
+    ///   Without a temperature, it uses `1` for a text response and `0.2` for a structured response.
     ///
     /// - Note: Leaving `temperature` nil lets the system choose a reasonable
     ///   default on your behalf.
