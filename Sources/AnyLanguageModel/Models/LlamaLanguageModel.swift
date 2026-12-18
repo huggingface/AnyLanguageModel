@@ -124,6 +124,12 @@ import Foundation
     /// let hubModel = LlamaLanguageModel(modelId: "ggml-org/gemma-3-4b-it-GGUF:Q4_K_M")
     /// ```
     ///
+    /// llama.cpp takes a 32-bit sampling seed.
+    /// The model keeps the low 32 bits of the seed
+    /// in ``GenerationOptions/SamplingMode/random(top:seed:)``
+    /// and ``GenerationOptions/SamplingMode/random(probabilityThreshold:seed:)``,
+    /// so a seed above `UInt32.max` doesn't cause an error.
+    ///
     /// llama.cpp's Metal backend stops a process with an assertion
     /// if the process exits while a model has layers on the GPU.
     /// So the model registers an exit handler when a load ends,
@@ -1666,13 +1672,13 @@ import Foundation
                     llama_sampler_chain_add(sampler, llama_sampler_init_top_k(Int32(k)))
                     llama_sampler_chain_add(sampler, llama_sampler_init_top_p(1.0, 1))
                     llama_sampler_chain_add(sampler, llama_sampler_init_temp(effectiveTemperature))
-                    let samplingSeed = seed.map(UInt32.init) ?? options.seed
+                    let samplingSeed = seed.map { UInt32(truncatingIfNeeded: $0) } ?? options.seed
                     llama_sampler_chain_add(sampler, llama_sampler_init_dist(samplingSeed))
                 case .nucleus(let threshold, let seed):
                     llama_sampler_chain_add(sampler, llama_sampler_init_top_k(0))
                     llama_sampler_chain_add(sampler, llama_sampler_init_top_p(Float(threshold), 1))
                     llama_sampler_chain_add(sampler, llama_sampler_init_temp(effectiveTemperature))
-                    let samplingSeed = seed.map(UInt32.init) ?? options.seed
+                    let samplingSeed = seed.map { UInt32(truncatingIfNeeded: $0) } ?? options.seed
                     llama_sampler_chain_add(sampler, llama_sampler_init_dist(samplingSeed))
                 }
                 return
