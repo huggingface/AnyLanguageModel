@@ -27,6 +27,13 @@ import OrderedCollections
 ///     model: "gpt-oss:120b"
 /// )
 /// ```
+///
+/// Ollama takes a signed integer sampling seed.
+/// The model limits the seed
+/// in ``GenerationOptions/SamplingMode/random(top:seed:)``
+/// and ``GenerationOptions/SamplingMode/random(probabilityThreshold:seed:)``
+/// to `Int.max`,
+/// so a larger seed doesn't cause an error.
 public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLanguageModel {
     /// The reason the model is unavailable.
     /// This model is always available.
@@ -648,13 +655,13 @@ func convertOptions(_ options: GenerationOptions) -> [String: JSONValue]? {
         case .topK(let k, let seed):
             ollamaOptions["top_k"] = .int(k)
             if let seed = seed {
-                ollamaOptions["seed"] = .int(Int(seed))
+                ollamaOptions["seed"] = .int(Int(clamping: seed))
             }
 
         case .nucleus(let probabilityThreshold, let seed):
             ollamaOptions["top_p"] = .double(probabilityThreshold)
             if let seed = seed {
-                ollamaOptions["seed"] = .int(Int(seed))
+                ollamaOptions["seed"] = .int(Int(clamping: seed))
             }
         }
     }
