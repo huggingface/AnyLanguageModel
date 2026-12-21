@@ -911,12 +911,21 @@ extension Transcript {
 
     fileprivate func toGeminiContent() throws -> [GeminiContent] {
         var messages = [GeminiContent]()
+        var pendingFunctionResponses = [GeminiPart]()
+
+        func flushFunctionResponses() {
+            guard !pendingFunctionResponses.isEmpty else { return }
+            messages.append(.init(role: .user, parts: pendingFunctionResponses))
+            pendingFunctionResponses.removeAll(keepingCapacity: true)
+        }
+
         for item in geminiReplayEntries {
             switch item {
             case .instructions:
                 // Sent in the request's `systemInstruction` field; see `geminiSystemInstruction`.
                 continue
             case .prompt(let prompt):
+                flushFunctionResponses()
                 messages.append(
                     .init(
                         role: .user,
@@ -927,6 +936,7 @@ extension Transcript {
                 // Keep display history in the transcript without sending unsupported replay state.
                 continue
             case .response(let response):
+                flushFunctionResponses()
                 messages.append(
                     .init(
                         role: .model,
@@ -935,6 +945,7 @@ extension Transcript {
                     )
                 )
             case .toolCalls(let toolCalls):
+                flushFunctionResponses()
                 // Add model's response with function calls
                 let functionCallParts: [GeminiPart] = toolCalls.map { call in
                     let args = call.arguments.jsonValue.objectValue ?? [:]
@@ -954,16 +965,13 @@ extension Transcript {
                     )
                 )
             case .toolOutput(let toolOutput):
-                // Add function response as a user message (Gemini API expects function responses from user role)
+                // Coalesce consecutive function responses into one user message (Gemini requires
+                // one turn carrying a functionResponse part for each parallel functionCall).
                 let functionResponse = try toGeminiFunctionResponse(toolOutput)
-                messages.append(
-                    .init(
-                        role: .user,
-                        parts: [.functionResponse(functionResponse)]
-                    )
-                )
+                pendingFunctionResponses.append(.functionResponse(functionResponse))
             }
         }
+        flushFunctionResponses()
         return messages
     }
 }

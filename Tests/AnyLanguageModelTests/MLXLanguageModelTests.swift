@@ -7,6 +7,8 @@ import Testing
     import class MLX.MLXArray
     import struct MLXLMCommon.DefaultMessageGenerator
     import struct MLXLMCommon.LMInput
+    import enum MLXLMCommon.OnyxReasoningProtocol
+    import struct MLXLMCommon.ReasoningConfig
     import struct MLXLMCommon.ToolCall
 
     private let shouldRunMLXTests = {
@@ -45,6 +47,17 @@ import Testing
         // Text generation has no default token limit, and a model that never emits an end token
         // would keep generating. Bound every response so that one can't stall the suite.
         let boundedOptions = GenerationOptions(maximumResponseTokens: 512)
+
+        /// Turns off Qwen3's thinking through its chat template.
+        /// A thought goes to a reasoning entry and not to the response content,
+        /// so a small token limit can end before the model writes an answer.
+        private func withoutThinking(_ options: GenerationOptions) -> GenerationOptions {
+            var options = options
+            var custom = MLXLanguageModel.CustomGenerationOptions.default
+            custom.additionalContext = ["enable_thinking": .bool(false)]
+            options[custom: MLXLanguageModel.self] = custom
+            return options
+        }
 
         @Test func availabilityBecomesAvailableAfterSuccessfulLoad() async throws {
             await model.removeFromCache()
@@ -133,7 +146,7 @@ import Testing
         }
 
         @Test func prewarmedCacheIsReused() async throws {
-            let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 16)
+            let options = withoutThinking(GenerationOptions(sampling: .greedy, maximumResponseTokens: 16))
             let session = LanguageModelSession(
                 model: model,
                 instructions: "You are a terse assistant. Answer in one short sentence."
@@ -203,7 +216,10 @@ import Testing
             #expect(fresh.usage == final.usage)
             #expect(snapshots.count >= 2)
             #expect(snapshots.dropLast().last?.rawContent == final.rawContent)
-            #expect(snapshots.dropLast().last?.usage == .zero)
+            // The usage arrives with the last token, and the final round's reasoning after it.
+            // Qwen3 reasons through all 8 tokens, so its last two snapshots both have the usage.
+            let reasoned = final.transcriptEntries.contains { if case .reasoning = $0 { true } else { false } }
+            #expect(snapshots.dropLast().last?.usage == (reasoned ? final.usage : .zero))
         }
 
         @Test func sessionCacheReuseMatchesFreshSession() async throws {
@@ -366,9 +382,11 @@ import Testing
         @Test func withGenerationOptions() async throws {
             let session = LanguageModelSession(model: model)
 
-            let options = GenerationOptions(
-                temperature: 0.7,
-                maximumResponseTokens: 32
+            let options = withoutThinking(
+                GenerationOptions(
+                    temperature: 0.7,
+                    maximumResponseTokens: 32
+                )
             )
 
             let response = try await session.respond(
@@ -702,6 +720,8 @@ import Testing
                 "user_name": JSONValue.string("Alice"),
                 "turn_count": JSONValue.int(3),
                 "verbose": JSONValue.bool(true),
+                // Qwen3's template reads this variable, so the answer shows that the context arrived.
+                "enable_thinking": JSONValue.bool(false),
             ]
             options[custom: MLXLanguageModel.self] = custom
 
@@ -835,6 +855,239 @@ import Testing
 
             let results = messages.filter { $0["role"] as? String == "tool" }.map { $0["content"] as? String }
             #expect(results == ["before\n<image>\nafter", "<image>"])
+        }
+    }
+
+    // These tests run a scripted model (`makeScriptedMLXModel`), so they download nothing,
+    // but they stay gated like the suite above: creating an `MLXArray` loads the Metal library.
+    @Suite("MLXLanguageModel scripted generation", .enabled(if: shouldRunMLXTests), .serialized)
+    struct MLXScriptedGenerationTests {
+        let options = GenerationOptions(sampling: .greedy)
+
+        @Test(arguments: [false, true])
+        func reasoningOnlyResponseKeepsItsReasoning(_ streaming: Bool) async throws {
+            let (model, _) = makeScriptedMLXModel(outputs: ["<think>thought</think>"])
+            let callbacks = Locked(0)
+            let session = LanguageModelSession(
+                profile: LanguageModelSession.Profile {}
+                    .model(model)
+                    .onReasoning { _ in callbacks.withLock { $0 += 1 } }
+            )
+            let entries: ArraySlice<Transcript.Entry>
+            if streaming {
+                var final: LanguageModelSession.ResponseStream<String>.Snapshot?
+                for try await snapshot in session.streamResponse(to: "Think.", options: options) {
+                    final = snapshot
+                }
+                entries = try #require(final).transcriptEntries
+            } else {
+                entries = try await session.respond(to: "Think.", options: options).transcriptEntries
+            }
+            #expect(mlxReasoning(in: entries) == ["thought"])
+            #expect(callbacks.withLock { $0 } == 1)
+            await model.removeFromCache()
+        }
+
+        // DeepSeek-R1's template ends the prompt with `<think>`,
+        // so the model's thought has no opening delimiter.
+        @Test(arguments: [false, true])
+        func thoughtAfterAPrefilledDelimiterIsReasoning(_ streaming: Bool) async throws {
+            let (model, _) = makeScriptedMLXModel(
+                outputs: ["thought</think>answer"],
+                generationPrompt: "assistant:\n<think>",
+                reasoning: .alwaysOnThinking
+            )
+            let response = try await respond(LanguageModelSession(model: model), to: "Hi.", streaming: streaming)
+            #expect(response.content == "answer")
+            #expect(mlxReasoning(in: response.transcriptEntries) == ["thought"])
+            await model.removeFromCache()
+        }
+
+        @Test(arguments: [false, true])
+        func thoughtAfterAPrefilledDelimiterIsReasoningWithACachedPrompt(_ streaming: Bool) async throws {
+            let (model, _) = makeScriptedMLXModel(
+                outputs: ["thought</think>answer", "second thought</think>second answer"],
+                generationPrompt: "assistant:\n<think>",
+                reasoning: .alwaysOnThinking
+            )
+            let session = LanguageModelSession(model: model)
+            _ = try await respond(session, to: "Hi.", streaming: streaming)
+            let response = try await respond(session, to: "Again.", streaming: streaming)
+            #expect(response.usage.input.cachedTokenCount > 0)
+            #expect(response.content == "second answer")
+            #expect(mlxReasoning(in: response.transcriptEntries) == ["second thought"])
+            await model.removeFromCache()
+        }
+
+        // LFM2's convolution layers rewind at most 64 tokens.
+        // The prompt ends with text that the next prompt doesn't repeat,
+        // so reusing the cache for the next prompt means rewinding past that text.
+        @Test(arguments: [10, 80])
+        func cacheThatCantRewindFarEnoughIsRebuilt(rewind: Int) async throws {
+            let (model, log) = makeScriptedMLXModel(
+                outputs: ["ok"],
+                generationPrompt: "assistant:\n" + String(repeating: ".", count: rewind),
+                rewindLimit: 64
+            )
+            let session = LanguageModelSession(model: model)
+            _ = try await session.respond(to: "Hi.", options: options)
+            let second = try await session.respond(to: "Again.", options: options)
+            // Each pass evaluates the prompt that follows the tokens in its cache.
+            #expect(log.passes.map { $0.cachedTokenCount + $0.inputTokenCount } == log.prompts.map(\.count))
+            if rewind <= 64 {
+                #expect(second.usage.input.cachedTokenCount > 0)
+            } else {
+                #expect(second.usage.input.cachedTokenCount == 0)
+            }
+            await model.removeFromCache()
+        }
+
+        // A cancelled stream lets go of the session at once, but its task ends later.
+        // The pause and the tool hold the task back until another request has stored its cache.
+        @Test(arguments: [false, true])
+        func cancelledStreamLeavesTheNextRequestsCache(duringTool: Bool) async throws {
+            let pause = ScriptedMLXPause()
+            let tool = HeldTool()
+            let (ended, endedContinuation) = AsyncStream<Void>.makeStream()
+            let model = makeScriptedMLXModel(
+                outputs: duringTool
+                    ? [#"<tool_call>{"name": "hold", "arguments": {"city": "Paris"}}</tool_call>"#, "late"]
+                    : ["a long answer"],
+                pause: duringTool ? nil : pause,
+                onDeinit: { endedContinuation.finish() }
+            ).model
+            let session = LanguageModelSession(model: model, tools: [tool])
+            let stream = session.streamResponse(to: "Hi.", options: options)
+            let consumer = Task { for try await _ in stream {} }
+            if duringTool {
+                await tool.waitUntilCalled()
+            } else {
+                await pause.waitUntilReached()
+            }
+            consumer.cancel()
+            _ = await consumer.result
+            await session.waitForResponseCompletion()
+
+            // Only the cancelled stream still uses the first scripted model after this.
+            let (_, log) = makeScriptedMLXModel(outputs: ["ok"], replacing: model)
+            _ = try await session.respond(to: "Again.", options: options)
+            pause.resume()
+            tool.resume()
+            for await _ in ended {}
+
+            let response = try await session.respond(to: "Once more.", options: options)
+            #expect(response.content == "ok")
+            #expect(response.usage.input.cachedTokenCount > 0)
+            // Each pass evaluates the prompt that follows the tokens in its cache.
+            #expect(log.passes.map { $0.cachedTokenCount + $0.inputTokenCount } == log.prompts.map(\.count))
+            await model.removeFromCache()
+        }
+
+        /// A tool that ignores cancellation and returns only when the test says so.
+        struct HeldTool: Tool {
+            let name = "hold"
+            let description = "Waits"
+            private let called = AsyncStream<Void>.makeStream()
+            private let held = Locked<(resumed: Bool, continuation: CheckedContinuation<Void, Never>?)>((false, nil))
+
+            @Generable
+            struct Arguments {
+                var city: String
+            }
+
+            func call(arguments: Arguments) async throws -> String {
+                called.continuation.yield()
+                await withCheckedContinuation { continuation in
+                    let resumed = held.withLock { held in
+                        if !held.resumed { held.continuation = continuation }
+                        return held.resumed
+                    }
+                    if resumed { continuation.resume() }
+                }
+                return "done"
+            }
+
+            func waitUntilCalled() async {
+                for await _ in called.stream { break }
+            }
+
+            func resume() {
+                let continuation = held.withLock { held in
+                    held.resumed = true
+                    return held.continuation
+                }
+                continuation?.resume()
+            }
+        }
+
+        // Qwen3's template renders the thought of a tool round's assistant message
+        // when it reads the thought from the text before `</think>`.
+        @Test(arguments: [false, true])
+        func toolRoundReasoningIsSentBackInTheContent(_ streaming: Bool) async throws {
+            let (model, log) = makeScriptedMLXModel(outputs: [
+                #"<think>thought</think><tool_call>{"name": "getWeather", "arguments": {"city": "Paris"}}</tool_call>"#,
+                "answer",
+            ])
+            let session = LanguageModelSession(model: model, tools: [WeatherTool()])
+            let response = try await respond(session, to: "Weather in Paris?", streaming: streaming)
+            #expect(response.content == "answer")
+            #expect(mlxReasoning(in: response.transcriptEntries) == ["thought"])
+            let prompts = log.promptTexts
+            try #require(prompts.count == 2)
+            #expect(prompts[1].contains("assistant:\n<think>thought</think><tool_call>getWeather</tool_call>"))
+            await model.removeFromCache()
+        }
+
+        // Gemma 4's labeled channels need a label, and its template doesn't read a thought from the content.
+        // Muse Glimmer's start delimiter belongs to a frame's header.
+        @Test(
+            arguments: [
+                (ReasoningConfig.gemma4, "<|channel>thought\nthought<channel|>"),
+                (OnyxReasoningProtocol.glimmer, "to=self<|message|>thought<|eom|>"),
+            ],
+            [false, true]
+        )
+        func toolRoundReasoningWithoutTextDelimitersStaysOutOfTheContent(
+            _ protocolAndThought: (reasoning: ReasoningConfig, thought: String),
+            streaming: Bool
+        ) async throws {
+            let (model, log) = makeScriptedMLXModel(
+                outputs: [
+                    protocolAndThought.thought
+                        + #"<tool_call>{"name": "getWeather", "arguments": {"city": "Paris"}}</tool_call>"#,
+                    "answer",
+                ],
+                reasoning: protocolAndThought.reasoning
+            )
+            let session = LanguageModelSession(model: model, tools: [WeatherTool()])
+            let response = try await respond(session, to: "Weather in Paris?", streaming: streaming)
+            #expect(response.content == "answer")
+            #expect(mlxReasoning(in: response.transcriptEntries) == ["thought"])
+            let prompts = log.promptTexts
+            try #require(prompts.count == 2)
+            #expect(prompts[1].contains("assistant:\n<tool_call>getWeather</tool_call>"))
+            #expect(!prompts[1].contains("thought"))
+            await model.removeFromCache()
+        }
+
+        private func respond(
+            _ session: LanguageModelSession,
+            to prompt: String,
+            streaming: Bool
+        ) async throws -> LanguageModelSession.Response<String> {
+            if streaming {
+                return try await session.streamResponse(to: prompt, options: options).collect()
+            }
+            return try await session.respond(to: prompt, options: options)
+        }
+
+        private func mlxReasoning(in entries: ArraySlice<Transcript.Entry>) -> [String] {
+            entries.compactMap { entry in
+                guard case .reasoning(let reasoning) = entry, reasoning.origin == .mlx else { return nil }
+                return reasoning.segments.map { segment in
+                    if case .text(let text) = segment { text.content } else { "" }
+                }.joined()
+            }
         }
     }
 #endif  // MLX

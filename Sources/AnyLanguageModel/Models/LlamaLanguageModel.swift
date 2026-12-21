@@ -124,6 +124,12 @@ import Foundation
     /// let hubModel = LlamaLanguageModel(modelId: "ggml-org/gemma-3-4b-it-GGUF:Q4_K_M")
     /// ```
     ///
+    /// llama.cpp takes a 32-bit sampling seed.
+    /// The model keeps the low 32 bits of the seed
+    /// in ``GenerationOptions/SamplingMode/random(top:seed:)``
+    /// and ``GenerationOptions/SamplingMode/random(probabilityThreshold:seed:)``,
+    /// so a seed above `UInt32.max` doesn't cause an error.
+    ///
     /// llama.cpp's Metal backend stops a process with an assertion
     /// if the process exits while a model has layers on the GPU.
     /// So the model registers an exit handler when a load ends,
@@ -1666,13 +1672,13 @@ import Foundation
                     llama_sampler_chain_add(sampler, llama_sampler_init_top_k(Int32(k)))
                     llama_sampler_chain_add(sampler, llama_sampler_init_top_p(1.0, 1))
                     llama_sampler_chain_add(sampler, llama_sampler_init_temp(effectiveTemperature))
-                    let samplingSeed = seed.map(UInt32.init) ?? options.seed
+                    let samplingSeed = seed.map { UInt32(truncatingIfNeeded: $0) } ?? options.seed
                     llama_sampler_chain_add(sampler, llama_sampler_init_dist(samplingSeed))
                 case .nucleus(let threshold, let seed):
                     llama_sampler_chain_add(sampler, llama_sampler_init_top_k(0))
                     llama_sampler_chain_add(sampler, llama_sampler_init_top_p(Float(threshold), 1))
                     llama_sampler_chain_add(sampler, llama_sampler_init_temp(effectiveTemperature))
-                    let samplingSeed = seed.map(UInt32.init) ?? options.seed
+                    let samplingSeed = seed.map { UInt32(truncatingIfNeeded: $0) } ?? options.seed
                     llama_sampler_chain_add(sampler, llama_sampler_init_dist(samplingSeed))
                 }
                 return
@@ -1969,6 +1975,7 @@ import Foundation
                 cachedTokenCount: startIndex
             )
             var decodedTokens = promptTokens
+            var utf8 = UTF8PieceDecoder()
 
             for _ in 0 ..< maxTokens {
                 #if DEBUG
@@ -1990,10 +1997,8 @@ import Foundation
                 }
 
                 // Convert token to text and yield it
-                if let tokenText = tokenToText(vocab: vocab, token: nextToken) {
-                    guard onToken(tokenText) else {
-                        break
-                    }
+                if let piece = tokenToBytes(vocab: vocab, token: nextToken) {
+                    guard utf8.append(piece, to: onToken) else { break }
                 }
 
                 // Prepare batch for next token
@@ -2015,6 +2020,7 @@ import Foundation
                 decodedTokens.append(nextToken)
             }
 
+            utf8.finish(to: onToken)
             recordCachedTokens(decodedTokens, context: context)
             return counts.value
         }
@@ -2129,6 +2135,7 @@ import Foundation
             }
             defer { llama_sampler_free(samplerPtr) }
 
+            var utf8 = UTF8PieceDecoder()
             var batch = llama_batch_init(1, 0, 1)
             defer { llama_batch_free(batch) }
 
@@ -2150,10 +2157,8 @@ import Foundation
                     break
                 }
 
-                if let tokenText = tokenToText(vocab: vocab, token: nextToken) {
-                    guard onToken(tokenText) else {
-                        break
-                    }
+                if let piece = tokenToBytes(vocab: vocab, token: nextToken) {
+                    guard utf8.append(piece, to: onToken) else { break }
                 }
 
                 batch.n_tokens = 1
@@ -2172,6 +2177,7 @@ import Foundation
                 }
                 sampleIndex = 0
             }
+            utf8.finish(to: onToken)
             return counts.value
         }
 
@@ -2608,7 +2614,7 @@ import Foundation
             return Array(UnsafeBufferPointer(start: tokens, count: Int(tokenCount)))
         }
 
-        private func tokenToText(vocab: OpaquePointer, token: llama_token) -> String? {
+        private func tokenToBytes(vocab: OpaquePointer, token: llama_token) -> [UInt8]? {
             // First attempt with a reasonable buffer
             var cap: Int32 = 64
             var buf = UnsafeMutablePointer<CChar>.allocate(capacity: Int(cap))
@@ -2641,11 +2647,15 @@ import Foundation
             let count = Int(max(0, written))
             if count == 0 { return nil }
 
-            // Create String from exact byte count (no reliance on NUL termination)
+            // Exact byte count (no reliance on NUL termination). A piece may end mid-character.
             let rawPtr = UnsafeRawPointer(buf)
             let u8Ptr = rawPtr.assumingMemoryBound(to: UInt8.self)
             let bytes = UnsafeBufferPointer(start: u8Ptr, count: count)
-            return String(decoding: bytes, as: UTF8.self)
+            return Array(bytes)
+        }
+
+        private func tokenToText(vocab: OpaquePointer, token: llama_token) -> String? {
+            tokenToBytes(vocab: vocab, token: token).map { String(decoding: $0, as: UTF8.self) }
         }
     }
 
@@ -2692,3 +2702,59 @@ import Foundation
         }
     }
 #endif  // Llama
+
+/// Joins token pieces into text without splitting a multi-byte UTF-8 character across two
+/// pieces, which would otherwise decode as U+FFFD (an emoji is often two tokens).
+struct UTF8PieceDecoder {
+    private var pending: [UInt8] = []
+
+    mutating func append(_ bytes: [UInt8]) -> String {
+        pending.append(contentsOf: bytes)
+        let cut = Self.completePrefixLength(pending)
+        guard cut > 0 else { return "" }
+        let text = String(decoding: pending[..<cut], as: UTF8.self)
+        pending.removeFirst(cut)
+        return text
+    }
+
+    mutating func finish() -> String {
+        defer { pending.removeAll() }
+        return pending.isEmpty ? "" : String(decoding: pending, as: UTF8.self)
+    }
+
+    mutating func append(_ bytes: [UInt8], to onToken: (String) -> Bool) -> Bool {
+        let text = append(bytes)
+        guard text.isEmpty || onToken(text) else {
+            pending.removeAll()
+            return false
+        }
+        return true
+    }
+
+    mutating func finish(to onToken: (String) -> Bool) {
+        let tail = finish()
+        if !tail.isEmpty { _ = onToken(tail) }
+    }
+
+    static func completePrefixLength(_ bytes: [UInt8]) -> Int {
+        let count = bytes.count
+        var index = count - 1
+        let floor = max(0, count - 3)
+        while index >= floor {
+            let byte = bytes[index]
+            if byte & 0b1100_0000 == 0b1000_0000 {
+                index -= 1
+                continue
+            }
+            let needed: Int
+            switch byte {
+            case 0xC2 ... 0xDF: needed = 2
+            case 0xE0 ... 0xEF: needed = 3
+            case 0xF0 ... 0xF4: needed = 4
+            default: return count
+            }
+            return count - index < needed ? index : count
+        }
+        return count
+    }
+}

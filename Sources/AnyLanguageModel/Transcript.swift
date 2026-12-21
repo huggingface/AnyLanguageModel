@@ -847,6 +847,7 @@ extension Transcript.Reasoning {
     /// given back only to that provider.
     enum Origin: String, Sendable, Equatable, CaseIterable {
         case anthropic
+        case mlx
         case ollama
         /// OpenAI's Chat Completions API, or another host that serves it.
         case chatCompletions = "openai.chatCompletions"
