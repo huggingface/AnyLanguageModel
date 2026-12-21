@@ -165,6 +165,180 @@ struct AnthropicLanguageModelTests {
     }
 }
 
+@Suite("Anthropic streamed content_block_start")
+struct AnthropicStreamedContentBlockStartTests {
+    private static func encode(_ object: [String: Any]) throws -> String {
+        String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+    }
+
+    private static func eventStream(_ events: [[String: Any]]) throws -> FakeTransport.Reply {
+        .init(chunks: try events.map { "data: \(try encode($0))\n\n" })
+    }
+
+    private static func startMessage(usage: [String: Any]? = nil) -> [String: Any] {
+        var message: [String: Any] = [
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "test", "content": [],
+        ]
+        if let usage { message["usage"] = usage }
+        return ["type": "message_start", "message": message]
+    }
+
+    private static func messages(in body: Data) throws -> [JSONValue] {
+        let json = try JSONDecoder().decode(JSONValue.self, from: body)
+        return try #require(json.objectValue?["messages"]?.arrayValue)
+    }
+
+    @Test func initialTextInContentBlockStartIsYieldedAndCombinedWithDeltas() async throws {
+        let transport = FakeTransport(replies: [
+            try Self.eventStream([
+                Self.startMessage(),
+                ["type": "content_block_start", "index": 0, "content_block": ["type": "text", "text": "Hello"]],
+                ["type": "content_block_delta", "index": 0, "delta": ["type": "text_delta", "text": " world"]],
+                ["type": "content_block_stop", "index": 0],
+                ["type": "message_stop"],
+            ])
+        ])
+        let model = AnthropicLanguageModel(apiKey: "test", model: "test", transport: transport)
+        let session = LanguageModelSession(model: model)
+
+        var snapshots: [String] = []
+        for try await snapshot in session.streamResponse(to: "Greet") {
+            snapshots.append(snapshot.content)
+        }
+
+        #expect(snapshots == ["Hello", "Hello world"])
+    }
+
+    @Test func initialTextInContentBlockStartWithoutDeltasIsYieldedWithUsage() async throws {
+        let transport = FakeTransport(replies: [
+            try Self.eventStream([
+                Self.startMessage(usage: ["input_tokens": 11, "output_tokens": 0]),
+                ["type": "content_block_start", "index": 0, "content_block": ["type": "text", "text": "Hello"]],
+                ["type": "content_block_stop", "index": 0],
+                [
+                    "type": "message_delta",
+                    "delta": ["stop_reason": "end_turn"],
+                    "usage": ["output_tokens": 5],
+                ],
+                ["type": "message_stop"],
+            ])
+        ])
+        let model = AnthropicLanguageModel(apiKey: "test", model: "test", transport: transport)
+        let session = LanguageModelSession(model: model)
+
+        let response = try await session.streamResponse(to: "Greet").collect()
+
+        #expect(response.content == "Hello")
+        #expect(response.requests.total.input.totalTokenCount == 11)
+        #expect(response.requests.total.output.totalTokenCount == 5)
+    }
+
+    @Test func emptyTextInContentBlockStartDoesNotYieldEmptySnapshot() async throws {
+        let transport = FakeTransport(replies: [
+            try Self.eventStream([
+                Self.startMessage(),
+                ["type": "content_block_start", "index": 0, "content_block": ["type": "text", "text": ""]],
+                ["type": "content_block_delta", "index": 0, "delta": ["type": "text_delta", "text": "Hello"]],
+                ["type": "content_block_stop", "index": 0],
+                ["type": "message_stop"],
+            ])
+        ])
+        let model = AnthropicLanguageModel(apiKey: "test", model: "test", transport: transport)
+        let session = LanguageModelSession(model: model)
+
+        var snapshots: [String] = []
+        for try await snapshot in session.streamResponse(to: "Greet") {
+            snapshots.append(snapshot.content)
+        }
+
+        #expect(snapshots == ["Hello"])
+    }
+
+    @Test(arguments: [false, true])
+    func initialTextInContentBlockStartWorksForStructuredStreaming(withDelta: Bool) async throws {
+        var events: [[String: Any]] = [Self.startMessage()]
+        if withDelta {
+            events.append([
+                "type": "content_block_start", "index": 0,
+                "content_block": ["type": "text", "text": #"{"summary":"Sun"#],
+            ])
+            events.append([
+                "type": "content_block_delta", "index": 0,
+                "delta": ["type": "text_delta", "text": #"ny","temperatureCelsius":22}"#],
+            ])
+        } else {
+            events.append([
+                "type": "content_block_start", "index": 0,
+                "content_block": ["type": "text", "text": #"{"summary":"Sunny","temperatureCelsius":22}"#],
+            ])
+        }
+        events.append(["type": "content_block_stop", "index": 0])
+        events.append(["type": "message_stop"])
+
+        let transport = FakeTransport(replies: [try Self.eventStream(events)])
+        let model = AnthropicLanguageModel(apiKey: "test", model: "test", transport: transport)
+        let session = LanguageModelSession(model: model)
+
+        let response = try await session.streamResponse(
+            to: "Forecast",
+            generating: AnthropicStructuredForecast.self
+        ).collect()
+
+        #expect(response.content.summary == "Sunny")
+        #expect(response.content.temperatureCelsius == 22)
+    }
+
+    @Test func initialTextBeforeStreamedToolCallMatchesInFlightAndReplayedTranscript() async throws {
+        let transport = FakeTransport(replies: [
+            try Self.eventStream([
+                Self.startMessage(),
+                ["type": "content_block_start", "index": 0, "content_block": ["type": "text", "text": "Let me "]],
+                ["type": "content_block_delta", "index": 0, "delta": ["type": "text_delta", "text": "check."]],
+                ["type": "content_block_stop", "index": 0],
+                [
+                    "type": "content_block_start", "index": 1,
+                    "content_block": ["type": "tool_use", "id": "call_1", "name": "getWeather", "input": [:]],
+                ],
+                [
+                    "type": "content_block_delta", "index": 1,
+                    "delta": ["type": "input_json_delta", "partial_json": #"{"city":"Paris"}"#],
+                ],
+                ["type": "content_block_stop", "index": 1],
+                ["type": "message_stop"],
+            ]),
+            try Self.eventStream([
+                Self.startMessage(),
+                ["type": "content_block_start", "index": 0, "content_block": ["type": "text", "text": "Sunny."]],
+                ["type": "content_block_stop", "index": 0],
+                ["type": "message_stop"],
+            ]),
+            try Self.eventStream([
+                Self.startMessage(),
+                ["type": "content_block_start", "index": 0, "content_block": ["type": "text", "text": "Done."]],
+                ["type": "content_block_stop", "index": 0],
+                ["type": "message_stop"],
+            ]),
+        ])
+        let model = AnthropicLanguageModel(apiKey: "test", model: "test", transport: transport)
+        let session = LanguageModelSession(model: model, tools: [WeatherTool()])
+
+        let first = try await session.streamResponse(to: "Weather in Paris?").collect().content
+        _ = try await session.streamResponse(to: "Thanks").collect()
+
+        #expect(first == "Let me check.Sunny.")
+        try #require(transport.bodies.count == 3)
+        let inFlight = try Self.messages(in: transport.bodies[1])
+        let replayed = try Self.messages(in: transport.bodies[2])
+        let inFlightAssistant = try #require(inFlight.first { $0.objectValue?["role"] == .string("assistant") })
+        let replayedAssistant = try #require(replayed.first { $0.objectValue?["role"] == .string("assistant") })
+        let inFlightBlocks = try #require(inFlightAssistant.objectValue?["content"]?.arrayValue)
+        let replayedBlocks = try #require(replayedAssistant.objectValue?["content"]?.arrayValue)
+        #expect(inFlightBlocks.first?.objectValue?["text"] == .string("Let me check."))
+        #expect(replayedBlocks.first?.objectValue?["text"] == .string("Let me check."))
+        #expect(inFlightAssistant == replayedAssistant)
+    }
+}
+
 #if canImport(Darwin) && !canImport(AsyncHTTPClient)
 
     @Generable

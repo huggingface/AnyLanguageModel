@@ -766,7 +766,14 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                             switch event {
                             case .contentBlockStart(let start):
                                 blocks[start.index] = AnthropicStreamBlock(start.contentBlock)
-                                if let reasoning = blocks[start.index]?.reasoningEntry {
+                                if start.contentBlock.type == "text", let text = start.contentBlock.text, !text.isEmpty
+                                {
+                                    state.text += text
+                                    if let current = snapshot() {
+                                        lastSnapshot = current
+                                        continuation.yield(current)
+                                    }
+                                } else if let reasoning = blocks[start.index]?.reasoningEntry {
                                     state.entries.append(.reasoning(reasoning))
                                     if let current = snapshot() { lastSnapshot = current; continuation.yield(current) }
                                 }
