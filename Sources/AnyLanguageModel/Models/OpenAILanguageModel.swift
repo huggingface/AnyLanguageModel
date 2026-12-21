@@ -1047,7 +1047,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     }
                                 }
                             }
-                            toolCalls = calls.toolCalls
+                            toolCalls = try calls.toolCalls
                         }
 
                         let reasoning = roundReasoning.entry
@@ -2137,6 +2137,11 @@ private struct OpenAIStreamedToolCall {
 /// Accumulates streamed Chat Completions tool call deltas across OpenAI-compatible servers,
 /// preserving non-empty IDs on continuation deltas, handling omitted indices, and keeping
 /// distinct IDs separate when a server reuses an index.
+///
+/// A nameless, indexless delta that first supplies an ID continues
+/// the one open call that has no ID yet.
+/// If more than one such call is open, the delta can't be routed,
+/// and ``toolCalls`` throws instead of returning split fragments.
 private struct OpenAIStreamedToolCalls {
     private struct Entry {
         var index: Int?
@@ -2147,10 +2152,12 @@ private struct OpenAIStreamedToolCalls {
     private var slotByID: [String: Int] = [:]
     private var activeSlotByIndex: [Int: Int] = [:]
     private var lastSlot: Int?
+    private var unresolvedID: String?
 
     mutating func append(_ delta: OpenAIStreamedToolCall.Delta) {
         let deltaID = delta.id.flatMap { $0.isEmpty ? nil : $0 }
-        let slot = resolveSlot(index: delta.index, id: deltaID)
+        let startsNamedCall = delta.function?.name?.isEmpty == false
+        let slot = resolveSlot(index: delta.index, id: deltaID, startsNamedCall: startsNamedCall)
 
         if let deltaID {
             entries[slot].call.id = deltaID
@@ -2170,6 +2177,21 @@ private struct OpenAIStreamedToolCalls {
     }
 
     var toolCalls: [OpenAIToolCall] {
+        get throws {
+            if let unresolvedID {
+                throw LanguageModelSession.GenerationError.decodingFailure(
+                    .init(
+                        debugDescription:
+                            "Streamed tool call delta with ID '\(unresolvedID)' has no index or name "
+                            + "and matches more than one open tool call"
+                    )
+                )
+            }
+            return orderedToolCalls
+        }
+    }
+
+    private var orderedToolCalls: [OpenAIToolCall] {
         if entries.allSatisfy({ $0.index != nil }) {
             return entries.enumerated()
                 .sorted { lhs, rhs in
@@ -2182,7 +2204,7 @@ private struct OpenAIStreamedToolCalls {
         return entries.map(\.call.toolCall)
     }
 
-    private mutating func resolveSlot(index: Int?, id: String?) -> Int {
+    private mutating func resolveSlot(index: Int?, id: String?, startsNamedCall: Bool) -> Int {
         if let id, let existing = slotByID[id] {
             return existing
         }
@@ -2195,13 +2217,30 @@ private struct OpenAIStreamedToolCalls {
         if let index {
             return createSlot(index: index)
         }
-        if id != nil {
+        if let id {
+            if !startsNamedCall {
+                let candidates = openSlotsWithoutID
+                if candidates.count == 1 {
+                    return candidates[0]
+                }
+                if candidates.count > 1 {
+                    unresolvedID = unresolvedID ?? id
+                }
+            }
             return createSlot(index: nil)
         }
         if let lastSlot {
             return lastSlot
         }
         return createSlot(index: nil)
+    }
+
+    /// Calls without an ID that can still receive deltas:
+    /// the active call for each index, and the most recent call.
+    private var openSlotsWithoutID: [Int] {
+        var slots = Set(activeSlotByIndex.values)
+        if let lastSlot { slots.insert(lastSlot) }
+        return slots.filter { entries[$0].call.id == nil }.sorted()
     }
 
     private mutating func createSlot(index: Int?) -> Int {

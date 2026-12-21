@@ -869,6 +869,62 @@ import Testing
             #expect(try calls.map { try $0.arguments.value(String.self, forProperty: "city") } == ["Paris", "London"])
         }
 
+        @Test func streamedIndexlessToolCallWithLateIDStaysOneCall() async throws {
+            let stream =
+                chunk(
+                    #"{"role": "assistant", "tool_calls": [{"function": {"name": "getWeather", "arguments": "{\"unit\": \"celsius\", \"city\": \""}}]}"#
+                )
+                + chunk(#"{"tool_calls": [{"id": "A", "function": {"arguments": "Paris\"}"}}]}"#)
+                + chunk("{}", finish: #""tool_calls""#) + "data: [DONE]\n\n"
+            ToolCallHistoryURLProtocol.reset(responses: [stream, textStream("Sunny.")])
+            let model = OpenAILanguageModel(
+                apiKey: "test",
+                model: "test",
+                transport: ToolCallHistoryURLProtocol.makeSession()
+            )
+            let session = LanguageModelSession(model: model, tools: [ReorderedWeatherTool()])
+            for try await _ in session.streamResponse(to: "Weather in Paris?") {}
+
+            let bodies = ToolCallHistoryURLProtocol.recordedBodies
+            try #require(bodies.count == 2)
+            let ids = try recordedToolCallIDs(in: bodies[1])
+            #expect(ids.assistant == ["A"])
+            #expect(ids.tool == ["A"])
+            let calls = transcriptToolCalls(in: session)
+            #expect(calls.map(\.id) == ["A"])
+            #expect(calls.map(\.toolName) == ["getWeather"])
+            #expect(try calls.map { try $0.arguments.value(String.self, forProperty: "city") } == ["Paris"])
+            let outputs = session.transcript.compactMap { entry -> Transcript.ToolOutput? in
+                if case .toolOutput(let output) = entry { output } else { nil }
+            }
+            #expect(outputs.map(\.id) == ["A"])
+        }
+
+        @Test func streamedLateIDMatchingSeveralOpenCallsFailsBeforeAnyCallRuns() async throws {
+            let stream =
+                chunk(
+                    #"{"role": "assistant", "tool_calls": [{"index": 0, "function": {"name": "getWeather", "arguments": "{\"unit\": \"celsius\", \"city\": \""}}]}"#
+                )
+                + chunk(
+                    #"{"tool_calls": [{"index": 1, "function": {"name": "getWeather", "arguments": "{\"unit\": \"celsius\", \"city\": \""}}]}"#
+                )
+                + chunk(#"{"tool_calls": [{"id": "A", "function": {"arguments": "Paris\"}"}}]}"#)
+                + chunk("{}", finish: #""tool_calls""#) + "data: [DONE]\n\n"
+            ToolCallHistoryURLProtocol.reset(responses: [stream, textStream("Sunny.")])
+            let model = OpenAILanguageModel(
+                apiKey: "test",
+                model: "test",
+                transport: ToolCallHistoryURLProtocol.makeSession()
+            )
+            let session = LanguageModelSession(model: model, tools: [ReorderedWeatherTool()])
+            await #expect(throws: LanguageModelSession.GenerationError.self) {
+                for try await _ in session.streamResponse(to: "Weather in Paris?") {}
+            }
+
+            #expect(ToolCallHistoryURLProtocol.recordedBodies.count == 1)
+            #expect(transcriptToolCalls(in: session).isEmpty)
+        }
+
         @Test func streamedParallelToolCallsReusingTheSameIndexStaySeparate() async throws {
             let stream =
                 chunk(
