@@ -1263,6 +1263,10 @@ struct GeminiCustomOptionsTests {
         }
 
         /// A model whose load fails, so a request that reaches loading throws a different error.
+        ///
+        /// Creating an `MLXLanguageModel` sets MLX's cache limit, which needs MLX's Metal library,
+        /// so the tests that use this model have the same gate as the MLX model tests.
+        /// `presenceWindowValidation` checks the same rule without MLX.
         private static let unloadableModel = MLXLanguageModel(
             modelId: "missing-presence-penalty-model",
             directory: FileManager.default.temporaryDirectory
@@ -1278,7 +1282,7 @@ struct GeminiCustomOptionsTests {
             }
         }
 
-        @Test(.enabled(if: Int.bitWidth > 32), arguments: [false, true])
+        @Test(.enabled(if: shouldRunMLXTests && Int.bitWidth > 32), arguments: [false, true])
         func oversizedPresenceWindowThrowsBeforeLoading(streaming: Bool) async throws {
             let oversized = try #require(Int(exactly: Int64(Int32.max) + 1))
             let options = Self.presenceOptions(penalty: 1.5, contextSize: oversized)
@@ -1287,7 +1291,7 @@ struct GeminiCustomOptionsTests {
             }
         }
 
-        @Test(.enabled(if: Int.bitWidth > 32), arguments: [false, true])
+        @Test(.enabled(if: shouldRunMLXTests && Int.bitWidth > 32), arguments: [false, true])
         func disabledPresencePenaltyIgnoresOversizedWindow(streaming: Bool) async throws {
             let oversized = try #require(Int(exactly: Int64(Int32.max) + 1))
             for penalty in [nil, 0] as [Float?] {
