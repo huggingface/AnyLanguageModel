@@ -11,7 +11,7 @@ import Testing
     import struct MLXLMCommon.ReasoningConfig
     import struct MLXLMCommon.ToolCall
 
-    private let shouldRunMLXTests = {
+    let shouldRunMLXTests = {
         // Enable when explicitly requested via environment variable
         if ProcessInfo.processInfo.environment["ENABLE_MLX_TESTS"] != nil {
             return true

@@ -1480,12 +1480,14 @@ mlxOptions.additionalContext = [
     "turn_count": .int(3),
     "verbose": .bool(true),
 ]
-// Override the sampler. Unset fields inherit from GenerationOptions.sampling.
+// Override the sampler. Unset topP and topK inherit from GenerationOptions.sampling.
 mlxOptions.topP = 0.9
 mlxOptions.topK = 40
 mlxOptions.minP = 0.05
 mlxOptions.repetitionPenalty = 1.1
 mlxOptions.repetitionContextSize = 64
+mlxOptions.presencePenalty = 1.5
+mlxOptions.presenceContextSize = 64
 options[custom: MLXLanguageModel.self] = mlxOptions
 
 let response = try await session.respond(
@@ -1503,10 +1505,28 @@ By default, images are passed through without an explicit resize override
 You can also set `additionalContext` to provide extra JSON template variables
 for model-specific chat templates.
 
-The sampling fields (`topP`, `topK`, `minP`, `repetitionPenalty`, `repetitionContextSize`)
+The `topP` and `topK` fields
 override the matching values from `GenerationOptions.sampling`.
 Leave them `nil` to inherit those values,
 or to use MLX's defaults when neither is set.
+
+`GenerationOptions.sampling` has no value for the other sampler fields,
+so leaving one of them `nil` uses its default:
+
+| Field                   | Regular generation | Structured generation |
+| ----------------------- | ------------------ | --------------------- |
+| `minP`                  | `0`                | `0`                   |
+| `repetitionPenalty`     | none               | `1.1`                 |
+| `repetitionContextSize` | `20`               | `64`                  |
+| `presencePenalty`       | none               | none                  |
+| `presenceContextSize`   | `20`               | `20`                  |
+
+A positive `presencePenalty` lowers the scores of tokens
+that appear in the last `presenceContextSize` tokens.
+A `nil` or `0` penalty, or a window of `0` or less, turns the presence penalty off.
+While the penalty is on,
+a window larger than `Int32.max` makes the request throw
+`MLXLanguageModelError.invalidPresenceContextSize` before the model loads.
 
 GPU cache behavior can be configured when creating the model:
 

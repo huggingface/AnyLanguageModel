@@ -333,6 +333,21 @@ import Foundation
             /// Set this to `nil` to use `20` for regular generation or `64` for structured generation.
             public var repetitionContextSize: Int?
 
+            /// Additive penalty applied to tokens that appear in the recent context.
+            ///
+            /// Set this to `nil` or `0` to use no presence penalty.
+            public var presencePenalty: Float?
+
+            /// Number of recent tokens considered by the presence penalty.
+            ///
+            /// Set this to `nil` to use `20`.
+            /// Set this to `0` or less to use no presence penalty.
+            /// MLX can't use a window larger than `Int32.max`,
+            /// so when the presence penalty is active, a larger value makes a request throw
+            /// ``MLXLanguageModelError/invalidPresenceContextSize``
+            /// before the model loads.
+            public var presenceContextSize: Int?
+
             /// Creates MLX-specific generation options.
             ///
             /// - Parameters:
@@ -353,6 +368,8 @@ import Foundation
             ///     to neutralize the penalty explicitly.
             ///   - repetitionContextSize: Repetition-penalty token window. Defaults to `nil`
             ///     (`20` for regular generation or `64` for structured generation).
+            ///   - presencePenalty: Additive presence penalty. Defaults to `nil` (disabled).
+            ///   - presenceContextSize: Presence-penalty token window. Defaults to `nil` (`20`).
             public init(
                 kvCache: KVCache,
                 userInputProcessing: UserInputProcessing?,
@@ -361,7 +378,9 @@ import Foundation
                 topK: Int? = nil,
                 minP: Float? = nil,
                 repetitionPenalty: Float? = nil,
-                repetitionContextSize: Int? = nil
+                repetitionContextSize: Int? = nil,
+                presencePenalty: Float? = nil,
+                presenceContextSize: Int? = nil
             ) {
                 self.kvCache = kvCache
                 self.additionalContext = additionalContext
@@ -371,6 +390,8 @@ import Foundation
                 self.minP = minP
                 self.repetitionPenalty = repetitionPenalty
                 self.repetitionContextSize = repetitionContextSize
+                self.presencePenalty = presencePenalty
+                self.presenceContextSize = presenceContextSize
             }
 
             /// Default MLX generation options used when none are provided at runtime.
@@ -1144,6 +1165,7 @@ import Foundation
             includeSchemaInPrompt: Bool,
             options: GenerationOptions
         ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
+            try validatePresencePenalty(options)
             guard Self.acquireGenerationSlot(for: session) else {
                 throw Self.concurrentSessionError()
             }
@@ -1403,6 +1425,15 @@ import Foundation
                         options: options
                     )
                 }
+            }
+            do {
+                try validatePresencePenalty(options)
+            } catch {
+                let stream: AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> =
+                    .init { continuation in
+                        continuation.finish(throwing: error)
+                    }
+                return LanguageModelSession.ResponseStream(stream: stream)
             }
             guard Self.acquireGenerationSlot(for: session) else {
                 let error = Self.concurrentSessionError()
@@ -1746,6 +1777,21 @@ import Foundation
         }
     }
 
+    /// Throws if the presence penalty is active
+    /// and MLX can't make a token window of the requested size.
+    ///
+    /// MLX makes a window only for a nonzero penalty and a positive size,
+    /// and converts the size to `Int32`, which stops the process if the size is larger.
+    /// Both ``toGenerateParameters(_:)`` and ``toStructuredGenerateParameters(_:)``
+    /// pass the same presence values, so one check covers both.
+    func validatePresencePenalty(_ options: GenerationOptions) throws {
+        guard let custom = options[custom: MLXLanguageModel.self],
+            let penalty = custom.presencePenalty, penalty != 0,
+            let size = custom.presenceContextSize, size > Int(Int32.max)
+        else { return }
+        throw MLXLanguageModelError.invalidPresenceContextSize
+    }
+
     func toGenerateParameters(_ options: GenerationOptions) -> MLXLMCommon.GenerateParameters {
         let custom = options[custom: MLXLanguageModel.self]
         let derived = samplingDerivedParameters(from: options)
@@ -1761,6 +1807,8 @@ import Foundation
             minP: custom?.minP ?? 0.0,
             repetitionPenalty: custom?.repetitionPenalty,
             repetitionContextSize: custom?.repetitionContextSize ?? 20,
+            presencePenalty: custom?.presencePenalty,
+            presenceContextSize: custom?.presenceContextSize ?? 20,
             seed: derived.seed
         )
     }
@@ -1781,6 +1829,8 @@ import Foundation
             minP: custom?.minP ?? 0.0,
             repetitionPenalty: custom?.repetitionPenalty ?? 1.1,
             repetitionContextSize: custom?.repetitionContextSize ?? 64,
+            presencePenalty: custom?.presencePenalty,
+            presenceContextSize: custom?.presenceContextSize ?? 20,
             seed: derived.seed
         )
     }
@@ -2112,6 +2162,9 @@ import Foundation
     public enum MLXLanguageModelError: Error, LocalizedError {
         case invalidVocabSize
         case unsupportedJSONValueType
+        /// The presence penalty is active,
+        /// and its context size is larger than MLX supports (`Int32.max`).
+        case invalidPresenceContextSize
 
         public var errorDescription: String? {
             switch self {
@@ -2119,6 +2172,8 @@ import Foundation
                 return "Invalid vocabulary size for model output"
             case .unsupportedJSONValueType:
                 return "Unsupported JSON value type for schema conversion"
+            case .invalidPresenceContextSize:
+                return "Presence context size is larger than MLX supports (\(Int32.max) tokens)"
             }
         }
     }

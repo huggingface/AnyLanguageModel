@@ -1143,6 +1143,8 @@ struct GeminiCustomOptionsTests {
             #expect(params.minP == 0)
             #expect(params.repetitionPenalty == Float(1.1))
             #expect(params.repetitionContextSize == 64)
+            #expect(params.presencePenalty == nil)
+            #expect(params.presenceContextSize == 20)
         }
 
         @Test(arguments: [false, true])
@@ -1175,7 +1177,9 @@ struct GeminiCustomOptionsTests {
                 topK: 0,
                 minP: 0.1,
                 repetitionPenalty: 1.0,
-                repetitionContextSize: 128
+                repetitionContextSize: 128,
+                presencePenalty: 1.5,
+                presenceContextSize: 64
             )
             let params = toStructuredGenerateParameters(options)
             #expect(params.temperature == Float(0.7))
@@ -1184,6 +1188,120 @@ struct GeminiCustomOptionsTests {
             #expect(params.minP == Float(0.1))
             #expect(params.repetitionPenalty == 1.0)
             #expect(params.repetitionContextSize == 128)
+            #expect(params.presencePenalty == Float(1.5))
+            #expect(params.presenceContextSize == 64)
+        }
+
+        // MARK: - Presence penalty
+
+        @Test(arguments: [false, true])
+        func presencePenaltyIsOffByDefault(structured: Bool) {
+            for sampling: GenerationOptions.SamplingMode? in [nil, .random(top: 12), .greedy] {
+                for withCustomBlock in [false, true] {
+                    var options = GenerationOptions(sampling: sampling)
+                    if withCustomBlock {
+                        options[custom: MLXLanguageModel.self] = .default
+                    }
+                    let params = structured ? toStructuredGenerateParameters(options) : toGenerateParameters(options)
+                    #expect(params.presencePenalty == nil)
+                    #expect(params.presenceContextSize == 20)
+                }
+            }
+        }
+
+        @Test(arguments: [false, true], [0, 1.5, -0.5] as [Float])
+        func presencePenaltyIsForwarded(structured: Bool, penalty: Float) {
+            var options = GenerationOptions(sampling: .random(top: 12))
+            options[custom: MLXLanguageModel.self] = .init(
+                kvCache: .default,
+                userInputProcessing: nil,
+                additionalContext: nil,
+                presencePenalty: penalty,
+                presenceContextSize: 64
+            )
+            let params = structured ? toStructuredGenerateParameters(options) : toGenerateParameters(options)
+            #expect(params.presencePenalty == penalty)
+            #expect(params.presenceContextSize == 64)
+            // The presence options don't change the repetition defaults.
+            #expect(params.repetitionPenalty == (structured ? Float(1.1) : nil))
+            #expect(params.repetitionContextSize == (structured ? 64 : 20))
+        }
+
+        private static func presenceOptions(penalty: Float?, contextSize: Int?) -> GenerationOptions {
+            var options = GenerationOptions()
+            options[custom: MLXLanguageModel.self] = .init(
+                kvCache: .default,
+                userInputProcessing: nil,
+                additionalContext: nil,
+                presencePenalty: penalty,
+                presenceContextSize: contextSize
+            )
+            return options
+        }
+
+        @Test func presenceWindowValidation() throws {
+            let maximum = Int(Int32.max)
+            for size in [nil, 1, 20, maximum, 0, -1, Int.min] as [Int?] {
+                #expect(throws: Never.self) {
+                    try validatePresencePenalty(Self.presenceOptions(penalty: 1.5, contextSize: size))
+                }
+            }
+            // A disabled penalty never uses its window, so any size is accepted.
+            for penalty in [nil, 0] as [Float?] {
+                #expect(throws: Never.self) {
+                    try validatePresencePenalty(Self.presenceOptions(penalty: penalty, contextSize: Int.max))
+                }
+            }
+            #expect(throws: Never.self) { try validatePresencePenalty(GenerationOptions()) }
+            if Int.bitWidth > 32 {
+                for penalty in [1.5, -0.5] as [Float] {
+                    #expect(throws: MLXLanguageModelError.invalidPresenceContextSize) {
+                        try validatePresencePenalty(Self.presenceOptions(penalty: penalty, contextSize: Int.max))
+                    }
+                }
+            }
+        }
+
+        /// A model whose load fails, so a request that reaches loading throws a different error.
+        ///
+        /// Creating an `MLXLanguageModel` sets MLX's cache limit, which needs MLX's Metal library,
+        /// so the tests that use this model have the same gate as the MLX model tests.
+        /// `presenceWindowValidation` checks the same rule without MLX.
+        private static let unloadableModel = MLXLanguageModel(
+            modelId: "missing-presence-penalty-model",
+            directory: FileManager.default.temporaryDirectory
+                .appendingPathComponent("missing-presence-penalty-model-\(UUID().uuidString)")
+        )
+
+        private static func respond(streaming: Bool, options: GenerationOptions) async throws {
+            let session = LanguageModelSession(model: unloadableModel)
+            if streaming {
+                for try await _ in session.streamResponse(to: "Hello", options: options) {}
+            } else {
+                _ = try await session.respond(to: "Hello", options: options)
+            }
+        }
+
+        @Test(.enabled(if: shouldRunMLXTests && Int.bitWidth > 32), arguments: [false, true])
+        func oversizedPresenceWindowThrowsBeforeLoading(streaming: Bool) async throws {
+            let oversized = try #require(Int(exactly: Int64(Int32.max) + 1))
+            let options = Self.presenceOptions(penalty: 1.5, contextSize: oversized)
+            await #expect(throws: MLXLanguageModelError.invalidPresenceContextSize) {
+                try await Self.respond(streaming: streaming, options: options)
+            }
+        }
+
+        @Test(.enabled(if: shouldRunMLXTests && Int.bitWidth > 32), arguments: [false, true])
+        func disabledPresencePenaltyIgnoresOversizedWindow(streaming: Bool) async throws {
+            let oversized = try #require(Int(exactly: Int64(Int32.max) + 1))
+            for penalty in [nil, 0] as [Float?] {
+                let options = Self.presenceOptions(penalty: penalty, contextSize: oversized)
+                // The request reaches loading, which fails for this model.
+                let error = await #expect(throws: (any Error).self) {
+                    try await Self.respond(streaming: streaming, options: options)
+                }
+                #expect((error as? MLXLanguageModelError) != .invalidPresenceContextSize)
+            }
         }
 
         @Test func codable() throws {
