@@ -103,7 +103,7 @@ Add this package to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.4.1")
+    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.5.2")
 ]
 ```
 
@@ -134,7 +134,7 @@ To enable specific traits, specify them in your package's dependencies:
 dependencies: [
     .package(
         url: "https://github.com/huggingface/AnyLanguageModel.git",
-        from: "1.4.1",
+        from: "1.5.2",
         traits: ["CoreML", "MLX"] // Enable CoreML and MLX support
     )
 ]
@@ -151,11 +151,11 @@ dependencies: [
 > dependencies: [
 >     .package(
 >         url: "https://github.com/huggingface/AnyLanguageModel.git",
->         from: "1.4.1",
+>         from: "1.5.2",
 >         traits: ["CoreML", "MLX", "Llama"]
 >     ),
 >     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.0.0"),           // CoreML
->     .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.32.3")), // MLX
+>     .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.33.0")), // MLX
 >     .package(url: "https://github.com/mattt/llama.swift", .upToNextMajor(from: "3.0.0")),        // Llama
 > ]
 > ```
@@ -877,6 +877,10 @@ and when a session replays its transcript:
   Hosts that serve Chat Completions don't agree on these fields,
   so an entry goes back only in requests to the host that wrote it.
 
+`MLXLanguageModel` populates these entries too, but doesn't replay them from the transcript.
+During a response's tool rounds,
+it sends each thought back to models that mark it with tags in their text, such as Qwen3's `<think>`.
+
 For example, with Anthropic:
 
 ```swift
@@ -1437,7 +1441,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.4.1",
+    from: "1.5.2",
     traits: ["CoreML"]
 )
 ```
@@ -1513,6 +1517,31 @@ let model = MLXLanguageModel(
 )
 ```
 
+The configuration controls MLX's cache limit (`MLX.Memory.cacheLimit`),
+which is one setting for the whole process.
+All `MLXLanguageModel` instances, your app,
+and any other package that uses MLX share the same value.
+The model sets the idle limit when you create it and no generation is active,
+the active limit when a generation starts,
+and the idle limit again when the last active generation ends
+or when you remove a model from the cache.
+With more than one configuration,
+the model uses the largest active limit of the active generations
+and the largest idle limit of all configurations in the process.
+The model does not restore an earlier value,
+so a limit that your app or another package sets
+stays in effect only until the model's next change.
+To use one limit in the whole process,
+give all models a configuration with that value as both limits:
+
+```swift
+let limit = 256 * 1024 * 1024
+let model = MLXLanguageModel(
+    modelId: "mlx-community/Qwen3.5-4B-MLX-4bit",
+    gpuMemory: .init(activeCacheLimit: limit, idleCacheLimit: limit)
+)
+```
+
 Vision support depends on the specific MLX model you load.
 Use a vision‑capable model for multimodal prompts
 (for example, a VLM variant).
@@ -1534,7 +1563,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.4.1",
+    from: "1.5.2",
     traits: ["MLX"]
 )
 ```
@@ -1585,7 +1614,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.4.1",
+    from: "1.5.2",
     traits: ["Llama"]
 )
 ```

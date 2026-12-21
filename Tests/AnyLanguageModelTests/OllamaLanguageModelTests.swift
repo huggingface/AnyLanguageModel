@@ -364,3 +364,20 @@ struct OllamaTopLevelChatParametersTests {
         #expect(params["think"] == .string("high"))
     }
 }
+
+@Suite("Ollama sampling seed")
+struct OllamaSamplingSeedTests {
+    @Test(arguments: [
+        GenerationOptions.SamplingMode.random(top: 40, seed: .max),
+        GenerationOptions.SamplingMode.random(probabilityThreshold: 0.9, seed: .max),
+    ])
+    func limitsALargeSeedToIntMax(sampling: GenerationOptions.SamplingMode) {
+        let options = convertOptions(GenerationOptions(sampling: sampling))
+        #expect(options?["seed"] == .int(.max))
+    }
+
+    @Test func sendsASeedInRangeUnchanged() {
+        let options = convertOptions(GenerationOptions(sampling: .random(top: 40, seed: 42)))
+        #expect(options?["seed"] == .int(42))
+    }
+}

@@ -38,6 +38,64 @@ import Testing
             #expect(keptCount != candidateCount(after: withContextSize, vocabularySize: vocabularySize))
         }
 
+        /// llama.cpp takes a 32-bit seed, so the chain keeps the low 32 bits
+        /// of a sampling mode's 64-bit seed.
+        @Test(
+            "A sampling seed above UInt32.max keeps its low 32 bits",
+            arguments: [
+                (
+                    GenerationOptions.SamplingMode.random(top: 1000, seed: (1 << 32) + 7),
+                    GenerationOptions.SamplingMode.random(top: 1000, seed: 7)
+                ),
+                (
+                    GenerationOptions.SamplingMode.random(probabilityThreshold: 1, seed: (1 << 32) + 7),
+                    GenerationOptions.SamplingMode.random(probabilityThreshold: 1, seed: 7)
+                ),
+            ]
+        )
+        func largeSamplingSeedKeepsLow32Bits(
+            sampling: GenerationOptions.SamplingMode,
+            truncated: GenerationOptions.SamplingMode
+        ) throws {
+            let vocabularySize: Int32 = 1000
+            func draws(_ sampling: GenerationOptions.SamplingMode) throws -> [llama_token] {
+                let options = LlamaLanguageModel.ResolvedGenerationOptions(
+                    seed: 1,
+                    temperature: 1,
+                    repeatPenalty: 1,
+                    sampling: sampling
+                )
+                let chain = try #require(
+                    LlamaLanguageModel.makeSamplerChain(vocabularySize: vocabularySize, options: options)
+                )
+                defer { llama_sampler_free(chain) }
+                return (0 ..< 8).map { _ in selectedToken(after: chain, vocabularySize: vocabularySize) }
+            }
+
+            #expect(try draws(sampling) == draws(truncated))
+        }
+
+        /// Applies a sampler to candidates with equal logits
+        /// and returns the token that it selects.
+        private func selectedToken(
+            after sampler: UnsafeMutablePointer<llama_sampler>,
+            vocabularySize: Int32
+        ) -> llama_token {
+            var candidates = (0 ..< vocabularySize).map { id in
+                llama_token_data(id: id, logit: 0, p: 0)
+            }
+            return candidates.withUnsafeMutableBufferPointer { buffer in
+                var array = llama_token_data_array(
+                    data: buffer.baseAddress,
+                    size: buffer.count,
+                    selected: -1,
+                    sorted: false
+                )
+                llama_sampler_apply(sampler, &array)
+                return array.data[Int(array.selected)].id
+            }
+        }
+
         /// Applies a sampler to Zipf-distributed candidates
         /// and returns the number of candidates that it keeps.
         private func candidateCount(after sampler: UnsafeMutablePointer<llama_sampler>, vocabularySize: Int32) -> Int {
