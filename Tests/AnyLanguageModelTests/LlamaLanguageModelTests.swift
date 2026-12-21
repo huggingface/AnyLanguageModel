@@ -444,21 +444,21 @@ import Testing
                 LlamaLanguageModel.makeSamplerChain(vocabularySize: llama_vocab_n_tokens(vocab), options: options)
             )
             defer { llama_sampler_free(sampler) }
-            var batch = llama_batch_init(Int32(promptTokens.count), 0, 1)
-            defer { llama_batch_free(batch) }
-            setBatch(&batch, tokens: promptTokens, startPosition: 0)
-            try #require(llama_decode(referenceContext, batch) == 0)
+            let batch = try #require(llama_batch_ext_init(referenceContext))
+            defer { llama_batch_ext_free(batch) }
+            try setBatch(batch, tokens: promptTokens, startPosition: 0)
+            try #require(llama_process(referenceContext, LLAMA_PROCESS_TYPE_DECODE, batch) == 0)
             var referenceBytes: [UInt8] = []
             var position = Int32(promptTokens.count)
             for _ in 0 ..< maxTokens {
-                let token = llama_sampler_sample(sampler, referenceContext, batch.n_tokens - 1)
+                let token = llama_sampler_sample(sampler, referenceContext, -1)
                 if llama_vocab_is_eog(vocab, token) { break }
                 if let bytes = pieceBytes(token, vocab: vocab) {
                     referenceBytes.append(contentsOf: bytes)
                 }
-                setBatch(&batch, tokens: [token], startPosition: position)
+                try setBatch(batch, tokens: [token], startPosition: position)
                 position += 1
-                try #require(llama_decode(referenceContext, batch) == 0)
+                try #require(llama_process(referenceContext, LLAMA_PROCESS_TYPE_DECODE, batch) == 0)
             }
 
             #expect(!referenceBytes.isEmpty)
@@ -473,6 +473,57 @@ import Testing
                 packageText == referenceText,
                 "The generated text first differs at character offset \(firstDifference)"
             )
+        }
+
+        /// A context's batch can hold fewer tokens than the request's batch size.
+        /// The extended batch takes its capacity from the context,
+        /// so the prompt goes to the model in batches of the context's size.
+        @Test func promptLongerThanContextBatchCapacity() async throws {
+            try await model.ensureModelLoaded()
+            let llamaModel = try #require(model.model)
+            if llama_model_has_encoder(llamaModel) {
+                try Test.cancel("Encoder models must fit the prompt in one batch.")
+            }
+            let vocab = try #require(llama_model_get_vocab(llamaModel))
+            let options = LlamaLanguageModel.ResolvedGenerationOptions(
+                batchSize: 512,
+                seed: 42,
+                sampling: .greedy
+            )
+            let contextBatchSize: UInt32 = 16
+
+            var params = llama_context_default_params()
+            params.n_ctx = options.contextSize
+            params.n_batch = contextBatchSize
+            params.n_threads = options.threads
+            params.n_threads_batch = options.threads
+            let context = try #require(llama_init_from_model(llamaModel, params))
+            defer { llama_free(context) }
+            #expect(llama_n_batch(context) == contextBatchSize)
+
+            let prompt =
+                Array(
+                    repeating: "The quick brown fox jumps over the lazy dog.",
+                    count: 8
+                ).joined(separator: " ") + " Reply with a single word."
+            let promptTokens = try #require(tokenize(prompt, vocab: vocab))
+            #expect(promptTokens.count > 2 * Int(contextBatchSize))
+
+            var pieces: [String] = []
+            let usage = try model.performTokenGeneration(
+                context: context,
+                vocab: vocab,
+                promptTokens: promptTokens,
+                startIndex: 0,
+                maxTokens: 8,
+                options: options
+            ) { piece in
+                pieces.append(piece)
+                return true
+            }
+            #expect(!pieces.joined().isEmpty)
+            #expect(usage.input.totalTokenCount == promptTokens.count)
+            #expect(usage.output.totalTokenCount > 0)
         }
 
         private func makeContext(
@@ -506,16 +557,14 @@ import Testing
             return buffer.prefix(Int(count)).map { UInt8(bitPattern: $0) }
         }
 
-        private func setBatch(_ batch: inout llama_batch, tokens: [llama_token], startPosition: Int32) {
-            batch.n_tokens = Int32(tokens.count)
-            for (index, token) in tokens.enumerated() {
-                batch.token[index] = token
-                batch.pos[index] = startPosition + Int32(index)
-                batch.n_seq_id[index] = 1
-                if let seqIDs = batch.seq_id, let seqID = seqIDs[index] {
-                    seqID[0] = 0
-                }
-                batch.logits[index] = index == tokens.count - 1 ? 1 : 0
+        private func setBatch(_ batch: OpaquePointer, tokens: [llama_token], startPosition: Int32) throws {
+            llama_batch_ext_clear(batch)
+            for (offset, token) in tokens.enumerated() {
+                let index = llama_batch_ext_add_token(batch, 0, token)
+                try #require(index >= 0)
+                var position = startPosition + Int32(offset)
+                try #require(llama_batch_ext_set_pos(batch, index, &position))
+                try #require(llama_batch_ext_set_output_logits(batch, index, offset == tokens.count - 1))
             }
         }
 
