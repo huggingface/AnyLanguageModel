@@ -632,7 +632,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                     )
                 }
                 let (callsEntry, resolution) = try await resolveToolCalls(
-                    toolCalls,
+                    toolCalls.map(\.removingEmptyID),
                     requestContext: requestContext,
                     currentRoundEntries: entries,
                     providerMetadata: assistantContentMetadata(toolCallMessage.content),
@@ -2046,6 +2046,13 @@ private struct OpenAIToolCall: Codable, Sendable {
     let id: String?
     let type: String?
     let function: OpenAIToolFunction?
+
+    /// This call without an empty ID,
+    /// which some Chat Completions servers send instead of omitting the field,
+    /// so the call gets a generated ID.
+    var removingEmptyID: OpenAIToolCall {
+        id?.isEmpty == true ? .init(id: nil, type: type, function: function) : self
+    }
 }
 
 private struct OpenAIToolFunction: Codable, Sendable {
@@ -2272,7 +2279,7 @@ private func resolveToolCalls(
     for call in toolCalls {
         guard let function = call.function else { continue }
         let args = try toGeneratedContent(function.arguments)
-        let callID = call.id.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
+        let callID = call.id ?? UUID().uuidString
         transcriptCalls.append(
             Transcript.ToolCall(
                 id: callID,

@@ -307,6 +307,25 @@ struct ResponsesAssistantHistoryTests {
         #expect(try Self.labels(transport.bodies[2]) == inFlight + ["assistant: Sunny.", "user: Thanks"])
     }
 
+    @Test(arguments: [false, true])
+    func aCallWithAnEmptyCallIDMatchesItsOutput(streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.toolReply("Checking.", callID: "", streaming: streaming),
+            try Self.textReply("Sunny.", streaming: streaming),
+            try Self.textReply("Bye.", streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: Builder.openAI.makeModel(transport), tools: [WeatherTool()])
+        _ = try await Self.ask(session, "Weather?", streaming: streaming)
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        for body in transport.bodies[1 ... 2] {
+            let labels = try Self.labels(body)
+            let call = try #require(labels.first { $0.hasPrefix("call: ") })
+            let output = try #require(labels.first { $0.hasPrefix("output: ") })
+            #expect(call.dropFirst("call: ".count) == output.dropFirst("output: ".count))
+        }
+    }
+
     @Test(arguments: Builder.allCases, [false, true])
     func aPendingMessageBetweenRoundsKeepsEachRoundsTextAfterSaving(builder: Builder, streaming: Bool) async throws {
         let transport = FakeTransport(replies: [
