@@ -1031,18 +1031,14 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     body: body,
                                     timeout: responseStartTimeout
                                 )
-                            var calls: [Int: OpenAIStreamedToolCall] = [:]
+                            var calls = OpenAIStreamedToolCalls()
                             for try await chunk in events {
                                 state.usage.merge(chunk.usage?.reportedUsage)
                                 let delta = chunk.choices.first?.delta
                                 if let piece = delta?.content { state.text += piece }
                                 roundReasoning.add(delta)
-                                for delta in delta?.toolCalls ?? [] {
-                                    var call = calls[delta.index] ?? OpenAIStreamedToolCall()
-                                    if let id = delta.id { call.id = id }
-                                    if let name = delta.function?.name { call.name += name }
-                                    if let arguments = delta.function?.arguments { call.arguments += arguments }
-                                    calls[delta.index] = call
+                                for toolCallDelta in delta?.toolCalls ?? [] {
+                                    calls.append(toolCallDelta)
                                 }
                                 if delta?.content?.isEmpty == false || chunk.usage?.reportedUsage != nil {
                                     let metadata = responseContentMetadata(state.responseText, roundText: state.text)
@@ -1051,7 +1047,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     }
                                 }
                             }
-                            toolCalls = calls.keys.sorted().compactMap { calls[$0]?.toolCall }
+                            toolCalls = calls.toolCalls
                         }
 
                         let reasoning = roundReasoning.entry
@@ -2125,7 +2121,7 @@ private struct OpenAIStreamedToolCall {
             let name: String?
             let arguments: String?
         }
-        let index: Int
+        let index: Int?
         let id: String?
         let function: Function?
     }
@@ -2135,6 +2131,83 @@ private struct OpenAIStreamedToolCall {
 
     var toolCall: OpenAIToolCall {
         .init(id: id, type: "function", function: .init(name: name, arguments: arguments))
+    }
+}
+
+/// Accumulates streamed Chat Completions tool call deltas across OpenAI-compatible servers,
+/// preserving non-empty IDs on continuation deltas, handling omitted indices, and keeping
+/// distinct IDs separate when a server reuses an index.
+private struct OpenAIStreamedToolCalls {
+    private struct Entry {
+        var index: Int?
+        var call: OpenAIStreamedToolCall
+    }
+
+    private var entries: [Entry] = []
+    private var slotByID: [String: Int] = [:]
+    private var activeSlotByIndex: [Int: Int] = [:]
+    private var lastSlot: Int?
+
+    mutating func append(_ delta: OpenAIStreamedToolCall.Delta) {
+        let deltaID = delta.id.flatMap { $0.isEmpty ? nil : $0 }
+        let slot = resolveSlot(index: delta.index, id: deltaID)
+
+        if let deltaID {
+            entries[slot].call.id = deltaID
+            slotByID[deltaID] = slot
+        }
+        if let name = delta.function?.name {
+            entries[slot].call.name += name
+        }
+        if let arguments = delta.function?.arguments {
+            entries[slot].call.arguments += arguments
+        }
+        if let index = delta.index {
+            entries[slot].index = entries[slot].index ?? index
+            activeSlotByIndex[index] = slot
+        }
+        lastSlot = slot
+    }
+
+    var toolCalls: [OpenAIToolCall] {
+        if entries.allSatisfy({ $0.index != nil }) {
+            return entries.enumerated()
+                .sorted { lhs, rhs in
+                    let leftIndex = lhs.element.index!
+                    let rightIndex = rhs.element.index!
+                    return leftIndex != rightIndex ? leftIndex < rightIndex : lhs.offset < rhs.offset
+                }
+                .map(\.element.call.toolCall)
+        }
+        return entries.map(\.call.toolCall)
+    }
+
+    private mutating func resolveSlot(index: Int?, id: String?) -> Int {
+        if let id, let existing = slotByID[id] {
+            return existing
+        }
+        if let index, let existing = activeSlotByIndex[index] {
+            if let id, let existingID = entries[existing].call.id, existingID != id {
+                return createSlot(index: index)
+            }
+            return existing
+        }
+        if let index {
+            return createSlot(index: index)
+        }
+        if id != nil {
+            return createSlot(index: nil)
+        }
+        if let lastSlot {
+            return lastSlot
+        }
+        return createSlot(index: nil)
+    }
+
+    private mutating func createSlot(index: Int?) -> Int {
+        let slot = entries.count
+        entries.append(Entry(index: index, call: OpenAIStreamedToolCall()))
+        return slot
     }
 }
 
@@ -2160,7 +2233,7 @@ private func resolveToolCalls(
     for call in toolCalls {
         guard let function = call.function else { continue }
         let args = try toGeneratedContent(function.arguments)
-        let callID = call.id ?? UUID().uuidString
+        let callID = call.id.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
         transcriptCalls.append(
             Transcript.ToolCall(
                 id: callID,
