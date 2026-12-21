@@ -475,6 +475,57 @@ import Testing
             )
         }
 
+        /// A context's batch can hold fewer tokens than the request's batch size.
+        /// The extended batch takes its capacity from the context,
+        /// so the prompt goes to the model in batches of the context's size.
+        @Test func promptLongerThanContextBatchCapacity() async throws {
+            try await model.ensureModelLoaded()
+            let llamaModel = try #require(model.model)
+            if llama_model_has_encoder(llamaModel) {
+                try Test.cancel("Encoder models must fit the prompt in one batch.")
+            }
+            let vocab = try #require(llama_model_get_vocab(llamaModel))
+            let options = LlamaLanguageModel.ResolvedGenerationOptions(
+                batchSize: 512,
+                seed: 42,
+                sampling: .greedy
+            )
+            let contextBatchSize: UInt32 = 16
+
+            var params = llama_context_default_params()
+            params.n_ctx = options.contextSize
+            params.n_batch = contextBatchSize
+            params.n_threads = options.threads
+            params.n_threads_batch = options.threads
+            let context = try #require(llama_init_from_model(llamaModel, params))
+            defer { llama_free(context) }
+            #expect(llama_n_batch(context) == contextBatchSize)
+
+            let prompt =
+                Array(
+                    repeating: "The quick brown fox jumps over the lazy dog.",
+                    count: 8
+                ).joined(separator: " ") + " Reply with a single word."
+            let promptTokens = try #require(tokenize(prompt, vocab: vocab))
+            #expect(promptTokens.count > 2 * Int(contextBatchSize))
+
+            var pieces: [String] = []
+            let usage = try model.performTokenGeneration(
+                context: context,
+                vocab: vocab,
+                promptTokens: promptTokens,
+                startIndex: 0,
+                maxTokens: 8,
+                options: options
+            ) { piece in
+                pieces.append(piece)
+                return true
+            }
+            #expect(!pieces.joined().isEmpty)
+            #expect(usage.input.totalTokenCount == promptTokens.count)
+            #expect(usage.output.totalTokenCount > 0)
+        }
+
         private func makeContext(
             _ llamaModel: OpaquePointer,
             options: LlamaLanguageModel.ResolvedGenerationOptions
