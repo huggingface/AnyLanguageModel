@@ -1194,6 +1194,39 @@ struct GeminiCustomOptionsTests {
 
         // MARK: - Presence penalty
 
+        @Test(arguments: [false, true])
+        func presencePenaltyIsOffByDefault(structured: Bool) {
+            for sampling: GenerationOptions.SamplingMode? in [nil, .random(top: 12), .greedy] {
+                for withCustomBlock in [false, true] {
+                    var options = GenerationOptions(sampling: sampling)
+                    if withCustomBlock {
+                        options[custom: MLXLanguageModel.self] = .default
+                    }
+                    let params = structured ? toStructuredGenerateParameters(options) : toGenerateParameters(options)
+                    #expect(params.presencePenalty == nil)
+                    #expect(params.presenceContextSize == 20)
+                }
+            }
+        }
+
+        @Test(arguments: [false, true], [0, 1.5, -0.5] as [Float])
+        func presencePenaltyIsForwarded(structured: Bool, penalty: Float) {
+            var options = GenerationOptions(sampling: .random(top: 12))
+            options[custom: MLXLanguageModel.self] = .init(
+                kvCache: .default,
+                userInputProcessing: nil,
+                additionalContext: nil,
+                presencePenalty: penalty,
+                presenceContextSize: 64
+            )
+            let params = structured ? toStructuredGenerateParameters(options) : toGenerateParameters(options)
+            #expect(params.presencePenalty == penalty)
+            #expect(params.presenceContextSize == 64)
+            // The presence options don't change the repetition defaults.
+            #expect(params.repetitionPenalty == (structured ? Float(1.1) : nil))
+            #expect(params.repetitionContextSize == (structured ? 64 : 20))
+        }
+
         private static func presenceOptions(penalty: Float?, contextSize: Int?) -> GenerationOptions {
             var options = GenerationOptions()
             options[custom: MLXLanguageModel.self] = .init(
