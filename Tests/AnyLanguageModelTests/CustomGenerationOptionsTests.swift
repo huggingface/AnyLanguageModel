@@ -1192,6 +1192,81 @@ struct GeminiCustomOptionsTests {
             #expect(params.presenceContextSize == 64)
         }
 
+        // MARK: - Presence penalty
+
+        private static func presenceOptions(penalty: Float?, contextSize: Int?) -> GenerationOptions {
+            var options = GenerationOptions()
+            options[custom: MLXLanguageModel.self] = .init(
+                kvCache: .default,
+                userInputProcessing: nil,
+                additionalContext: nil,
+                presencePenalty: penalty,
+                presenceContextSize: contextSize
+            )
+            return options
+        }
+
+        @Test func presenceWindowValidation() throws {
+            let maximum = Int(Int32.max)
+            for size in [nil, 1, 20, maximum, 0, -1, Int.min] as [Int?] {
+                #expect(throws: Never.self) {
+                    try validatePresencePenalty(Self.presenceOptions(penalty: 1.5, contextSize: size))
+                }
+            }
+            // A disabled penalty never uses its window, so any size is accepted.
+            for penalty in [nil, 0] as [Float?] {
+                #expect(throws: Never.self) {
+                    try validatePresencePenalty(Self.presenceOptions(penalty: penalty, contextSize: Int.max))
+                }
+            }
+            #expect(throws: Never.self) { try validatePresencePenalty(GenerationOptions()) }
+            if Int.bitWidth > 32 {
+                for penalty in [1.5, -0.5] as [Float] {
+                    #expect(throws: MLXLanguageModelError.invalidPresenceContextSize) {
+                        try validatePresencePenalty(Self.presenceOptions(penalty: penalty, contextSize: Int.max))
+                    }
+                }
+            }
+        }
+
+        /// A model whose load fails, so a request that reaches loading throws a different error.
+        private static let unloadableModel = MLXLanguageModel(
+            modelId: "missing-presence-penalty-model",
+            directory: FileManager.default.temporaryDirectory
+                .appendingPathComponent("missing-presence-penalty-model-\(UUID().uuidString)")
+        )
+
+        private static func respond(streaming: Bool, options: GenerationOptions) async throws {
+            let session = LanguageModelSession(model: unloadableModel)
+            if streaming {
+                for try await _ in session.streamResponse(to: "Hello", options: options) {}
+            } else {
+                _ = try await session.respond(to: "Hello", options: options)
+            }
+        }
+
+        @Test(.enabled(if: Int.bitWidth > 32), arguments: [false, true])
+        func oversizedPresenceWindowThrowsBeforeLoading(streaming: Bool) async throws {
+            let oversized = try #require(Int(exactly: Int64(Int32.max) + 1))
+            let options = Self.presenceOptions(penalty: 1.5, contextSize: oversized)
+            await #expect(throws: MLXLanguageModelError.invalidPresenceContextSize) {
+                try await Self.respond(streaming: streaming, options: options)
+            }
+        }
+
+        @Test(.enabled(if: Int.bitWidth > 32), arguments: [false, true])
+        func disabledPresencePenaltyIgnoresOversizedWindow(streaming: Bool) async throws {
+            let oversized = try #require(Int(exactly: Int64(Int32.max) + 1))
+            for penalty in [nil, 0] as [Float?] {
+                let options = Self.presenceOptions(penalty: penalty, contextSize: oversized)
+                // The request reaches loading, which fails for this model.
+                let error = await #expect(throws: (any Error).self) {
+                    try await Self.respond(streaming: streaming, options: options)
+                }
+                #expect((error as? MLXLanguageModelError) != .invalidPresenceContextSize)
+            }
+        }
+
         @Test func codable() throws {
             let options = MLXLanguageModel.CustomGenerationOptions(
                 kvCache: .init(
