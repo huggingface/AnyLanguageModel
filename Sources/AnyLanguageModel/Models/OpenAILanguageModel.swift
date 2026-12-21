@@ -632,7 +632,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                     )
                 }
                 let (callsEntry, resolution) = try await resolveToolCalls(
-                    toolCalls,
+                    toolCalls.map(\.removingEmptyID),
                     requestContext: requestContext,
                     currentRoundEntries: entries,
                     providerMetadata: assistantContentMetadata(toolCallMessage.content),
@@ -1031,18 +1031,14 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     body: body,
                                     timeout: responseStartTimeout
                                 )
-                            var calls: [Int: OpenAIStreamedToolCall] = [:]
+                            var calls = OpenAIStreamedToolCalls()
                             for try await chunk in events {
                                 state.usage.merge(chunk.usage?.reportedUsage)
                                 let delta = chunk.choices.first?.delta
                                 if let piece = delta?.content { state.text += piece }
                                 roundReasoning.add(delta)
-                                for delta in delta?.toolCalls ?? [] {
-                                    var call = calls[delta.index] ?? OpenAIStreamedToolCall()
-                                    if let id = delta.id { call.id = id }
-                                    if let name = delta.function?.name { call.name += name }
-                                    if let arguments = delta.function?.arguments { call.arguments += arguments }
-                                    calls[delta.index] = call
+                                for toolCallDelta in delta?.toolCalls ?? [] {
+                                    calls.append(toolCallDelta)
                                 }
                                 if delta?.content?.isEmpty == false || chunk.usage?.reportedUsage != nil {
                                     let metadata = responseContentMetadata(state.responseText, roundText: state.text)
@@ -1051,7 +1047,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     }
                                 }
                             }
-                            toolCalls = calls.keys.sorted().compactMap { calls[$0]?.toolCall }
+                            toolCalls = try calls.toolCalls
                         }
 
                         let reasoning = roundReasoning.entry
@@ -2050,6 +2046,13 @@ private struct OpenAIToolCall: Codable, Sendable {
     let id: String?
     let type: String?
     let function: OpenAIToolFunction?
+
+    /// This call without an empty ID,
+    /// which some Chat Completions servers send instead of omitting the field,
+    /// so the call gets a generated ID.
+    var removingEmptyID: OpenAIToolCall {
+        id?.isEmpty == true ? .init(id: nil, type: type, function: function) : self
+    }
 }
 
 private struct OpenAIToolFunction: Codable, Sendable {
@@ -2125,7 +2128,7 @@ private struct OpenAIStreamedToolCall {
             let name: String?
             let arguments: String?
         }
-        let index: Int
+        let index: Int?
         let id: String?
         let function: Function?
     }
@@ -2135,6 +2138,122 @@ private struct OpenAIStreamedToolCall {
 
     var toolCall: OpenAIToolCall {
         .init(id: id, type: "function", function: .init(name: name, arguments: arguments))
+    }
+}
+
+/// Accumulates streamed Chat Completions tool call deltas across OpenAI-compatible servers,
+/// preserving non-empty IDs on continuation deltas, handling omitted indices, and keeping
+/// distinct IDs separate when a server reuses an index.
+///
+/// A nameless, indexless delta that first supplies an ID continues
+/// the one open call that has no ID yet.
+/// If more than one such call is open, the delta can't be routed,
+/// and ``toolCalls`` throws instead of returning split fragments.
+private struct OpenAIStreamedToolCalls {
+    private struct Entry {
+        var index: Int?
+        var call: OpenAIStreamedToolCall
+    }
+
+    private var entries: [Entry] = []
+    private var slotByID: [String: Int] = [:]
+    private var activeSlotByIndex: [Int: Int] = [:]
+    private var lastSlot: Int?
+    private var unresolvedID: String?
+
+    mutating func append(_ delta: OpenAIStreamedToolCall.Delta) {
+        let deltaID = delta.id.flatMap { $0.isEmpty ? nil : $0 }
+        let startsNamedCall = delta.function?.name?.isEmpty == false
+        let slot = resolveSlot(index: delta.index, id: deltaID, startsNamedCall: startsNamedCall)
+
+        if let deltaID {
+            entries[slot].call.id = deltaID
+            slotByID[deltaID] = slot
+        }
+        if let name = delta.function?.name {
+            entries[slot].call.name += name
+        }
+        if let arguments = delta.function?.arguments {
+            entries[slot].call.arguments += arguments
+        }
+        if let index = delta.index {
+            entries[slot].index = entries[slot].index ?? index
+            activeSlotByIndex[index] = slot
+        }
+        lastSlot = slot
+    }
+
+    var toolCalls: [OpenAIToolCall] {
+        get throws {
+            if let unresolvedID {
+                throw LanguageModelSession.GenerationError.decodingFailure(
+                    .init(
+                        debugDescription:
+                            "Streamed tool call delta with ID '\(unresolvedID)' has no index or name "
+                            + "and matches more than one open tool call"
+                    )
+                )
+            }
+            return orderedToolCalls
+        }
+    }
+
+    private var orderedToolCalls: [OpenAIToolCall] {
+        if entries.allSatisfy({ $0.index != nil }) {
+            return entries.enumerated()
+                .sorted { lhs, rhs in
+                    let leftIndex = lhs.element.index!
+                    let rightIndex = rhs.element.index!
+                    return leftIndex != rightIndex ? leftIndex < rightIndex : lhs.offset < rhs.offset
+                }
+                .map(\.element.call.toolCall)
+        }
+        return entries.map(\.call.toolCall)
+    }
+
+    private mutating func resolveSlot(index: Int?, id: String?, startsNamedCall: Bool) -> Int {
+        if let id, let existing = slotByID[id] {
+            return existing
+        }
+        if let index, let existing = activeSlotByIndex[index] {
+            if let id, let existingID = entries[existing].call.id, existingID != id {
+                return createSlot(index: index)
+            }
+            return existing
+        }
+        if let index {
+            return createSlot(index: index)
+        }
+        if let id {
+            if !startsNamedCall {
+                let candidates = openSlotsWithoutID
+                if candidates.count == 1 {
+                    return candidates[0]
+                }
+                if candidates.count > 1 {
+                    unresolvedID = unresolvedID ?? id
+                }
+            }
+            return createSlot(index: nil)
+        }
+        if let lastSlot {
+            return lastSlot
+        }
+        return createSlot(index: nil)
+    }
+
+    /// Calls without an ID that can still receive deltas:
+    /// the active call for each index, and the most recent call.
+    private var openSlotsWithoutID: [Int] {
+        var slots = Set(activeSlotByIndex.values)
+        if let lastSlot { slots.insert(lastSlot) }
+        return slots.filter { entries[$0].call.id == nil }.sorted()
+    }
+
+    private mutating func createSlot(index: Int?) -> Int {
+        let slot = entries.count
+        entries.append(Entry(index: index, call: OpenAIStreamedToolCall()))
+        return slot
     }
 }
 
