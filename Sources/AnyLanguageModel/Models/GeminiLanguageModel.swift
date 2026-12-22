@@ -372,6 +372,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 }
             } else {
                 // No function calls, extract final text and return
+                try requireAnswer(in: parts, finishReason: firstCandidate.finishReason)
                 let text = earlierText + textPartsText(parts)
 
                 if type == String.self {
@@ -514,7 +515,9 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             )
                         var parts: [GeminiPart] = []
                         var functionCalls: [GeminiFunctionCall] = []
+                        var finishReason: String?
                         for try await chunk in stream {
+                            finishReason = chunk.candidates.first?.finishReason ?? finishReason
                             state.usage.merge(chunk.usageMetadata?.reportedUsage)
                             var yieldedText = false
                             for part in partsWithoutThoughts(chunk.candidates.first?.content?.parts) {
@@ -538,7 +541,10 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 continuation.yield(snapshot)
                             }
                         }
-                        guard !functionCalls.isEmpty else { break }
+                        guard !functionCalls.isEmpty else {
+                            try requireAnswer(in: parts, finishReason: finishReason)
+                            break
+                        }
                         try Task.checkCancellation()
                         let metadata = try textPartMetadata(parts, includeUnsignedText: true)
                         try session.recordToolRound(toolRounds, completed: state.entries)
@@ -806,6 +812,23 @@ private func partsWithoutThoughts(_ parts: [GeminiPart]?) -> [GeminiPart] {
         guard case .text(let text) = part, text.thought == true else { return part }
         guard let signature = text.thoughtSignature else { return nil }
         return .text(GeminiTextPart(text: "", thoughtSignature: signature))
+    }
+}
+
+/// Throws an error that names the finish reason
+/// if Gemini blocked or cut off a round without function calls before it wrote any text.
+///
+/// An empty round that finished with `STOP`, or without a reason, is a valid empty reply.
+/// Text that was cut off is still a reply.
+private func requireAnswer(in parts: [GeminiPart], finishReason: String?) throws {
+    guard let finishReason, finishReason != "STOP", textPartsText(parts).isEmpty else { return }
+    switch finishReason {
+    case "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII":
+        throw LanguageModelSession.GenerationError.guardrailViolation(
+            .init(debugDescription: "Gemini blocked the response with finish reason \(finishReason)")
+        )
+    default:
+        throw GeminiError.noAnswer(finishReason: finishReason)
     }
 }
 
@@ -1451,11 +1474,14 @@ private struct GeminiUsageMetadata: Codable, Sendable {
 
 enum GeminiError: Error, CustomStringConvertible {
     case noCandidate
+    case noAnswer(finishReason: String)
 
     var description: String {
         switch self {
         case .noCandidate:
             return "No candidate in response"
+        case .noAnswer(let finishReason):
+            return "No answer in response, which ended with finish reason \(finishReason)"
         }
     }
 }

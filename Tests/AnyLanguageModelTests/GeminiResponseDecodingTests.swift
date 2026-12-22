@@ -290,7 +290,7 @@ struct GeminiResponseDecodingTests {
                     ],
                 ]),
                 try Self.jsonReply([
-                    "candidates": [["finishReason": "SAFETY"]],
+                    "candidates": [["finishReason": "STOP"]],
                     "usageMetadata": [
                         "promptTokenCount": 9,
                         "candidatesTokenCount": 0,
@@ -304,10 +304,165 @@ struct GeminiResponseDecodingTests {
             #expect(first.requests.total.input.totalTokenCount == 11)
             #expect(first.requests.total.output.totalTokenCount == 4)
 
-            let second = try await session.respond(to: "Blocked")
+            let second = try await session.respond(to: "Anything else?")
             #expect(second.content == "")
             #expect(second.requests.total.input.totalTokenCount == 9)
             #expect(second.requests.total.output.totalTokenCount == 0)
+        }
+    }
+
+    // MARK: - Replies without an answer
+
+    private static func reply(_ payloads: [[String: Any]], streaming: Bool) throws -> FakeTransport.Reply {
+        if streaming { return try sseReply(payloads) }
+        try #require(payloads.count == 1)
+        return try jsonReply(payloads[0])
+    }
+
+    /// A payload with one candidate, which has no `content` if `parts` is `nil`.
+    private static func payload(
+        parts: [[String: Any]]? = nil,
+        finishReason: String? = nil,
+        includesUsage: Bool = false
+    ) -> [String: Any] {
+        var candidate: [String: Any] = [:]
+        if let parts { candidate["content"] = ["role": "model", "parts": parts] }
+        if let finishReason { candidate["finishReason"] = finishReason }
+        var payload: [String: Any] = ["candidates": [candidate]]
+        if includesUsage { payload["usageMetadata"] = ["promptTokenCount": 9, "candidatesTokenCount": 0] }
+        return payload
+    }
+
+    private static func answer(from session: LanguageModelSession, streaming: Bool) async throws -> String {
+        if streaming {
+            try await session.streamResponse(to: "Hi").collect().content
+        } else {
+            try await session.respond(to: "Hi").content
+        }
+    }
+
+    private static func expectNoAnswerError(
+        _ error: any Error,
+        finishReason: String,
+        in session: LanguageModelSession,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        #expect("\(error)".contains(finishReason), sourceLocation: sourceLocation)
+        if finishReason == "SAFETY" {
+            guard case LanguageModelSession.GenerationError.guardrailViolation = error else {
+                Issue.record("Expected a guardrail violation, got \(error)", sourceLocation: sourceLocation)
+                return
+            }
+        } else {
+            #expect(error is GeminiError, sourceLocation: sourceLocation)
+        }
+        let savedResponse = session.transcript.contains { entry in
+            if case .response = entry { true } else { false }
+        }
+        #expect(!savedResponse, sourceLocation: sourceLocation)
+    }
+
+    @Test(arguments: [false, true], ["SAFETY", "MAX_TOKENS"])
+    func throwsForMissingContent(streaming: Bool, finishReason: String) async throws {
+        for includesUsage in [false, true] {
+            let payload = Self.payload(finishReason: finishReason, includesUsage: includesUsage)
+            let transport = FakeTransport(replies: [try Self.reply([payload], streaming: streaming)])
+            let session = LanguageModelSession(model: Self.model(transport))
+
+            let error = try await #require(throws: (any Error).self) {
+                try await Self.answer(from: session, streaming: streaming)
+            }
+            Self.expectNoAnswerError(error, finishReason: finishReason, in: session)
+            #expect(session.usage.input.totalTokenCount == (includesUsage ? 9 : 0))
+        }
+    }
+
+    @Test(arguments: [false, true], ["SAFETY", "MAX_TOKENS"])
+    func throwsForMissingContentAfterToolRound(streaming: Bool, finishReason: String) async throws {
+        let toolPayload = Self.payload(
+            parts: [
+                ["text": "Checking."],
+                ["functionCall": ["name": "getWeather", "args": ["city": "Paris"]]],
+            ],
+            finishReason: "STOP"
+        )
+        for includesUsage in [false, true] {
+            let payload = Self.payload(finishReason: finishReason, includesUsage: includesUsage)
+            let transport = FakeTransport(replies: [
+                try Self.reply([toolPayload], streaming: streaming),
+                try Self.reply([payload], streaming: streaming),
+            ])
+            let session = LanguageModelSession(model: Self.model(transport), tools: [WeatherTool()])
+
+            let error = try await #require(throws: (any Error).self) {
+                try await Self.answer(from: session, streaming: streaming)
+            }
+            Self.expectNoAnswerError(error, finishReason: finishReason, in: session)
+            #expect(transport.bodies.count == 2)
+        }
+    }
+
+    @Test(arguments: [false, true], ["SAFETY", "MAX_TOKENS"])
+    func throwsForMissingStructuredContent(streaming: Bool, finishReason: String) async throws {
+        for includesUsage in [false, true] {
+            let payload = Self.payload(finishReason: finishReason, includesUsage: includesUsage)
+            let transport = FakeTransport(replies: [try Self.reply([payload], streaming: streaming)])
+            let session = LanguageModelSession(model: Self.model(transport))
+
+            let error = try await #require(throws: (any Error).self) {
+                if streaming {
+                    _ = try await session.streamResponse(to: "Hi", generating: Calculation.self).collect()
+                } else {
+                    _ = try await session.respond(to: "Hi", generating: Calculation.self)
+                }
+            }
+            Self.expectNoAnswerError(error, finishReason: finishReason, in: session)
+        }
+    }
+
+    @Test(arguments: [false, true], ["SAFETY", "MAX_TOKENS"])
+    func throwsForOnlyServerToolPartsOrThoughts(streaming: Bool, finishReason: String) async throws {
+        let replies: [[[String: Any]]] = [
+            [["executableCode": ["language": "PYTHON", "code": "print(2 + 2)"]]],
+            [["text": "Let me think.", "thought": true, "thoughtSignature": "sig=="]],
+        ]
+        for parts in replies {
+            let payload = Self.payload(parts: parts, finishReason: finishReason, includesUsage: true)
+            let transport = FakeTransport(replies: [try Self.reply([payload], streaming: streaming)])
+            let session = LanguageModelSession(model: Self.model(transport))
+
+            let error = try await #require(throws: (any Error).self) {
+                try await Self.answer(from: session, streaming: streaming)
+            }
+            Self.expectNoAnswerError(error, finishReason: finishReason, in: session)
+        }
+    }
+
+    @Test(arguments: [false, true], ["SAFETY", "MAX_TOKENS"])
+    func keepsTextThatIsCutOff(streaming: Bool, finishReason: String) async throws {
+        let payloads =
+            if streaming {
+                [
+                    Self.payload(parts: [["text": "Once upon"]]),
+                    Self.payload(finishReason: finishReason, includesUsage: true),
+                ]
+            } else {
+                [Self.payload(parts: [["text": "Once upon"]], finishReason: finishReason, includesUsage: true)]
+            }
+        let transport = FakeTransport(replies: [try Self.reply(payloads, streaming: streaming)])
+        let session = LanguageModelSession(model: Self.model(transport))
+
+        #expect(try await Self.answer(from: session, streaming: streaming) == "Once upon")
+    }
+
+    @Test(arguments: [false, true], ["STOP", nil])
+    func acceptsEmptyReplyWithoutFailureReason(streaming: Bool, finishReason: String?) async throws {
+        for parts in [nil, []] as [[[String: Any]]?] {
+            let payload = Self.payload(parts: parts, finishReason: finishReason, includesUsage: true)
+            let transport = FakeTransport(replies: [try Self.reply([payload], streaming: streaming)])
+            let session = LanguageModelSession(model: Self.model(transport))
+
+            #expect(try await Self.answer(from: session, streaming: streaming) == "")
         }
     }
 }
