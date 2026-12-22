@@ -621,6 +621,15 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                         )
                                     }
                                 }
+                                if state.text.isEmpty,
+                                    let completedText = extractResponseText(
+                                        outputText: response?.outputText,
+                                        output: response?.output
+                                    ),
+                                    !completedText.isEmpty
+                                {
+                                    state.text = completedText
+                                }
                                 let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                 if let snapshot = state.snapshot(providerMetadata: metadata) {
                                     continuation.yield(snapshot)
@@ -706,7 +715,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
         var earlierText = ""
         // The text of the final round, which replay sends as the response.
         var roundText = ""
-        var lastOutput: [JSONValue]?
+        var lastResponse: OpenResponsesAPI.Response?
         var inFlightMessages: [OpenResponsesMessage] = []
         let url = baseURL.appendingPathComponent("responses")
 
@@ -764,8 +773,8 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
             usage.add(resp.usage?.reportedUsage)
 
             let toolCalls = extractToolCallsFromOutput(resp.output)
-            lastOutput = resp.output
-            roundText = resp.outputText ?? extractTextFromOutput(resp.output) ?? ""
+            lastResponse = resp
+            roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
             if !toolCalls.isEmpty {
                 if let output = resp.output {
                     for item in output {
@@ -829,7 +838,10 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                 providerMetadata: responseContentMetadata(text, roundText: roundText)
             )
         }
-        if let jsonString = extractJSONFromOutput(lastOutput) {
+        if let jsonString = structuredResponseText(
+            outputText: lastResponse?.outputText,
+            output: lastResponse?.output
+        ) {
             let generatedContent = try responseSchema.content(json: jsonString)
             let content = try type.init(generatedContent)
             return LanguageModelSession.Response(
@@ -1335,22 +1347,9 @@ private func extractTextFromOutput(_ output: [JSONValue]?) -> String? {
     return parts.isEmpty ? nil : parts.joined()
 }
 
-private func extractJSONFromOutput(_ output: [JSONValue]?) -> String? {
-    guard let output else { return nil }
-    for item in output {
-        guard case .object(let obj) = item,
-            obj["type"].flatMap({ if case .string(let t) = $0 { return t } else { return nil } }) == "message",
-            case .array(let content)? = obj["content"]
-        else { continue }
-        for block in content {
-            guard case .object(let b) = block,
-                b["type"].flatMap({ if case .string(let t) = $0 { return t } else { return nil } }) == "output_text",
-                case .string(let s)? = b["text"]
-            else { continue }
-            return s
-        }
-    }
-    return nil
+private func extractResponseText(outputText: String?, output: [JSONValue]?) -> String? {
+    if let outputText, !outputText.isEmpty { return outputText }
+    return extractTextFromOutput(output)
 }
 
 private struct OpenResponsesToolInvocationResult: Sendable {
