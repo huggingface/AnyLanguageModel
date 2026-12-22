@@ -719,7 +719,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         var earlierText = ""
         // The text of the final round, which replay sends as the response.
         var roundText = ""
-        var lastOutputText: String?
+        var lastResponse: Responses.Response?
         var inFlightMessages: [OpenAIMessage] = []
 
         let url = baseURL.appendingPathComponent("responses")
@@ -781,9 +781,8 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             usage.add(resp.usage?.reportedUsage)
 
             let toolCalls = extractToolCallsFromOutput(resp.output)
-            let responseText = extractResponseText(outputText: resp.outputText, output: resp.output)
-            lastOutputText = responseText
-            roundText = responseText ?? ""
+            lastResponse = resp
+            roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
             if !toolCalls.isEmpty {
                 if let output = resp.output {
                     for msg in output {
@@ -849,7 +848,10 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             )
         }
 
-        if let jsonString = lastOutputText {
+        if let jsonString = structuredResponseText(
+            outputText: lastResponse?.outputText,
+            output: lastResponse?.output
+        ) {
             let generatedContent = try responseSchema.content(json: jsonString)
             let content = try type.init(generatedContent)
             return LanguageModelSession.Response(

@@ -1,3 +1,5 @@
+import Foundation
+
 /// A response schema in the form that a provider accepts.
 ///
 /// Some providers need an object at the root of a response schema.
@@ -86,4 +88,64 @@ extension GenerationSchema {
         )
         return GenerationSchema(root: .object(object), defs: defs)
     }
+}
+
+/// Returns the text to decode as the structured response of a Responses API reply.
+///
+/// A reply can have commentary or another answer beside the first complete answer,
+/// so this looks for a complete JSON value before it falls back to all of the text.
+/// Requests ask for an object at the root of the response,
+/// so an object is used before another JSON value, such as commentary that is only a number.
+///
+/// - Parameters:
+///   - outputText: The top-level `output_text` of the reply.
+///   - output: The `output` items of the reply.
+/// - Returns: The text of the answer, or `nil` if the reply has no text.
+func structuredResponseText(outputText: String?, output: [JSONValue]?) -> String? {
+    let messages = (output ?? []).map(outputTextBlocks).filter { !$0.isEmpty }
+    let messageTexts = messages.map { $0.joined() }
+    let joinedText = messageTexts.joined()
+
+    // Check all of the text first, because part of a split answer can be a complete value.
+    switch completeJSON(joinedText) {
+    case .object?, .array?:
+        return joinedText
+    default:
+        break
+    }
+
+    let objectCandidates = zip(messageTexts, messages).flatMap { [$0] + $1 } + [outputText ?? ""]
+    let object = objectCandidates.first { text in
+        if case .object? = completeJSON(text) { true } else { false }
+    }
+    if let object { return object }
+
+    // A provider that doesn't apply the response schema can return another value.
+    if let value = (messageTexts + [joinedText]).first(where: { completeJSON($0) != nil }) {
+        return value
+    }
+    if let outputText, !outputText.isEmpty { return outputText }
+    return messages.isEmpty ? nil : joinedText
+}
+
+/// Returns the text of each `output_text` block in a `message` item.
+private func outputTextBlocks(in item: JSONValue) -> [String] {
+    guard case .object(let message) = item,
+        message["type"] == .string("message"),
+        case .array(let blocks)? = message["content"]
+    else { return [] }
+    return blocks.compactMap { block in
+        guard case .object(let block) = block,
+            block["type"] == .string("output_text"),
+            case .string(let text)? = block["text"]
+        else { return nil }
+        return text
+    }
+}
+
+/// Returns the value of text that is one complete JSON value.
+///
+/// Unlike `GeneratedContent(json:)`, this doesn't repair partial JSON.
+private func completeJSON(_ text: String) -> JSONValue? {
+    try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
 }
