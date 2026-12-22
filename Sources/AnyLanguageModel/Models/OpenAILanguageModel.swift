@@ -719,7 +719,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         var earlierText = ""
         // The text of the final round, which replay sends as the response.
         var roundText = ""
-        var lastOutput: [JSONValue]?
+        var lastOutputText: String?
         var inFlightMessages: [OpenAIMessage] = []
 
         let url = baseURL.appendingPathComponent("responses")
@@ -781,8 +781,9 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             usage.add(resp.usage?.reportedUsage)
 
             let toolCalls = extractToolCallsFromOutput(resp.output)
-            lastOutput = resp.output
-            roundText = resp.outputText ?? extractTextFromOutput(resp.output) ?? ""
+            let responseText = extractResponseText(outputText: resp.outputText, output: resp.output)
+            lastOutputText = responseText
+            roundText = responseText ?? ""
             if !toolCalls.isEmpty {
                 if let output = resp.output {
                     for msg in output {
@@ -848,7 +849,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             )
         }
 
-        if let jsonString = extractJSONFromOutput(lastOutput) {
+        if let jsonString = lastOutputText {
             let generatedContent = try responseSchema.content(json: jsonString)
             let content = try type.init(generatedContent)
             return LanguageModelSession.Response(
@@ -1009,6 +1010,15 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                                 .init(role: .raw(rawContent: item), content: .text(""))
                                             )
                                         }
+                                    }
+                                    if state.text.isEmpty,
+                                        let completedText = extractResponseText(
+                                            outputText: response?.outputText,
+                                            output: response?.output
+                                        ),
+                                        !completedText.isEmpty
+                                    {
+                                        state.text = completedText
                                     }
                                     let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                     if let snapshot = state.snapshot(providerMetadata: metadata) {
@@ -2375,28 +2385,9 @@ private func extractTextFromOutput(_ output: [JSONValue]?) -> String? {
     return textParts.isEmpty ? nil : textParts.joined()
 }
 
-private func extractJSONFromOutput(_ output: [JSONValue]?) -> String? {
-    guard let output else { return nil }
-
-    for block in output {
-        if case let .object(obj) = block,
-            case let .string(type)? = obj["type"],
-            type == "message",
-            case let .array(contentBlocks)? = obj["content"]
-        {
-            for contentBlock in contentBlocks {
-                if case let .object(contentObj) = contentBlock,
-                    case let .string(contentType)? = contentObj["type"],
-                    contentType == "output_text",
-                    case let .string(jsonString)? = contentObj["text"]
-                {
-                    return jsonString
-                }
-            }
-        }
-    }
-
-    return nil
+private func extractResponseText(outputText: String?, output: [JSONValue]?) -> String? {
+    if let outputText, !outputText.isEmpty { return outputText }
+    return extractTextFromOutput(output)
 }
 
 private func extractToolCallsFromOutput(_ output: [JSONValue]?) -> [OpenAIToolCall] {
