@@ -325,7 +325,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 throw GeminiError.noCandidate
             }
 
-            let parts = partsWithoutThoughts(firstCandidate.content.parts)
+            let parts = partsWithoutThoughts(firstCandidate.content?.parts)
             let functionCalls: [GeminiFunctionCall] = parts.compactMap { part in
                 if case .functionCall(let call) = part { return call }
                 return nil
@@ -372,6 +372,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 }
             } else {
                 // No function calls, extract final text and return
+                try requireAnswer(in: parts, finishReason: firstCandidate.finishReason)
                 let text = earlierText + textPartsText(parts)
 
                 if type == String.self {
@@ -514,10 +515,12 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             )
                         var parts: [GeminiPart] = []
                         var functionCalls: [GeminiFunctionCall] = []
+                        var finishReason: String?
                         for try await chunk in stream {
+                            finishReason = chunk.candidates.first?.finishReason ?? finishReason
                             state.usage.merge(chunk.usageMetadata?.reportedUsage)
                             var yieldedText = false
-                            for part in partsWithoutThoughts(chunk.candidates.first?.content.parts) {
+                            for part in partsWithoutThoughts(chunk.candidates.first?.content?.parts) {
                                 parts.append(part)
                                 switch part {
                                 case .text(let textPart):
@@ -538,7 +541,10 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 continuation.yield(snapshot)
                             }
                         }
-                        guard !functionCalls.isEmpty else { break }
+                        guard !functionCalls.isEmpty else {
+                            try requireAnswer(in: parts, finishReason: finishReason)
+                            break
+                        }
                         try Task.checkCancellation()
                         let metadata = try textPartMetadata(parts, includeUnsignedText: true)
                         try session.recordToolRound(toolRounds, completed: state.entries)
@@ -809,6 +815,23 @@ private func partsWithoutThoughts(_ parts: [GeminiPart]?) -> [GeminiPart] {
     }
 }
 
+/// Throws an error that names the finish reason
+/// if Gemini blocked or cut off a round without function calls before it wrote any text.
+///
+/// An empty round that finished with `STOP`, or without a reason, is a valid empty reply.
+/// Text that was cut off is still a reply.
+private func requireAnswer(in parts: [GeminiPart], finishReason: String?) throws {
+    guard let finishReason, finishReason != "STOP", textPartsText(parts).isEmpty else { return }
+    switch finishReason {
+    case "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII":
+        throw LanguageModelSession.GenerationError.guardrailViolation(
+            .init(debugDescription: "Gemini blocked the response with finish reason \(finishReason)")
+        )
+    default:
+        throw GeminiError.noAnswer(finishReason: finishReason)
+    }
+}
+
 private func toGeminiFunctionResponse(
     _ toolOutput: Transcript.ToolOutput
 ) throws -> GeminiFunctionResponse {
@@ -1037,7 +1060,7 @@ private struct GeminiContent: Codable, Sendable {
         case tool
     }
 
-    let role: Role
+    let role: Role?
     let parts: [GeminiPart]?
 }
 
@@ -1047,6 +1070,7 @@ private enum GeminiPart: Codable, Sendable {
     case functionResponse(GeminiFunctionResponse)
     case inlineData(GeminiInlineData)
     case fileData(GeminiFileData)
+    case other(JSONValue)
 
     enum CodingKeys: String, CodingKey {
         case text
@@ -1091,16 +1115,20 @@ private enum GeminiPart: Codable, Sendable {
                 )
             )
         } else {
-            throw DecodingError.dataCorrupted(
-                DecodingError.Context(
-                    codingPath: decoder.codingPath,
-                    debugDescription: "Unable to decode GeminiPart"
-                )
-            )
+            // Preserve server-tool and future part types (such as `executableCode` and
+            // `codeExecutionResult`) so decoding doesn't fail or drop streamed chunks.
+            self = .other(try JSONValue(from: decoder))
         }
     }
 
     func encode(to encoder: any Encoder) throws {
+        switch self {
+        case .other(let value):
+            try value.encode(to: encoder)
+            return
+        default:
+            break
+        }
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
         case .text(let part):
@@ -1116,6 +1144,8 @@ private enum GeminiPart: Codable, Sendable {
             try container.encode(data, forKey: .inlineData)
         case .fileData(let data):
             try container.encode(data, forKey: .fileData)
+        case .other:
+            break
         }
     }
 }
@@ -1142,7 +1172,15 @@ private func textPartMetadata(
     _ parts: [GeminiPart],
     includeUnsignedText: Bool = false
 ) throws -> [String: String]? {
-    let textParts = parts.enumerated().compactMap { index, part -> GeminiTextHistoryPart? in
+    // Only text and function-call parts are replayed in history, so index against those
+    // rather than non-replayable server-tool or media parts.
+    let replayableParts = parts.filter { part in
+        switch part {
+        case .text, .functionCall: true
+        default: false
+        }
+    }
+    let textParts = replayableParts.enumerated().compactMap { index, part -> GeminiTextHistoryPart? in
         guard case .text(let text) = part else { return nil }
         return GeminiTextHistoryPart(index: index, part: text)
     }
@@ -1274,17 +1312,54 @@ private struct GeminiInlineData: Codable, Sendable {
     let mimeType: String
     let data: String
 
+    init(mimeType: String, data: String) {
+        self.mimeType = mimeType
+        self.data = data
+    }
+
     enum CodingKeys: String, CodingKey {
         case mimeType = "mime_type"
+        case camelCaseMimeType = "mimeType"
         case data
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.mimeType =
+            try container.decodeIfPresent(String.self, forKey: .camelCaseMimeType)
+            ?? container.decode(String.self, forKey: .mimeType)
+        self.data = try container.decode(String.self, forKey: .data)
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(mimeType, forKey: .mimeType)
+        try container.encode(data, forKey: .data)
     }
 }
 
 private struct GeminiFileData: Codable, Sendable {
     let fileURI: String
 
+    init(fileURI: String) {
+        self.fileURI = fileURI
+    }
+
     enum CodingKeys: String, CodingKey {
         case fileURI = "file_uri"
+        case camelCaseFileURI = "fileUri"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.fileURI =
+            try container.decodeIfPresent(String.self, forKey: .camelCaseFileURI)
+            ?? container.decode(String.self, forKey: .fileURI)
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(fileURI, forKey: .fileURI)
     }
 }
 
@@ -1352,7 +1427,7 @@ private struct GeminiGenerateContentResponse: Codable, Sendable {
 }
 
 private struct GeminiCandidate: Codable, Sendable {
-    let content: GeminiContent
+    let content: GeminiContent?
     let finishReason: String?
 
     enum CodingKeys: String, CodingKey {
@@ -1399,11 +1474,14 @@ private struct GeminiUsageMetadata: Codable, Sendable {
 
 enum GeminiError: Error, CustomStringConvertible {
     case noCandidate
+    case noAnswer(finishReason: String)
 
     var description: String {
         switch self {
         case .noCandidate:
             return "No candidate in response"
+        case .noAnswer(let finishReason):
+            return "No answer in response, which ended with finish reason \(finishReason)"
         }
     }
 }
