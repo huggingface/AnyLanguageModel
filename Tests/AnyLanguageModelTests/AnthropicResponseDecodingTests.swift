@@ -533,4 +533,112 @@ struct AnthropicResponseDecodingTests {
 
         #expect(try await Self.answer(from: session, streaming: streaming) == "")
     }
+
+    // MARK: - Streamed server-tool input
+
+    /// A streamed reply whose first block is a server-tool use with these input fragments.
+    private static func serverToolReply(
+        fragments: [String],
+        then content: [[String: Any]],
+        stopReason: String
+    ) throws -> FakeTransport.Reply {
+        var events: [[String: Any]] = [
+            ["type": "message_start", "message": message(content: [], stopReason: nil)],
+            [
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": [
+                    "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": [:],
+                ],
+            ],
+        ]
+        for fragment in fragments {
+            events.append([
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": ["type": "input_json_delta", "partial_json": fragment],
+            ])
+        }
+        events.append(["type": "content_block_stop", "index": 0])
+        for (index, block) in content.enumerated() {
+            events.append(["type": "content_block_start", "index": index + 1, "content_block": block])
+            events.append(["type": "content_block_stop", "index": index + 1])
+        }
+        events.append(["type": "message_delta", "delta": ["stop_reason": stopReason]])
+        events.append(["type": "message_stop"])
+        return try sseReply(events)
+    }
+
+    private static var weatherUse: [String: Any] {
+        [
+            "type": "tool_use", "id": "toolu_1", "name": "getWeather", "input": ["city": "Paris"],
+        ]
+    }
+
+    @Test func throwsForTruncatedServerToolInputBeforeToolsRun() async throws {
+        let transport = FakeTransport(replies: [
+            try Self.serverToolReply(
+                fragments: [#"{"query":"#],
+                then: [Self.weatherUse],
+                stopReason: "tool_use"
+            ),
+            try Self.reply(content: [["type": "text", "text": "Sunny."]], stopReason: "end_turn", streaming: true),
+        ])
+        let weather = spy(on: WeatherTool())
+        let session = LanguageModelSession(model: Self.model(transport), tools: [weather])
+
+        await #expect(throws: DecodingError.self) {
+            try await Self.answer(from: session, streaming: true)
+        }
+        #expect(await weather.calls.isEmpty)
+        #expect(transport.bodies.count == 1)
+        Self.expectNoSavedResponse(in: session)
+    }
+
+    @Test func sendsBackSplitServerToolInput() async throws {
+        let transport = FakeTransport(replies: [
+            try Self.serverToolReply(
+                fragments: ["", #"{"que"#, #"ry":"Par"#, #"is"}"#],
+                then: [Self.weatherUse],
+                stopReason: "tool_use"
+            ),
+            try Self.reply(content: [["type": "text", "text": "Sunny."]], stopReason: "end_turn", streaming: true),
+        ])
+        let session = LanguageModelSession(model: Self.model(transport), tools: [WeatherTool()])
+
+        #expect(try await Self.answer(from: session, streaming: true) == "Sunny.")
+        try #require(transport.bodies.count == 2)
+        let continuation = try JSONDecoder().decode(JSONValue.self, from: transport.bodies[1])
+        let messages = try #require(continuation.objectValue?["messages"]?.arrayValue)
+        let assistant = try #require(messages.first { $0.objectValue?["role"] == .string("assistant") })
+        let blocks = try #require(assistant.objectValue?["content"]?.arrayValue)
+        #expect(blocks.first?.objectValue?["input"] == .object(["query": .string("Paris")]))
+    }
+
+    /// Without a client tool call, nothing sends the cut-off input back,
+    /// so the round is judged by its text and stop reason.
+    @Test func judgesTruncatedServerToolInputWithoutToolCallByItsText() async throws {
+        let fragments = [#"{"query":"#]
+        let empty = LanguageModelSession(
+            model: Self.model(
+                FakeTransport(replies: [
+                    try Self.serverToolReply(fragments: fragments, then: [], stopReason: "max_tokens")
+                ])
+            )
+        )
+        let error = try await #require(throws: (any Error).self) {
+            try await Self.answer(from: empty, streaming: true)
+        }
+        Self.expectNoAnswerError(error, stopReason: "max_tokens", in: empty)
+
+        let text: [String: Any] = ["type": "text", "text": "Once upon"]
+        let cutOff = LanguageModelSession(
+            model: Self.model(
+                FakeTransport(replies: [
+                    try Self.serverToolReply(fragments: fragments, then: [text], stopReason: "max_tokens")
+                ])
+            )
+        )
+        #expect(try await Self.answer(from: cutOff, streaming: true) == "Once upon")
+    }
 }

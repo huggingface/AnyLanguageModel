@@ -838,7 +838,12 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                                 break
                             }
                         }
-                        let content = try blocks.keys.sorted().compactMap { try blocks[$0]?.content() }
+                        // Only a round with a client tool call sends its server-tool blocks back,
+                        // so without one, a cut-off server-tool input doesn't fail the round.
+                        let hasToolUse = blocks.values.contains { $0.start.type == "tool_use" }
+                        let content = try blocks.sorted { $0.key < $1.key }.compactMap { _, block in
+                            hasToolUse || block.start.raw == nil ? try block.content() : nil
+                        }
                         let toolUses = content.compactMap { block -> AnthropicToolUse? in
                             if case .toolUse(let use) = block { return use }
                             return nil
@@ -1326,7 +1331,8 @@ private enum AnthropicContent: Codable, Sendable {
         default:
             // Preserve server-tool and future block types (such as `server_tool_use`,
             // `web_search_tool_result`, and `compaction`) so decoding succeeds and
-            // in-flight tool continuation echoes them back intact.
+            // in-flight tool continuation sends them back.
+            // A streamed block keeps only its start and its input deltas.
             self = .other(try JSONValue(from: decoder))
         }
     }
@@ -1626,11 +1632,8 @@ private struct AnthropicStreamBlock {
             return .toolUse(.init(id: id, name: name, input: input))
         default:
             guard var raw = start.raw else { return nil }
-            if !arguments.isEmpty,
-                case .object(var object) = raw,
-                let parsed = try? JSONDecoder().decode(JSONValue.self, from: Data(arguments.utf8))
-            {
-                object["input"] = parsed
+            if !arguments.isEmpty, case .object(var object) = raw {
+                object["input"] = try JSONDecoder().decode(JSONValue.self, from: Data(arguments.utf8))
                 raw = .object(object)
             }
             return .other(raw)
