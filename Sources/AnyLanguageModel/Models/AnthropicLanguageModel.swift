@@ -612,6 +612,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                 }
             }
 
+            try requireAnswer(in: roundText, stopReason: message.stopReason)
             let text = earlierText + roundText
             if type == String.self {
                 return .init(
@@ -740,6 +741,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                                 timeout: responseStartTimeout
                             )
                         var blocks: [Int: AnthropicStreamBlock] = [:]
+                        var stopReason: String?
                         var lastSnapshot: LanguageModelSession.ResponseStream<Content>.Snapshot?
 
                         func metadata(roundText: String) -> [String: String]? {
@@ -808,8 +810,10 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                                     break
                                 }
                             case .messageStart(let start):
+                                stopReason = start.message.stopReason ?? stopReason
                                 state.usage.merge(start.message.usage?.reportedUsage)
                             case .messageDelta(let delta):
+                                stopReason = delta.delta.stopReason ?? stopReason
                                 state.usage.merge(delta.usage?.reportedUsage)
                                 if delta.usage?.reportedUsage != nil {
                                     if var current = lastSnapshot {
@@ -839,7 +843,10 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                             if case .toolUse(let use) = block { return use }
                             return nil
                         }
-                        guard !toolUses.isEmpty else { break }
+                        guard !toolUses.isEmpty else {
+                            try requireAnswer(in: state.text, stopReason: stopReason)
+                            break
+                        }
                         try Task.checkCancellation()
                         try session.recordToolRound(toolRounds, completed: completedEntries)
                         try await session.profileDidProduceEntries(
@@ -1526,6 +1533,42 @@ private struct AnthropicMessageResponse: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, type, role, content, model, usage
         case stopReason = "stop_reason"
+    }
+}
+
+/// Throws an error that names the stop reason
+/// if a round without client tool calls ended abnormally before Claude wrote any text.
+///
+/// An empty round that ended with `end_turn` or `stop_sequence`, or without a reason,
+/// is a valid empty reply.
+/// Text that was cut off is still a reply.
+private func requireAnswer(in roundText: String, stopReason: String?) throws {
+    guard let stopReason, roundText.isEmpty else { return }
+    switch stopReason {
+    case "end_turn", "stop_sequence":
+        return
+    case "refusal":
+        throw LanguageModelSession.GenerationError.refusal(
+            .init(transcriptEntries: []),
+            .init(debugDescription: "Anthropic model refused to respond, with stop reason \(stopReason)")
+        )
+    case "model_context_window_exceeded":
+        throw LanguageModelSession.GenerationError.exceededContextWindowSize(
+            .init(debugDescription: "No answer in response, which ended with stop reason \(stopReason)")
+        )
+    default:
+        throw AnthropicError.noAnswer(stopReason: stopReason)
+    }
+}
+
+enum AnthropicError: Error, CustomStringConvertible {
+    case noAnswer(stopReason: String)
+
+    var description: String {
+        switch self {
+        case .noAnswer(let stopReason):
+            return "No answer in response, which ended with stop reason \(stopReason)"
+        }
     }
 }
 

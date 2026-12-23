@@ -356,4 +356,181 @@ struct AnthropicResponseDecodingTests {
         #expect(blocks.compactMap { $0.objectValue?["type"]?.stringValue } == ["custom_server_result", "tool_use"])
         #expect(blocks[0].objectValue?["input"] == .string("raw-input"))
     }
+
+    // MARK: - Replies without an answer
+
+    /// A reply with these blocks, each of which streams whole in its start event.
+    ///
+    /// The streamed reply gives the stop reason in `message_delta`,
+    /// or in `message_start` if `stopsAtStart` is true.
+    private static func reply(
+        content: [[String: Any]],
+        stopReason: String?,
+        includesUsage: Bool = false,
+        stopsAtStart: Bool = false,
+        streaming: Bool
+    ) throws -> FakeTransport.Reply {
+        let usage: [String: Any]? = includesUsage ? ["input_tokens": 9, "output_tokens": 0] : nil
+        guard streaming else {
+            return try jsonReply(message(content: content, stopReason: stopReason, usage: usage))
+        }
+        var events: [[String: Any]] = [
+            [
+                "type": "message_start",
+                "message": message(content: [], stopReason: stopsAtStart ? stopReason : nil, usage: usage),
+            ]
+        ]
+        for (index, block) in content.enumerated() {
+            events.append(["type": "content_block_start", "index": index, "content_block": block])
+            events.append(["type": "content_block_stop", "index": index])
+        }
+        if !stopsAtStart {
+            events.append(["type": "message_delta", "delta": ["stop_reason": stopReason as Any? ?? NSNull()]])
+        }
+        events.append(["type": "message_stop"])
+        return try sseReply(events)
+    }
+
+    private static func answer(from session: LanguageModelSession, streaming: Bool) async throws -> String {
+        if streaming {
+            try await session.streamResponse(to: "Hi").collect().content
+        } else {
+            try await session.respond(to: "Hi").content
+        }
+    }
+
+    private static func expectNoSavedResponse(
+        in session: LanguageModelSession,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        let savedResponse = session.transcript.contains { entry in
+            if case .response = entry { true } else { false }
+        }
+        #expect(!savedResponse, sourceLocation: sourceLocation)
+    }
+
+    private static func expectNoAnswerError(
+        _ error: any Error,
+        stopReason: String,
+        in session: LanguageModelSession,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        #expect("\(error)".contains(stopReason), sourceLocation: sourceLocation)
+        #expect(!(error is DecodingError), sourceLocation: sourceLocation)
+        if stopReason == "refusal" {
+            guard case LanguageModelSession.GenerationError.refusal = error else {
+                Issue.record("Expected a refusal, got \(error)", sourceLocation: sourceLocation)
+                return
+            }
+        } else if stopReason == "model_context_window_exceeded" {
+            guard case LanguageModelSession.GenerationError.exceededContextWindowSize = error else {
+                Issue.record("Expected a context window error, got \(error)", sourceLocation: sourceLocation)
+                return
+            }
+        } else {
+            #expect(error is AnthropicError, sourceLocation: sourceLocation)
+        }
+        expectNoSavedResponse(in: session, sourceLocation: sourceLocation)
+    }
+
+    @Test(arguments: [false, true], ["new_reason", "refusal"])
+    func throwsForMissingContent(streaming: Bool, stopReason: String) async throws {
+        for includesUsage in [false, true] {
+            for stopsAtStart in streaming ? [false, true] : [false] {
+                let reply = try Self.reply(
+                    content: [],
+                    stopReason: stopReason,
+                    includesUsage: includesUsage,
+                    stopsAtStart: stopsAtStart,
+                    streaming: streaming
+                )
+                let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+
+                let error = try await #require(throws: (any Error).self) {
+                    try await Self.answer(from: session, streaming: streaming)
+                }
+                Self.expectNoAnswerError(error, stopReason: stopReason, in: session)
+                #expect(session.usage.input.totalTokenCount == (includesUsage ? 9 : 0))
+            }
+        }
+    }
+
+    @Test(arguments: [false, true], ["new_reason", "refusal"])
+    func throwsForMissingContentAfterToolRound(streaming: Bool, stopReason: String) async throws {
+        let toolRound: [[String: Any]] = [
+            ["type": "text", "text": "Checking."],
+            ["type": "tool_use", "id": "toolu_1", "name": "getWeather", "input": ["city": "Paris"]],
+        ]
+        for includesUsage in [false, true] {
+            let transport = FakeTransport(replies: [
+                try Self.reply(content: toolRound, stopReason: "tool_use", streaming: streaming),
+                try Self.reply(
+                    content: [],
+                    stopReason: stopReason,
+                    includesUsage: includesUsage,
+                    streaming: streaming
+                ),
+            ])
+            let session = LanguageModelSession(model: Self.model(transport), tools: [WeatherTool()])
+
+            let error = try await #require(throws: (any Error).self) {
+                try await Self.answer(from: session, streaming: streaming)
+            }
+            Self.expectNoAnswerError(error, stopReason: stopReason, in: session)
+            #expect(transport.bodies.count == 2)
+        }
+    }
+
+    @Test(arguments: [false, true], ["new_reason", "refusal"])
+    func throwsForMissingStructuredContent(streaming: Bool, stopReason: String) async throws {
+        for includesUsage in [false, true] {
+            let reply = try Self.reply(
+                content: [],
+                stopReason: stopReason,
+                includesUsage: includesUsage,
+                streaming: streaming
+            )
+            let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+
+            let error = try await #require(throws: (any Error).self) {
+                if streaming {
+                    _ = try await session.streamResponse(to: "Hi", generating: SearchSummary.self).collect()
+                } else {
+                    _ = try await session.respond(to: "Hi", generating: SearchSummary.self)
+                }
+            }
+            Self.expectNoAnswerError(error, stopReason: stopReason, in: session)
+        }
+    }
+
+    @Test(arguments: [false, true], ["refusal", "max_tokens", "model_context_window_exceeded"])
+    func throwsForOnlyServerToolUse(streaming: Bool, stopReason: String) async throws {
+        let serverUse: [String: Any] = [
+            "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": ["query": "Paris"],
+        ]
+        let reply = try Self.reply(content: [serverUse], stopReason: stopReason, streaming: streaming)
+        let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+
+        let error = try await #require(throws: (any Error).self) {
+            try await Self.answer(from: session, streaming: streaming)
+        }
+        Self.expectNoAnswerError(error, stopReason: stopReason, in: session)
+    }
+
+    @Test(arguments: [false, true], ["max_tokens", "refusal"])
+    func keepsTextThatIsCutOff(streaming: Bool, stopReason: String) async throws {
+        let text: [String: Any] = ["type": "text", "text": "Once upon"]
+        let reply = try Self.reply(content: [text], stopReason: stopReason, streaming: streaming)
+        let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+
+        #expect(try await Self.answer(from: session, streaming: streaming) == "Once upon")
+    }
+
+    @Test(arguments: [false, true], ["end_turn", "stop_sequence", nil])
+    func acceptsEmptyReplyWithoutFailureReason(streaming: Bool, stopReason: String?) async throws {
+        let reply = try Self.reply(content: [], stopReason: stopReason, includesUsage: true, streaming: streaming)
+        let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+
+        #expect(try await Self.answer(from: session, streaming: streaming) == "")
+    }
 }
