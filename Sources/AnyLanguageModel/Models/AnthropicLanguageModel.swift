@@ -612,6 +612,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                 }
             }
 
+            try requireAnswer(in: roundText, stopReason: message.stopReason)
             let text = earlierText + roundText
             if type == String.self {
                 return .init(
@@ -740,6 +741,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                                 timeout: responseStartTimeout
                             )
                         var blocks: [Int: AnthropicStreamBlock] = [:]
+                        var stopReason: String?
                         var lastSnapshot: LanguageModelSession.ResponseStream<Content>.Snapshot?
 
                         func metadata(roundText: String) -> [String: String]? {
@@ -808,8 +810,10 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                                     break
                                 }
                             case .messageStart(let start):
+                                stopReason = start.message.stopReason ?? stopReason
                                 state.usage.merge(start.message.usage?.reportedUsage)
                             case .messageDelta(let delta):
+                                stopReason = delta.delta.stopReason ?? stopReason
                                 state.usage.merge(delta.usage?.reportedUsage)
                                 if delta.usage?.reportedUsage != nil {
                                     if var current = lastSnapshot {
@@ -834,12 +838,20 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                                 break
                             }
                         }
-                        let content = try blocks.keys.sorted().compactMap { try blocks[$0]?.content() }
+                        // Only a round with a client tool call sends its server-tool blocks back,
+                        // so without one, a cut-off server-tool input doesn't fail the round.
+                        let hasToolUse = blocks.values.contains { $0.start.type == "tool_use" }
+                        let content = try blocks.sorted { $0.key < $1.key }.compactMap { _, block in
+                            hasToolUse || block.start.raw == nil ? try block.content() : nil
+                        }
                         let toolUses = content.compactMap { block -> AnthropicToolUse? in
                             if case .toolUse(let use) = block { return use }
                             return nil
                         }
-                        guard !toolUses.isEmpty else { break }
+                        guard !toolUses.isEmpty else {
+                            try requireAnswer(in: state.text, stopReason: stopReason)
+                            break
+                        }
                         try Task.checkCancellation()
                         try session.recordToolRound(toolRounds, completed: completedEntries)
                         try await session.profileDidProduceEntries(
@@ -1296,30 +1308,32 @@ private enum AnthropicContent: Codable, Sendable {
     case toolResult(AnthropicToolResult)
     case thinking(AnthropicThinking)
     case redactedThinking(AnthropicRedactedThinking)
+    case other(JSONValue)
 
     enum CodingKeys: String, CodingKey { case type }
 
-    enum ContentType: String, Codable {
-        case text = "text", image = "image", toolUse = "tool_use", toolResult = "tool_result", thinking = "thinking",
-            redactedThinking = "redacted_thinking"
-    }
-
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let type = try container.decode(ContentType.self, forKey: .type)
+        let type = try container.decode(String.self, forKey: .type)
         switch type {
-        case .text:
+        case "text":
             self = .text(try AnthropicText(from: decoder))
-        case .image:
+        case "image":
             self = .image(try AnthropicImage(from: decoder))
-        case .toolUse:
+        case "tool_use":
             self = .toolUse(try AnthropicToolUse(from: decoder))
-        case .toolResult:
+        case "tool_result":
             self = .toolResult(try AnthropicToolResult(from: decoder))
-        case .thinking:
+        case "thinking":
             self = .thinking(try AnthropicThinking(from: decoder))
-        case .redactedThinking:
+        case "redacted_thinking":
             self = .redactedThinking(try AnthropicRedactedThinking(from: decoder))
+        default:
+            // Preserve server-tool and future block types (such as `server_tool_use`,
+            // `web_search_tool_result`, and `compaction`) so decoding succeeds and
+            // in-flight tool continuation sends them back.
+            // A streamed block keeps only its start and its input deltas.
+            self = .other(try JSONValue(from: decoder))
         }
     }
 
@@ -1331,6 +1345,7 @@ private enum AnthropicContent: Codable, Sendable {
         case .toolResult(let r): try r.encode(to: encoder)
         case .thinking(let h): try h.encode(to: encoder)
         case .redactedThinking(let value): try value.encode(to: encoder)
+        case .other(let value): try value.encode(to: encoder)
         }
     }
 }
@@ -1518,22 +1533,48 @@ private struct AnthropicMessageResponse: Codable, Sendable {
     let role: String
     let content: [AnthropicContent]
     let model: String
-    let stopReason: StopReason?
+    let stopReason: String?
     let usage: AnthropicUsage?
 
     enum CodingKeys: String, CodingKey {
         case id, type, role, content, model, usage
         case stopReason = "stop_reason"
     }
+}
 
-    enum StopReason: String, Codable {
-        case endTurn = "end_turn"
-        case maxTokens = "max_tokens"
-        case stopSequence = "stop_sequence"
-        case toolUse = "tool_use"
-        case pauseTurn = "pause_turn"
-        case refusal = "refusal"
-        case modelContextWindowExceeded = "model_context_window_exceeded"
+/// Throws an error that names the stop reason
+/// if a round without client tool calls ended abnormally before Claude wrote any text.
+///
+/// An empty round that ended with `end_turn` or `stop_sequence`, or without a reason,
+/// is a valid empty reply.
+/// Text that was cut off is still a reply.
+private func requireAnswer(in roundText: String, stopReason: String?) throws {
+    guard let stopReason, roundText.isEmpty else { return }
+    switch stopReason {
+    case "end_turn", "stop_sequence":
+        return
+    case "refusal":
+        throw LanguageModelSession.GenerationError.refusal(
+            .init(transcriptEntries: []),
+            .init(debugDescription: "Anthropic model refused to respond, with stop reason \(stopReason)")
+        )
+    case "model_context_window_exceeded":
+        throw LanguageModelSession.GenerationError.exceededContextWindowSize(
+            .init(debugDescription: "No answer in response, which ended with stop reason \(stopReason)")
+        )
+    default:
+        throw AnthropicError.noAnswer(stopReason: stopReason)
+    }
+}
+
+enum AnthropicError: Error, CustomStringConvertible {
+    case noAnswer(stopReason: String)
+
+    var description: String {
+        switch self {
+        case .noAnswer(let stopReason):
+            return "No answer in response, which ended with stop reason \(stopReason)"
+        }
     }
 }
 
@@ -1589,7 +1630,13 @@ private struct AnthropicStreamBlock {
                 ? start.input
                 : try JSONDecoder().decode([String: JSONValue].self, from: Data(arguments.utf8))
             return .toolUse(.init(id: id, name: name, input: input))
-        default: return nil
+        default:
+            guard var raw = start.raw else { return nil }
+            if !arguments.isEmpty, case .object(var object) = raw {
+                object["input"] = try JSONDecoder().decode(JSONValue.self, from: Data(arguments.utf8))
+                raw = .object(object)
+            }
+            return .other(raw)
         }
     }
 }
@@ -1673,6 +1720,80 @@ private enum AnthropicStreamEvent: Codable, Sendable {
             let thinking: String?
             let signature: String?
             let data: String?
+            let raw: JSONValue?
+
+            enum CodingKeys: String, CodingKey {
+                case type, text, id, name, input, thinking, signature, data
+            }
+
+            init(from decoder: any Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                let type = try container.decode(String.self, forKey: .type)
+                self.type = type
+                switch type {
+                case "text":
+                    text = try container.decodeIfPresent(String.self, forKey: .text)
+                    id = nil
+                    name = nil
+                    input = nil
+                    thinking = nil
+                    signature = nil
+                    data = nil
+                    raw = nil
+                case "tool_use":
+                    text = nil
+                    id = try container.decodeIfPresent(String.self, forKey: .id)
+                    name = try container.decodeIfPresent(String.self, forKey: .name)
+                    input = try container.decodeIfPresent([String: JSONValue].self, forKey: .input)
+                    thinking = nil
+                    signature = nil
+                    data = nil
+                    raw = nil
+                case "thinking":
+                    text = nil
+                    id = nil
+                    name = nil
+                    input = nil
+                    thinking = try container.decodeIfPresent(String.self, forKey: .thinking)
+                    signature = try container.decodeIfPresent(String.self, forKey: .signature)
+                    data = nil
+                    raw = nil
+                case "redacted_thinking":
+                    text = nil
+                    id = nil
+                    name = nil
+                    input = nil
+                    thinking = nil
+                    signature = nil
+                    data = try container.decodeIfPresent(String.self, forKey: .data)
+                    raw = nil
+                default:
+                    text = nil
+                    id = nil
+                    name = nil
+                    input = nil
+                    thinking = nil
+                    signature = nil
+                    data = nil
+                    raw = try JSONValue(from: decoder)
+                }
+            }
+
+            func encode(to encoder: any Encoder) throws {
+                if let raw {
+                    try raw.encode(to: encoder)
+                    return
+                }
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                try container.encode(type, forKey: .type)
+                try container.encodeIfPresent(text, forKey: .text)
+                try container.encodeIfPresent(id, forKey: .id)
+                try container.encodeIfPresent(name, forKey: .name)
+                try container.encodeIfPresent(input, forKey: .input)
+                try container.encodeIfPresent(thinking, forKey: .thinking)
+                try container.encodeIfPresent(signature, forKey: .signature)
+                try container.encodeIfPresent(data, forKey: .data)
+            }
         }
     }
 
