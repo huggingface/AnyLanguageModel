@@ -663,6 +663,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             }
                         }
                         if let refusalMessage = refusal.message {
+                            RequestUsageChannel.countBeforeThrowing(state.requests)
                             throw providerRefusalError(provider: "Open Responses", message: refusalMessage)
                         }
                         guard !toolCalls.isEmpty else { break }

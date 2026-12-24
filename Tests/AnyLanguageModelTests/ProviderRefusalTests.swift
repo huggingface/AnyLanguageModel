@@ -65,6 +65,18 @@ struct ProviderRefusalTests {
         }
     }
 
+    /// Selects the next model after the tool runs.
+    private struct ToolRoundProfile: LanguageModelSession.DynamicProfile, @unchecked Sendable {
+        let tool: RecordingWeatherTool
+        let first: any LanguageModel
+        let next: any LanguageModel
+
+        var body: some LanguageModelSession.DynamicProfile {
+            LanguageModelSession.Profile { tool }
+                .model(tool.callCount == 0 ? first : next)
+        }
+    }
+
     private static let refusalText = "I'm sorry, I can't assist with that."
 
     @Test(arguments: Provider.allCases, [false, true])
@@ -226,6 +238,106 @@ struct ProviderRefusalTests {
             expectedMessage: Self.refusalText,
             in: session
         )
+    }
+
+    @Test(arguments: ResponsesProvider.allCases, [false, true])
+    func responsesStreamCountsUsageOnceWhenRefusalFollowsAnswer(
+        provider: ResponsesProvider,
+        streamsAnswer: Bool
+    ) async throws {
+        let answer = #"{"response":42}"#
+        var events: [[String: Any]] = [
+            [
+                "type": "response.completed",
+                "response": [
+                    "id": "resp_1",
+                    "output": [
+                        [
+                            "type": "message",
+                            "id": "msg_1",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [
+                                ["type": "output_text", "text": answer],
+                                ["type": "refusal", "refusal": Self.refusalText],
+                            ],
+                        ]
+                    ],
+                    "usage": ["input_tokens": 9, "output_tokens": 5],
+                ],
+            ]
+        ]
+        if streamsAnswer {
+            events.insert(["type": "response.output_text.delta", "delta": answer], at: 0)
+        }
+        let transport = FakeTransport(replies: [try Self.sseReply(events)])
+        let session = LanguageModelSession(model: Self.model(provider.provider, transport: transport))
+
+        var contents: [Int] = []
+        let error = try await #require(throws: (any Error).self) {
+            for try await snapshot in session.streamResponse(to: "Question", generating: Int.self) {
+                contents.append(snapshot.content)
+            }
+        }
+        try await Self.expectRefusal(
+            error,
+            provider: provider.provider,
+            expectedMessage: Self.refusalText,
+            in: session
+        )
+        #expect(contents.allSatisfy { $0 == 42 })
+        #expect(contents.isEmpty == !streamsAnswer)
+        #expect(session.usage.input.totalTokenCount == 9)
+        #expect(session.usage.output.totalTokenCount == 5)
+    }
+
+    @Test(arguments: Provider.allCases)
+    func streamCountsUsageOfRefusalWithoutAnswer(provider: Provider) async throws {
+        let reply = try Self.refusalReply(
+            provider: provider,
+            message: Self.refusalText,
+            includesUsage: true,
+            streaming: true
+        )
+        let session = LanguageModelSession(model: Self.model(provider, transport: FakeTransport(replies: [reply])))
+
+        let error = try await #require(throws: (any Error).self) {
+            _ = try await session.streamResponse(to: "Question", generating: Int.self).collect()
+        }
+        try await Self.expectRefusal(error, provider: provider, expectedMessage: Self.refusalText, in: session)
+        #expect(session.usage.input.totalTokenCount == 9)
+        #expect(session.usage.output.totalTokenCount == 5)
+    }
+
+    @Test(arguments: Provider.allCases, [false, true])
+    func streamCountsEveryRequestWhenRefusedAfterToolRound(provider: Provider, handsOff: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.toolCallReply(provider: provider, includesUsage: true, streaming: true),
+            try Self.refusalReply(
+                provider: provider,
+                message: Self.refusalText,
+                includesUsage: true,
+                streaming: true
+            ),
+        ])
+        let tool = RecordingWeatherTool()
+        let first = Self.model(provider, transport: transport)
+        let session = LanguageModelSession(
+            profile: ToolRoundProfile(
+                tool: tool,
+                first: first,
+                next: handsOff ? Self.model(provider, transport: transport) : first
+            )
+        )
+
+        let error = try await #require(throws: (any Error).self) {
+            _ = try await session.streamResponse(to: "Question", generating: Int.self).collect()
+        }
+        try await Self.expectRefusal(error, provider: provider, expectedMessage: Self.refusalText, in: session)
+        #expect(tool.callCount == 1)
+        #expect(transport.bodies.count == 2)
+        #expect(session.usage.input.totalTokenCount == 18)
+        #expect(session.usage.output.totalTokenCount == 10)
     }
 
     @Test(arguments: ResponsesProvider.allCases, [false, true])
@@ -429,7 +541,11 @@ struct ProviderRefusalTests {
         }
     }
 
-    private static func toolCallReply(provider: Provider, streaming: Bool) throws -> FakeTransport.Reply {
+    private static func toolCallReply(
+        provider: Provider,
+        includesUsage: Bool = false,
+        streaming: Bool
+    ) throws -> FakeTransport.Reply {
         switch provider {
         case .chatCompletions:
             if streaming {
@@ -455,7 +571,15 @@ struct ProviderRefusalTests {
                                 ]
                             ],
                         ]
-                    ],
+                    ]
+                        + (includesUsage
+                            ? [
+                                [
+                                    "id": "chatcmpl_tool",
+                                    "choices": [],
+                                    "usage": ["prompt_tokens": 9, "completion_tokens": 5],
+                                ]
+                            ] : []),
                     trailingDone: true
                 )
             } else {
@@ -490,12 +614,14 @@ struct ProviderRefusalTests {
                     "arguments": #"{"city":"Paris"}"#,
                 ]
             ]
+            var response: [String: Any] = ["id": "resp_tool", "output": output]
+            if includesUsage {
+                response["usage"] = ["input_tokens": 9, "output_tokens": 5]
+            }
             if streaming {
-                return try sseReply([
-                    ["type": "response.completed", "response": ["id": "resp_tool", "output": output]]
-                ])
+                return try sseReply([["type": "response.completed", "response": response]])
             } else {
-                return try jsonReply(["id": "resp_tool", "output": output])
+                return try jsonReply(response)
             }
         }
     }

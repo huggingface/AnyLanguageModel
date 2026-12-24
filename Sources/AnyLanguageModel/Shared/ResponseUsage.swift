@@ -189,6 +189,18 @@ final class RequestUsageChannel: Sendable {
         try $current.withValue(RequestUsageChannel(streaming: counted), operation: operation)
     }
 
+    /// Makes a stream that continues the current one after requests that used `usage`.
+    static func continuing<T>(after usage: LanguageModelSession.Usage, _ operation: () throws -> T) rethrows -> T {
+        guard let counted = current?.streamedRequests else { return try operation() }
+        return try streaming(counted.continuing(after: usage), operation)
+    }
+
+    /// Counts the usage in `requests` that isn't counted yet,
+    /// for a stream that throws and may not have reported it in a snapshot.
+    static func countBeforeThrowing(_ requests: @autoclosure () -> RequestsUsage) {
+        current?.streamedRequests?.countBeforeThrowing(requests())
+    }
+
     /// Every request's usage reported so far, added up.
     var reportedUsage: LanguageModelSession.Usage {
         reported.withLock { $0 }
@@ -227,11 +239,38 @@ final class CountedRequestsUsage: Sendable {
     }
 
     private let record: @Sendable (LanguageModelSession.Usage) -> Void
-    private let state = Locked(State())
+    private let state: Locked<State>
+    /// The usage of the requests of the models that handed off to the stream.
+    private let prefixUsage: LanguageModelSession.Usage
 
     /// An account that passes the usage that it hasn't counted yet to `record`.
     init(record: @escaping @Sendable (LanguageModelSession.Usage) -> Void) {
         self.record = record
+        self.state = Locked(State())
+        self.prefixUsage = .zero
+    }
+
+    private init(continuing account: CountedRequestsUsage, after usage: LanguageModelSession.Usage) {
+        var prefixUsage = account.prefixUsage
+        prefixUsage.add(usage)
+        self.record = account.record
+        self.state = account.state
+        self.prefixUsage = prefixUsage
+    }
+
+    /// The same account, for a stream that continues this one after requests that used `usage`.
+    func continuing(after usage: LanguageModelSession.Usage) -> CountedRequestsUsage {
+        CountedRequestsUsage(continuing: self, after: usage)
+    }
+
+    /// Counts the usage in a stream's own `requests`, and in those of the models that handed off to it,
+    /// that isn't counted yet.
+    ///
+    /// Snapshots that the session reads later report no more than this, so they count nothing.
+    func countBeforeThrowing(_ requests: RequestsUsage) {
+        var earlier = prefixUsage
+        earlier.add(requests.earlier)
+        count(RequestsUsage(earlier: earlier, final: requests.final), prepaid: nil)
     }
 
     /// Counts `requests` before the snapshot that reports them,

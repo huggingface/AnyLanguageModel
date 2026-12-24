@@ -1051,6 +1051,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 }
                             }
                             if let refusalMessage = refusal.message {
+                                RequestUsageChannel.countBeforeThrowing(state.requests)
                                 throw providerRefusalError(provider: "OpenAI", message: refusalMessage)
                             }
                         case .chatCompletions:
@@ -1079,6 +1080,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 }
                             }
                             if !roundRefusal.isEmpty {
+                                RequestUsageChannel.countBeforeThrowing(state.requests)
                                 throw providerRefusalError(provider: "OpenAI", message: roundRefusal)
                             }
                             toolCalls = try calls.toolCalls
