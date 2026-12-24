@@ -601,6 +601,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 timeout: responseStartTimeout
                             )
                         var toolCalls: [OpenResponsesToolCall] = []
+                        var refusal = ResponsesStreamRefusal()
                         responseEvents: for try await event in events {
                             switch event {
                             case .outputTextDelta(let delta):
@@ -609,8 +610,25 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 if let snapshot = state.snapshot(providerMetadata: metadata) {
                                     continuation.yield(snapshot)
                                 }
+                            case .refusalDelta(let delta):
+                                refusal.appendDelta(delta)
+                            case .refusalDone(let message):
+                                refusal.appendDone(message)
                             case .completed(let response):
                                 state.usage.merge(response?.usage?.reportedUsage)
+                                refusal.recordCompletedOutput(response?.output)
+                                if refusal.message != nil {
+                                    if !state.usage.isEmpty {
+                                        let metadata = responseContentMetadata(
+                                            state.responseText,
+                                            roundText: state.text
+                                        )
+                                        if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                            continuation.yield(snapshot)
+                                        }
+                                    }
+                                    break responseEvents
+                                }
                                 // The completed response contains full tool arguments and
                                 // the output items required by the next request.
                                 toolCalls = extractToolCallsFromOutput(response?.output)
@@ -643,6 +661,10 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             case .ignored:
                                 break
                             }
+                        }
+                        if let refusalMessage = refusal.message {
+                            RequestUsageChannel.countBeforeThrowing(state.requests)
+                            throw providerRefusalError(provider: "Open Responses", message: refusalMessage)
                         }
                         guard !toolCalls.isEmpty else { break }
                         try Task.checkCancellation()
@@ -771,6 +793,10 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
             )
 
             usage.add(resp.usage?.reportedUsage)
+
+            if let refusalMessage = extractRefusalFromOutput(resp.output) {
+                throw providerRefusalError(provider: "Open Responses", message: refusalMessage)
+            }
 
             let toolCalls = extractToolCallsFromOutput(resp.output)
             lastResponse = resp
@@ -1410,6 +1436,8 @@ private func resolveToolCalls(
 
 private enum OpenResponsesStreamEvent: Decodable, Sendable {
     case outputTextDelta(String)
+    case refusalDelta(String)
+    case refusalDone(String)
     case completed(OpenResponsesAPI.Response?)
     case failed(ResponseStreamFailure?)
     case ignored
@@ -1420,6 +1448,14 @@ private enum OpenResponsesStreamEvent: Decodable, Sendable {
         switch type {
         case "response.output_text.delta":
             self = .outputTextDelta(try c.decode(String.self, forKey: .delta))
+        case "response.refusal.delta":
+            if let delta = try c.decodeIfPresent(String.self, forKey: .delta) {
+                self = .refusalDelta(delta)
+            } else {
+                self = .ignored
+            }
+        case "response.refusal.done":
+            self = .refusalDone(try c.decodeIfPresent(String.self, forKey: .refusal) ?? "")
         case "response.completed":
             self = .completed(try c.decodeIfPresent(OpenResponsesAPI.Response.self, forKey: .response))
         case "response.failed":
@@ -1428,7 +1464,7 @@ private enum OpenResponsesStreamEvent: Decodable, Sendable {
             self = .ignored
         }
     }
-    private enum CodingKeys: String, CodingKey { case type, delta, response, usage }
+    private enum CodingKeys: String, CodingKey { case type, delta, refusal, response, usage }
 }
 
 // MARK: - Errors

@@ -128,27 +128,28 @@ extension LanguageModelSession {
             for: requestContext,
             callSiteValue: includeSchemaInPrompt
         )
-        let upstream: ResponseStream<Content>
-        if type == GeneratedContent.self {
-            let generated = requestContext.model.streamResponse(
-                within: self,
-                to: prompt,
-                schema: schema,
-                includeSchemaInPrompt: includeSchemaInPrompt,
-                options: requestContext.options
-            )
-            guard let typed = generated as? ResponseStream<Content> else {
-                preconditionFailure("GeneratedContent response stream type mismatch")
+        let upstream: ResponseStream<Content> = RequestUsageChannel.continuing(after: prefixUsage) {
+            if type == GeneratedContent.self {
+                let generated = requestContext.model.streamResponse(
+                    within: self,
+                    to: prompt,
+                    schema: schema,
+                    includeSchemaInPrompt: includeSchemaInPrompt,
+                    options: requestContext.options
+                )
+                guard let typed = generated as? ResponseStream<Content> else {
+                    preconditionFailure("GeneratedContent response stream type mismatch")
+                }
+                return typed
+            } else {
+                return requestContext.model.streamResponse(
+                    within: self,
+                    to: prompt,
+                    generating: type,
+                    includeSchemaInPrompt: includeSchemaInPrompt,
+                    options: requestContext.options
+                )
             }
-            upstream = typed
-        } else {
-            upstream = requestContext.model.streamResponse(
-                within: self,
-                to: prompt,
-                generating: type,
-                includeSchemaInPrompt: includeSchemaInPrompt,
-                options: requestContext.options
-            )
         }
 
         let stream = AsyncThrowingStream<ResponseStream<Content>.Snapshot, any Error> { continuation in
