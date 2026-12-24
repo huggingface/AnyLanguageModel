@@ -680,12 +680,12 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
         let stream: AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> = .init {
             continuation in
             let task = Task { @Sendable in
+                var state = StreamingResponseState<Content>()
                 do {
                     let headers = buildHeaders()
                     let responseSchema =
                         type == String.self ? nil : try convertSchemaToAnthropicFormat(schema)
                     var inFlightMessages: [AnthropicMessage] = []
-                    var state = StreamingResponseState<Content>()
                     let toolRounds = session.toolRoundLimit(for: "Anthropic", options: options)
                     while true {
                         try Task.checkCancellation()
@@ -908,6 +908,8 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
 
                     continuation.finish()
                 } catch {
+                    // message_start can report usage before the first snapshot.
+                    RequestUsageChannel.countBeforeThrowing(state.requests)
                     continuation.finish(throwing: error)
                 }
             }
