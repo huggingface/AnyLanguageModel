@@ -607,16 +607,8 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 throw OpenAILanguageModelError.noResponseGenerated
             }
 
-            if let refusalMessage = choice.message.refusal {
-                let refusalEntry = Transcript.Entry.response(
-                    Transcript.Response(assetIDs: [], segments: [.text(.init(content: refusalMessage))])
-                )
-                throw LanguageModelSession.GenerationError.refusal(
-                    LanguageModelSession.GenerationError.Refusal(transcriptEntries: [refusalEntry]),
-                    LanguageModelSession.GenerationError.Context(
-                        debugDescription: "OpenAI model refused to generate response: \(refusalMessage)"
-                    )
-                )
+            if let refusalMessage = choice.message.refusal, !refusalMessage.isEmpty {
+                throw providerRefusalError(provider: "OpenAI", message: refusalMessage)
             }
 
             let toolCallMessage = choice.message
@@ -779,6 +771,10 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             )
 
             usage.add(resp.usage?.reportedUsage)
+
+            if let refusalMessage = extractRefusalFromOutput(resp.output) {
+                throw providerRefusalError(provider: "OpenAI", message: refusalMessage)
+            }
 
             let toolCalls = extractToolCallsFromOutput(resp.output)
             lastResponse = resp
@@ -993,6 +989,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     body: body,
                                     timeout: responseStartTimeout
                                 )
+                            var refusal = ResponsesStreamRefusal()
                             responseEvents: for try await event in events {
                                 switch event {
                                 case .outputTextDelta(let delta):
@@ -1001,8 +998,25 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     if let snapshot = state.snapshot(providerMetadata: metadata) {
                                         continuation.yield(snapshot)
                                     }
+                                case .refusalDelta(let delta):
+                                    refusal.appendDelta(delta)
+                                case .refusalDone(let message):
+                                    refusal.appendDone(message)
                                 case .completed(let response):
                                     state.usage.merge(response?.usage?.reportedUsage)
+                                    refusal.recordCompletedOutput(response?.output)
+                                    if refusal.message != nil {
+                                        if !state.usage.isEmpty {
+                                            let metadata = responseContentMetadata(
+                                                state.responseText,
+                                                roundText: state.text
+                                            )
+                                            if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                                continuation.yield(snapshot)
+                                            }
+                                        }
+                                        break responseEvents
+                                    }
                                     // The completed response contains full tool arguments and
                                     // the output items required by the next request.
                                     toolCalls = extractToolCallsFromOutput(response?.output)
@@ -1036,6 +1050,9 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     break
                                 }
                             }
+                            if let refusalMessage = refusal.message {
+                                throw providerRefusalError(provider: "OpenAI", message: refusalMessage)
+                            }
                         case .chatCompletions:
                             let events: AsyncThrowingStream<OpenAIChatCompletionsChunk, any Error> =
                                 transport.fetchEventStream(
@@ -1044,10 +1061,12 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     timeout: responseStartTimeout
                                 )
                             var calls = OpenAIStreamedToolCalls()
+                            var roundRefusal = ""
                             for try await chunk in events {
                                 state.usage.merge(chunk.usage?.reportedUsage)
                                 let delta = chunk.choices.first?.delta
                                 if let piece = delta?.content { state.text += piece }
+                                if let piece = delta?.refusal { roundRefusal += piece }
                                 roundReasoning.add(delta)
                                 for toolCallDelta in delta?.toolCalls ?? [] {
                                     calls.append(toolCallDelta)
@@ -1058,6 +1077,9 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                         continuation.yield(snapshot)
                                     }
                                 }
+                            }
+                            if !roundRefusal.isEmpty {
+                                throw providerRefusalError(provider: "OpenAI", message: roundRefusal)
                             }
                             toolCalls = try calls.toolCalls
                         }
@@ -2074,6 +2096,8 @@ private struct OpenAIToolFunction: Codable, Sendable {
 
 private enum OpenAIResponsesServerEvent: Decodable, Sendable {
     case outputTextDelta(String)
+    case refusalDelta(String)
+    case refusalDone(String)
     case completed(Responses.Response?)
     case failed(ResponseStreamFailure?)
     case ignored
@@ -2084,6 +2108,14 @@ private enum OpenAIResponsesServerEvent: Decodable, Sendable {
         switch type {
         case "response.output_text.delta":
             self = .outputTextDelta(try container.decode(String.self, forKey: .delta))
+        case "response.refusal.delta":
+            if let delta = try container.decodeIfPresent(String.self, forKey: .delta) {
+                self = .refusalDelta(delta)
+            } else {
+                self = .ignored
+            }
+        case "response.refusal.done":
+            self = .refusalDone(try container.decodeIfPresent(String.self, forKey: .refusal) ?? "")
         case "response.completed":
             self = .completed(try container.decodeIfPresent(Responses.Response.self, forKey: .response))
         case "response.failed":
@@ -2096,6 +2128,7 @@ private enum OpenAIResponsesServerEvent: Decodable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case type
         case delta
+        case refusal
         case response, usage
         case toolCall = "tool_call"
         case finishReason = "finish_reason"
@@ -2107,13 +2140,14 @@ private struct OpenAIChatCompletionsChunk: Decodable, Sendable {
         struct Delta: Decodable, Sendable {
             let role: String?
             let content: String?
+            let refusal: String?
             let toolCalls: [OpenAIStreamedToolCall.Delta]?
             let reasoning: String?
             let reasoningContent: String?
             let reasoningDetails: JSONValue?
 
             enum CodingKeys: String, CodingKey {
-                case role, content, reasoning
+                case role, content, refusal, reasoning
                 case toolCalls = "tool_calls"
                 case reasoningContent = "reasoning_content"
                 case reasoningDetails = "reasoning_details"
