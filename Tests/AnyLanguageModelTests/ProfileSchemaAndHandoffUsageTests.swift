@@ -159,6 +159,75 @@ import Testing
             #expect(session.usage == expected)
         }
 
+        @Test(arguments: [false, true])
+        func failedAnthropicHandoffKeepsTheLatestUsageMetadata(includePartial: Bool) async throws {
+            let start = Self.anthropicStart(inputTokens: 200, cacheWriteTokens: 20)
+            let partial = ProviderStreamErrorTests.Provider.anthropic.partial
+            let session = Self.failingHandoffSession(
+                to: .anthropic,
+                events: [start] + (includePartial ? [partial] : [])
+            )
+            var contents: [String] = []
+
+            let error = try await #require(throws: HTTPTransportError.self) {
+                for try await snapshot in session.streamResponse(to: "Weather?") {
+                    contents.append(snapshot.content)
+                }
+            }
+
+            #expect(error.kind == .providerError)
+            #expect(error.body == Data(ProviderStreamErrorTests.Provider.anthropic.failure.utf8))
+            #expect(contents.contains("Partial answer") == includePartial)
+            #expect(session.usage.input.totalTokenCount == 330)
+            #expect(session.usage.output.totalTokenCount == 2)
+            #expect(session.usage.metadata == ["cache_creation_input_tokens": GeneratedContent(20)])
+            Self.expectNoSavedResponse(in: session)
+        }
+
+        /// A tool round without text yields no snapshot of an enumeration, so none reports its usage.
+        /// Unlike Anthropic, Chat Completions doesn't count usage before it throws a stream error.
+        @Test(arguments: [ProviderStreamErrorTests.Provider.anthropic, .chatCompletions], [false, true])
+        func handoffThatFailsWithoutUsageKeepsTheEarlierUsage(
+            _ provider: ProviderStreamErrorTests.Provider,
+            structured: Bool
+        ) async throws {
+            let session = Self.failingHandoffSession(to: provider, events: [])
+
+            let error = try await #require(throws: HTTPTransportError.self) {
+                if structured {
+                    _ = try await session.streamResponse(to: "Weather?", generating: Sky.self).collect()
+                } else {
+                    _ = try await session.streamResponse(to: "Weather?").collect()
+                }
+            }
+
+            #expect(error.kind == .providerError)
+            #expect(error.body == Data(provider.failure.utf8))
+            #expect(session.usage.input.totalTokenCount == 110)
+            #expect(session.usage.output.totalTokenCount == 1)
+            #expect(session.usage.metadata == ["cache_creation_input_tokens": GeneratedContent(10)])
+            Self.expectNoSavedResponse(in: session)
+        }
+
+        @Test func olderUsageDoesNotReplaceNewerMetadata() {
+            func usage(_ inputTokens: Int, cacheWriteTokens: Int) -> LanguageModelSession.Usage {
+                .init(
+                    input: .init(totalTokenCount: inputTokens, cachedTokenCount: 0),
+                    output: .init(totalTokenCount: 1, reasoningTokenCount: 0),
+                    metadata: ["cache_creation_input_tokens": GeneratedContent(cacheWriteTokens)]
+                )
+            }
+            let recorded = Locked(LanguageModelSession.Usage.zero)
+            let account = CountedRequestsUsage { usage in recorded.withLock { $0.add(usage) } }
+
+            account.count(RequestsUsage(final: usage(330, cacheWriteTokens: 20)), prepaid: nil)
+            account.count(RequestsUsage(final: usage(110, cacheWriteTokens: 10)), prepaid: nil)
+            #expect(recorded.withLock { $0 } == usage(330, cacheWriteTokens: 20))
+
+            account.count(RequestsUsage(final: usage(330, cacheWriteTokens: 30)), prepaid: nil)
+            #expect(recorded.withLock { $0 } == usage(330, cacheWriteTokens: 30))
+        }
+
         @Test func prepaidSnapshotCountsOnlyTheUncountedPrefix() {
             let prefix = LanguageModelSession.Usage(
                 input: .init(totalTokenCount: 100, cachedTokenCount: 0),
@@ -182,6 +251,62 @@ import Testing
                 )
                 #expect(recorded.withLock { $0 } == total)
             }
+        }
+
+        private static func anthropicStart(inputTokens: Int, cacheWriteTokens: Int) -> String {
+            """
+            {"type":"message_start","message":{"id":"fixture","type":"message","role":"assistant",\
+            "model":"fixture","content":[],"usage":{"input_tokens":\(inputTokens),"output_tokens":1,\
+            "cache_creation_input_tokens":\(cacheWriteTokens)}}}
+            """
+        }
+
+        /// A session whose Anthropic model reports 10 cache-write tokens and calls a tool,
+        /// then hands off to a model that streams `events` and fails.
+        private static func failingHandoffSession(
+            to provider: ProviderStreamErrorTests.Provider,
+            events: [String]
+        ) -> LanguageModelSession {
+            let toolRound = [
+                anthropicStart(inputTokens: 100, cacheWriteTokens: 10),
+                """
+                {"type":"content_block_start","index":0,"content_block":\
+                {"type":"tool_use","id":"call_1","name":"getWeather","input":{}}}
+                """,
+                """
+                {"type":"content_block_delta","index":0,"delta":\
+                {"type":"input_json_delta","partial_json":"{\\"city\\":\\"Paris\\"}"}}
+                """,
+                #"{"type":"message_stop"}"#,
+            ]
+            func model(
+                _ provider: ProviderStreamErrorTests.Provider,
+                events: [String]
+            ) -> any LanguageModel {
+                provider.model(
+                    transport: FakeTransport(replies: [.init(chunks: events.map { "data: \($0)\n\n" })])
+                )
+            }
+            return LanguageModelSession(
+                profile: StagedModelProfile(
+                    stage: Locked(0),
+                    models: [
+                        model(.anthropic, events: toolRound),
+                        model(provider, events: events + [provider.failure]),
+                    ]
+                )
+            )
+        }
+
+        private static func expectNoSavedResponse(in session: LanguageModelSession) {
+            #expect(
+                session.transcript.allSatisfy {
+                    switch $0 {
+                    case .instructions, .prompt: true
+                    default: false
+                    }
+                }
+            )
         }
 
         private struct SchemaSettingProfile: LanguageModelSession.DynamicProfile, @unchecked Sendable {

@@ -295,6 +295,8 @@ final class CountedRequestsUsage: Sendable {
     /// as when a model rebuilds a prepaid snapshot with the public initializer.
     /// Other snapshots report the stream's own requests,
     /// and count what they add to the highest usage that those reported.
+    /// One that reports fewer tokens than that is older, so its metadata doesn't replace the latest,
+    /// as when a model counts its own requests after the model that it handed off to fails.
     func count(
         _ requests: RequestsUsage,
         prepaid: Prepaid?,
@@ -309,7 +311,9 @@ final class CountedRequestsUsage: Sendable {
                 state.pending.remove(at: index)
                 return .zero
             }
-            return requests.total.increment(since: &state.reported)
+            var total = requests.total
+            if total.totalTokenCount < state.reported.totalTokenCount { total.metadata = [:] }
+            return total.increment(since: &state.reported)
         }
         record(increment)
     }
