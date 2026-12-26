@@ -38,7 +38,7 @@ struct PrimitiveStringCoercionTests {
         }
     }
 
-    @Test(arguments: [1e20, -1e20, 0x1p63, .infinity, .nan])
+    @Test(arguments: [1e20, -1e20, 0x1p63, 3.7, .infinity, .nan])
     func rejectsNumbersThatIntCannotHold(value: Double) {
         #expect(throws: GeneratedContentError.self) {
             try Int(GeneratedContent(kind: .number(value)))

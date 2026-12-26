@@ -176,7 +176,7 @@ extension Int: Generable {
     public init(_ content: GeneratedContent) throws {
         switch content.kind {
         case .number(let value):
-            guard let integer = Int(exactly: value.rounded(.towardZero)) else {
+            guard let integer = Int(exactly: value) else {
                 throw GeneratedContentError.typeMismatch
             }
             self = integer
