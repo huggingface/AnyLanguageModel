@@ -17,6 +17,8 @@ final class LoopbackServer: @unchecked Sendable {
         case partial(contentLength: Int, body: String)
         /// A redirect to `location` for the first request, and `{}` for each one after it.
         case redirect(status: Int, location: String)
+        /// A redirect like ``redirect(status:location:)``, with a body that doesn't end.
+        case unfinishedRedirect(status: Int, location: String)
         /// A redirect to `location` for every request.
         case redirects(status: Int, location: String)
     }
@@ -110,7 +112,13 @@ final class LoopbackServer: @unchecked Sendable {
                 // Each request is read from a connection of its own.
                 let fields = "Location: \(location)\r\nConnection: close\r\n"
                 respond(on: connection, "\(status) Redirect", fields: fields, contentLength: 0, body: "")
-            case .redirect:
+            case .unfinishedRedirect(let status, let location) where isFirst:
+                write(
+                    "HTTP/1.1 \(status) Redirect\r\nLocation: \(location)\r\n"
+                        + "Transfer-Encoding: chunked\r\n\r\n5\r\nmoved\r\n",
+                    to: connection
+                )
+            case .redirect, .unfinishedRedirect:
                 respond(on: connection, "200 OK", contentLength: 2, body: "{}")
             }
         }
@@ -125,8 +133,16 @@ final class LoopbackServer: @unchecked Sendable {
     ) {
         let head =
             "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\n\(fields)Content-Length: \(contentLength)\r\n\r\n"
-        let bytes = Array((head + body).utf8)
-        _ = bytes.withUnsafeBytes { write(connection, $0.baseAddress, $0.count) }
+        write(head + body, to: connection)
+    }
+
+    private func write(_ text: String, to connection: Int32) {
+        let bytes = Array(text.utf8)
+        #if canImport(Glibc)
+            _ = bytes.withUnsafeBytes { Glibc.write(connection, $0.baseAddress, $0.count) }
+        #else
+            _ = bytes.withUnsafeBytes { Darwin.write(connection, $0.baseAddress, $0.count) }
+        #endif
     }
 
     /// Reads a request's head, and as much body as its `Content-Length` says,

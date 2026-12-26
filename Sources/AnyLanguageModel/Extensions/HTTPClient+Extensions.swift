@@ -36,7 +36,7 @@
             responseHandler: (HTTPResponse, HTTPResponseBody) async throws -> Return
         ) async throws -> Return {
             guard let scheme = request.scheme, let authority = request.authority, let path = request.path,
-                var url = URL(string: "\(scheme)://\(authority)\(path)")
+                let url = URL(string: "\(scheme)://\(authority)\(path)")
             else {
                 throw HTTPTransportError(kind: .invalidRequest)
             }
@@ -51,14 +51,19 @@
             // The deadline covers every request that a redirect adds.
             let deadline = NIODeadline.now() + .nanoseconds(overflowed ? .max : nanoseconds)
             let client = self === HTTPClient.shared ? sharedClientWithoutRedirects : self
-            var received = try await client.execute(Self.request(request, body: body, to: url), deadline: deadline)
             var redirects = 0
-            while redirects < 5, let target = try Self.redirectTarget(of: received, from: url) {
+            var reply = try await client.reply(to: request, body: body, at: url, deadline: deadline)
+            while case .redirect(let target) = reply {
                 redirects += 1
-                url = target
-                received = try await client.execute(Self.request(request, body: body, to: url), deadline: deadline)
+                reply = try await client.reply(
+                    to: request,
+                    body: body,
+                    at: target,
+                    deadline: deadline,
+                    followsRedirect: redirects < 5
+                )
             }
-            _ = try Self.redirectTarget(of: received, from: url)
+            guard case .response(let received) = reply else { throw HTTPTransportError(kind: .invalidResponse) }
 
             var fields = HTTPFields()
             for (name, value) in received.headers {
@@ -76,6 +81,30 @@
                 response,
                 HTTPResponseBody(received.body.map { Data($0.readableBytesView) })
             )
+        }
+
+        private enum Reply {
+            case response(HTTPClientResponse)
+            /// A redirect to follow.
+            ///
+            /// It doesn't have the redirect's response,
+            /// which would keep its connection from the next request until its body ends.
+            case redirect(URL)
+        }
+
+        /// Sends `request` with `body` to `url`.
+        private func reply(
+            to request: HTTPRequest,
+            body: Data?,
+            at url: URL,
+            deadline: NIODeadline,
+            followsRedirect: Bool = true
+        ) async throws -> Reply {
+            let response = try await execute(Self.request(request, body: body, to: url), deadline: deadline)
+            if let target = try Self.redirectTarget(of: response, from: url), followsRedirect {
+                return .redirect(target)
+            }
+            return .response(response)
         }
 
         /// `request` with `body`, addressed to `url`.

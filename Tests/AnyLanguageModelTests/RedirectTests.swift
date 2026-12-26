@@ -259,6 +259,28 @@ struct RedirectTests {
             }
         }
 
+        /// The client can have one connection, which the redirect's body would keep.
+        @Test func aRedirectReleasesItsConnection() async throws {
+            let server = try LoopbackServer(.unfinishedRedirect(status: 307, location: "/moved"))
+            defer { server.stop() }
+
+            var configuration = HTTPClient.Configuration()
+            configuration.connectionPool = .init(
+                idleTimeout: .seconds(60),
+                concurrentHTTP1ConnectionsPerHostSoftLimit: 1
+            )
+            let status = try await HTTPClient.withHTTPClient(configuration: configuration) { client in
+                try await client.send(
+                    request: Self.request(to: server.url),
+                    body: Data("prompt".utf8),
+                    timeout: .seconds(5)
+                ) { response, _ in response.status.code }
+            }
+
+            #expect(status == 200)
+            #expect(server.requests.map(\.path) == ["/", "/moved"])
+        }
+
         @Test func anEndlessRedirectIsReturned() async throws {
             let server = try LoopbackServer(.redirects(status: 307, location: "/"))
             defer { server.stop() }
