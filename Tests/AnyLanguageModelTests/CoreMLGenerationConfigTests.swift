@@ -72,6 +72,18 @@ import Testing
             #expect(generatedCount.withLock { $0 } == 1)
         }
 
+        @Test("A temperature turns on sampling, unless the sampling mode is greedy")
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func temperatureTurnsOnSampling() {
+            func samples(_ options: GenerationOptions) -> Bool {
+                CoreMLLanguageModel.toGenerationConfig(options).doSample
+            }
+            #expect(samples(GenerationOptions(temperature: 0.7)))
+            #expect(!samples(GenerationOptions(temperature: 0)))
+            #expect(!samples(GenerationOptions()))
+            #expect(!samples(GenerationOptions(sampling: .greedy, temperature: 0.7)))
+        }
+
         @Test("A chat model's turn token ends a response")
         @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
         func turnTokensEndResponse() {

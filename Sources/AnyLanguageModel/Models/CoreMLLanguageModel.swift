@@ -148,7 +148,7 @@
             }
 
             // Convert AnyLanguageModel GenerationOptions to swift-transformers GenerationConfig
-            let generationConfig = try limited(toGenerationConfig(options), promptTokenCount: tokens.count)
+            let generationConfig = try limited(Self.toGenerationConfig(options), promptTokenCount: tokens.count)
 
             let outputTokens = try await generateTokens(after: tokens, config: generationConfig)
 
@@ -245,7 +245,7 @@
 
                         // Convert AnyLanguageModel GenerationOptions to swift-transformers GenerationConfig
                         let generationConfig = try limited(
-                            toGenerationConfig(options),
+                            Self.toGenerationConfig(options),
                             promptTokenCount: tokens.count
                         )
 
@@ -347,12 +347,13 @@
 
     @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
     extension CoreMLLanguageModel {
-        private func toGenerationConfig(_ options: GenerationOptions) -> GenerationConfig {
+        static func toGenerationConfig(_ options: GenerationOptions) -> GenerationConfig {
             var config = GenerationConfig(maxNewTokens: options.maximumResponseTokens ?? 2048)
 
             // Map temperature
             if let temperature = options.temperature {
                 config.temperature = Float(temperature)
+                config.doSample = temperature > 0
             }
 
             // Map sampling mode
