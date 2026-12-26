@@ -613,7 +613,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                 }
             }
 
-            try requireAnswer(in: roundText, stopReason: message.stopReason)
+            try requireAnswer(in: roundText, stopReason: message.stopReason, generating: type)
             let text = earlierText + roundText
             if type == String.self {
                 return .init(
@@ -854,7 +854,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                             return nil
                         }
                         guard !toolUses.isEmpty else {
-                            try requireAnswer(in: state.text, stopReason: stopReason)
+                            try requireAnswer(in: state.text, stopReason: stopReason, generating: type)
                             break
                         }
                         try Task.checkCancellation()
@@ -1552,9 +1552,22 @@ private struct AnthropicMessageResponse: Codable, Sendable {
 ///
 /// An empty round that ended with `end_turn` or `stop_sequence`, or without a reason,
 /// is a valid empty reply.
-/// Text that was cut off is still a reply.
-private func requireAnswer(in roundText: String, stopReason: String?) throws {
-    guard let stopReason, roundText.isEmpty else { return }
+/// Text that was cut off is still a reply, but JSON that was cut off isn't:
+/// completing it would give a value with a shortened string or missing items that looks whole.
+private func requireAnswer<Content>(
+    in roundText: String,
+    stopReason: String?,
+    generating type: Content.Type
+) throws {
+    guard let stopReason else { return }
+    guard roundText.isEmpty else {
+        if type != String.self, ["max_tokens", "model_context_window_exceeded"].contains(stopReason) {
+            throw LanguageModelSession.GenerationError.decodingFailure(
+                .init(debugDescription: "Anthropic cut off the structured response, with stop reason \(stopReason)")
+            )
+        }
+        return
+    }
     switch stopReason {
     case "end_turn", "stop_sequence":
         return

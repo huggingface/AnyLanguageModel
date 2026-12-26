@@ -526,6 +526,29 @@ struct AnthropicResponseDecodingTests {
         #expect(try await Self.answer(from: session, streaming: streaming) == "Once upon")
     }
 
+    @Test(arguments: [false, true], ["max_tokens", "model_context_window_exceeded"])
+    func throwsForStructuredContentThatIsCutOff(streaming: Bool, stopReason: String) async throws {
+        let text: [String: Any] = ["type": "text", "text": #"{"title":"Once up"#]
+        let reply = try Self.reply(content: [text], stopReason: stopReason, includesUsage: true, streaming: streaming)
+        let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+        let options = GenerationOptions(maximumResponseTokens: 10)
+
+        let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
+            if streaming {
+                _ = try await session.streamResponse(to: "Hi", generating: SearchSummary.self, options: options)
+                    .collect()
+            } else {
+                _ = try await session.respond(to: "Hi", generating: SearchSummary.self, options: options)
+            }
+        }
+        guard case .decodingFailure(let context) = error else {
+            Issue.record("Unexpected error: \(error)")
+            return
+        }
+        #expect(context.debugDescription.contains(stopReason))
+        #expect(session.usage.input.totalTokenCount == 9)
+    }
+
     @Test(arguments: [false, true], ["end_turn", "stop_sequence", nil])
     func acceptsEmptyReplyWithoutFailureReason(streaming: Bool, stopReason: String?) async throws {
         let reply = try Self.reply(content: [], stopReason: stopReason, includesUsage: true, streaming: streaming)
