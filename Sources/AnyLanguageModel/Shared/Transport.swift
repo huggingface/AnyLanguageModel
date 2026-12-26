@@ -33,6 +33,25 @@ public protocol HTTPTransport: Sendable {
     ///   once it returns, the request is over, and the body can't be read anymore.
     /// - A transport that retries a request doesn't retry it
     ///   once it has passed a response to `responseHandler`.
+    /// - It doesn't follow a redirect that changes the scheme, the host, or the port.
+    ///   It passes the redirect response to `responseHandler` instead,
+    ///   or throws without calling it.
+    ///
+    /// The package can't check a transport that you write,
+    /// so keeping to the contract is up to that transport.
+    ///
+    /// The package's `URLSession` transport keeps every part of this contract.
+    /// AsyncHTTPClient's `HTTPClient` follows redirects as its own configuration says,
+    /// and the transport can't change that for a client that you supply.
+    /// Such a client never resends the body to another origin,
+    /// but it can follow a redirect that drops the body, such as a 303,
+    /// to another origin as a `GET` with no body and no `Authorization` header;
+    /// the transport then throws rather than pass that response on.
+    /// That `GET` still has the request's other headers,
+    /// such as the `x-api-key` and `x-goog-api-key` that carry an Anthropic or a Gemini key,
+    /// so turn redirects off in the configuration of a client that you supply.
+    /// The client that ``makeDefaultTransport()`` returns follows no redirects,
+    /// so it keeps the whole contract.
     ///
     /// - Parameters:
     ///   - request: The request to send.
@@ -137,12 +156,40 @@ private final class Iterating<Iterator: AsyncIteratorProtocol>: ChunkSource wher
     }
 }
 
+/// Returns whether two URLs have the same scheme, host, and port,
+/// counting a missing port as the scheme's default port.
+func haveSameOrigin(_ first: URL, _ second: URL) -> Bool {
+    func origin(_ url: URL) -> (scheme: String?, host: String?, port: Int?) {
+        let scheme = url.scheme?.lowercased()
+        let defaultPort: Int? =
+            switch scheme {
+            case "http": 80
+            case "https": 443
+            default: nil
+            }
+        return (scheme, url.host?.lowercased(), url.port ?? defaultPort)
+    }
+    let a = origin(first)
+    let b = origin(second)
+    return a.scheme != nil && a.host != nil && a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
 #if canImport(AsyncHTTPClient)
     /// The transport a remote model sends its requests with unless it's given another:
-    /// AsyncHTTPClient's shared client.
+    /// an AsyncHTTPClient client with the shared client's configuration,
+    /// except that it follows no redirects.
     public func makeDefaultTransport() -> any HTTPTransport {
-        HTTPClient.shared
+        defaultHTTPClient
     }
+
+    /// A client like `HTTPClient.shared` that doesn't follow redirects.
+    ///
+    /// It's never shut down, as it lasts as long as the process.
+    private let defaultHTTPClient: HTTPClient = {
+        var configuration = HTTPClient.Configuration.singletonConfiguration
+        configuration.redirectConfiguration = .disallow
+        return HTTPClient(eventLoopGroup: HTTPClient.defaultEventLoopGroup, configuration: configuration)
+    }()
 
     /// The client a remote model sent its requests with.
     @available(*, deprecated, message: "Use HTTPTransport, and makeDefaultTransport() for the default.")
@@ -150,7 +197,7 @@ private final class Iterating<Iterator: AsyncIteratorProtocol>: ChunkSource wher
 
     @available(*, deprecated, message: "Use makeDefaultTransport(), which returns any HTTPTransport.")
     public func makeDefaultSession() -> HTTPSession {
-        return HTTPClient.shared
+        return defaultHTTPClient
     }
 #elseif os(WASI)
     /// WASI has no networking of its own, so a remote model needs its `transport` given,

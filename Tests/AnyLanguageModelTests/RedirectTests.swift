@@ -1,0 +1,217 @@
+import Foundation
+import HTTPTypes
+import HTTPTypesFoundation
+import Testing
+
+#if canImport(AsyncHTTPClient)
+    import AsyncHTTPClient
+#endif
+
+@testable import AnyLanguageModel
+
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
+
+@Suite("Redirects", .serialized, .timeLimit(.minutes(1)))
+struct RedirectTests {
+    /// A transport that follows no redirect to another origin.
+    struct Transport: Sendable, CustomTestStringConvertible {
+        let name: String
+        let transport: any HTTPTransport
+
+        var testDescription: String { name }
+
+        static var available: [Transport] {
+            [
+                Transport(name: "URLSession", transport: URLSession(configuration: .ephemeral)),
+                Transport(name: "default", transport: makeDefaultTransport()),
+            ]
+        }
+    }
+
+    /// A remote model, with the header that carries its key.
+    enum Provider: CaseIterable {
+        case openAI, openResponses, anthropic, gemini, ollama
+
+        func model(baseURL: URL, transport: any HTTPTransport) -> any LanguageModel {
+            switch self {
+            case .openAI:
+                OpenAILanguageModel(baseURL: baseURL, apiKey: "secret", model: "m", transport: transport)
+            case .openResponses:
+                OpenResponsesLanguageModel(baseURL: baseURL, apiKey: "secret", model: "m", transport: transport)
+            case .anthropic:
+                AnthropicLanguageModel(baseURL: baseURL, apiKey: "secret", model: "m", transport: transport)
+            case .gemini:
+                GeminiLanguageModel(baseURL: baseURL, apiKey: "secret", model: "m", transport: transport)
+            case .ollama:
+                OllamaLanguageModel(baseURL: baseURL, apiKey: "secret", model: "m", transport: transport)
+            }
+        }
+
+        var keyHeader: String {
+            switch self {
+            case .openAI, .openResponses, .ollama: "authorization"
+            case .anthropic: "x-api-key"
+            case .gemini: "x-goog-api-key"
+            }
+        }
+    }
+
+    /// A `POST` to `url` with a key in each header that a model sends one in.
+    private static func request(to url: URL) -> HTTPRequest {
+        HTTPRequest(
+            method: .post,
+            url: url,
+            headerFields: [
+                .authorization: "Bearer secret",
+                HTTPField.Name("x-api-key")!: "secret",
+                HTTPField.Name("x-goog-api-key")!: "secret",
+            ]
+        )
+    }
+
+    /// The other origin has another port, and with `localhost` another host too.
+    @Test(arguments: Transport.available, ["127.0.0.1", "localhost"])
+    func aRedirectToAnotherOriginIsntFollowed(transport: Transport, host: String) async throws {
+        for status in [301, 302, 303, 307, 308] {
+            let target = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
+            defer { target.stop() }
+            let location = "http://\(host):\(target.port)/"
+            let origin = try LoopbackServer(.redirect(status: status, location: location))
+            defer { origin.stop() }
+
+            let response = try await transport.transport.send(
+                request: Self.request(to: origin.url),
+                body: Data("prompt".utf8),
+                timeout: .seconds(10)
+            ) { response, _ in response }
+
+            #expect(response.status.code == status)
+            #expect(response.headerFields[.location] == location)
+            #expect(origin.requests.map(\.body) == ["prompt"])
+            #expect(target.requests.isEmpty, "The other origin received a request after a \(status).")
+        }
+    }
+
+    @Test(arguments: Provider.allCases, [false, true])
+    func aModelThrowsTheRedirect(provider: Provider, streaming: Bool) async throws {
+        for transport in Transport.available {
+            for status in [303, 307] {
+                let target = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
+                defer { target.stop() }
+                let origin = try LoopbackServer(.redirect(status: status, location: target.url.absoluteString))
+                defer { origin.stop() }
+
+                let model = provider.model(baseURL: origin.url, transport: transport.transport)
+                let session = LanguageModelSession(model: model)
+                let error = await #expect(throws: HTTPTransportError.self) {
+                    if streaming {
+                        _ = try await session.streamResponse(to: "Hi").collect()
+                    } else {
+                        _ = try await session.respond(to: "Hi")
+                    }
+                }
+
+                #expect(error?.kind == .httpError)
+                #expect(error?.response?.status.code == status)
+                #expect(origin.requests.count == 1)
+                #expect(origin.requests.first?.headerFields[provider.keyHeader]?.hasSuffix("secret") == true)
+                #expect(target.requests.isEmpty, "The other origin received a request after a \(status).")
+            }
+        }
+    }
+
+    @Test func aURLSessionFollowsARedirectToTheSameOrigin() async throws {
+        let server = try LoopbackServer(.redirect(status: 307, location: "/moved"))
+        defer { server.stop() }
+
+        let body = try await URLSession(configuration: .ephemeral).send(
+            request: Self.request(to: server.url),
+            body: Data("prompt".utf8),
+            timeout: .seconds(10)
+        ) { _, body in try await body.collect() }
+
+        #expect(body == Data("{}".utf8))
+        #expect(server.requests.map(\.path) == ["/", "/moved"])
+        #if canImport(FoundationNetworking)
+            // FoundationNetworking follows every redirect without the body.
+            #expect(server.requests.map(\.body) == ["prompt", ""])
+        #else
+            #expect(server.requests.map(\.body) == ["prompt", "prompt"])
+        #endif
+    }
+
+    @Test func aSessionsDelegateCantFollowARedirectToAnotherOrigin() async throws {
+        let target = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
+        defer { target.stop() }
+        let origin = try LoopbackServer(.redirect(status: 307, location: target.url.absoluteString))
+        defer { origin.stop() }
+
+        let session = URLSession(configuration: .ephemeral, delegate: FollowsRedirects(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let status = try await session.send(
+            request: Self.request(to: origin.url),
+            body: Data("prompt".utf8),
+            timeout: .seconds(10)
+        ) { response, _ in response.status.code }
+
+        #expect(status == 307)
+        #expect(target.requests.isEmpty)
+    }
+
+    #if canImport(AsyncHTTPClient)
+        /// The shared client follows redirects, as a client that a caller supplies can.
+        @Test(arguments: [301, 302, 303, 307, 308])
+        func aClientThatFollowsRedirectsNeverResendsTheBody(status: Int) async throws {
+            let target = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
+            defer { target.stop() }
+            let origin = try LoopbackServer(.redirect(status: status, location: target.url.absoluteString))
+            defer { origin.stop() }
+
+            func send() async throws -> Int {
+                try await HTTPClient.shared.send(
+                    request: Self.request(to: origin.url),
+                    body: Data("prompt".utf8),
+                    timeout: .seconds(10)
+                ) { response, _ in response.status.code }
+            }
+
+            if status >= 307 {
+                #expect(try await send() == status)
+                #expect(target.requests.isEmpty)
+            } else {
+                let error = await #expect(throws: HTTPTransportError.self) { try await send() }
+                #expect(error?.kind == .invalidResponse)
+                #expect(target.requests.allSatisfy { $0.method == "GET" && $0.body.isEmpty })
+            }
+            #expect(origin.requests.map(\.body) == ["prompt"])
+        }
+    #endif
+
+    @Test(arguments: [
+        ("https://example.com/v1", "https://example.com/v2?a=b", true),
+        ("https://example.com", "HTTPS://EXAMPLE.com:443/", true),
+        ("http://example.com:80", "http://example.com", true),
+        ("http://example.com", "https://example.com", false),
+        ("https://example.com", "https://example.com:8443", false),
+        ("https://example.com", "https://api.example.com", false),
+        ("https://example.com", "/relative", false),
+    ])
+    func originsAreComparedBySchemeHostAndPort(first: String, second: String, same: Bool) throws {
+        #expect(try haveSameOrigin(#require(URL(string: first)), #require(URL(string: second))) == same)
+    }
+}
+
+/// A session delegate that follows every redirect.
+private final class FollowsRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(request)
+    }
+}

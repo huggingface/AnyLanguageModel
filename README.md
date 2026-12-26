@@ -994,7 +994,8 @@ or to answer requests in tests without a network connection.
 By default, a model uses `makeDefaultTransport()`,
 which returns a `URLSession` with the default configuration.
 With the `AsyncHTTPClient` [trait](#package-traits),
-it returns AsyncHTTPClient's shared `HTTPClient` instead.
+it returns an AsyncHTTPClient `HTTPClient` instead,
+configured like the shared client except that it follows no redirects.
 On WASI, there's no default transport,
 so instead provide a remote model one of your own
 ([see below](#transports-on-wasi)).
@@ -1060,7 +1061,8 @@ A response that calls tools makes a request for each round,
 so a transport that limits concurrent requests counts each round separately.
 The documentation comment for `send(request:body:timeout:responseHandler:)`
 gives the rules that every transport must obey,
-such as how to handle cancellation and when not to retry a request.
+such as how to handle cancellation, when not to retry a request,
+and which redirects not to follow.
 
 In tests, a fake transport can answer each request with a fixed response:
 
@@ -1102,6 +1104,16 @@ They throw `HTTPTransportError` with `kind == .providerError`,
 the successful HTTP response, and the failed event's JSON data in `body`.
 Network failures throw the transport's own error,
 such as `URLError` or AsyncHTTPClient's `HTTPClientError`.
+
+A `URLSession` and the default `HTTPClient` don't follow a redirect
+to another scheme, host, or port,
+so your prompt and API key go only to the server that you chose.
+The model throws an `HTTPTransportError` with the redirect response instead.
+An `HTTPClient` that you supply follows redirects as its own configuration says.
+It never sends the prompt to another server,
+but after a redirect such as a 303 it can send headers there,
+including an Anthropic or a Gemini API key.
+To prevent that, set its `redirectConfiguration` to `.disallow`.
 
 Streamed requests give the model's `responseStartTimeout` to the transport
 as the `timeout` of `send(request:body:timeout:responseHandler:)`.
@@ -1172,6 +1184,8 @@ struct FetchTransport: HTTPTransport {
         let options = JSObject()
         options.method = .string(request.method.rawValue)
         options.headers = .object(headers)
+        // A redirect could send the prompt and the API key to another server.
+        options.redirect = .string("manual")
        
         if let body {
             options.body = .string(String(decoding: body, as: UTF8.self))
