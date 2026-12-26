@@ -994,7 +994,7 @@ or to answer requests in tests without a network connection.
 By default, a model uses `makeDefaultTransport()`,
 which returns a `URLSession` with the default configuration.
 With the `AsyncHTTPClient` [trait](#package-traits),
-it returns AsyncHTTPClient's shared `HTTPClient` instead.
+it returns AsyncHTTPClient's `HTTPClient.shared` instead.
 On WASI, there's no default transport,
 so instead provide a remote model one of your own
 ([see below](#transports-on-wasi)).
@@ -1010,6 +1010,19 @@ let model = OllamaLanguageModel(
     transport: URLSession(configuration: configuration)
 )
 ```
+
+> [!WARNING]
+> If you make your own `HTTPClient`, turn off its redirects:
+>
+> ```swift
+> var configuration = HTTPClient.Configuration()
+> configuration.redirectConfiguration = .disallow
+> ```
+>
+> Otherwise, a server can redirect a request to another server
+> and `HTTPClient` sends your Anthropic or Gemini API key there.
+> AnyLanguageModel can't prevent that for a client that you make.
+> `HTTPClient.shared` and `URLSession` are safe to use as they are.
 
 To write your own transport,
 conform a type to `HTTPTransport`
@@ -1060,7 +1073,8 @@ A response that calls tools makes a request for each round,
 so a transport that limits concurrent requests counts each round separately.
 The documentation comment for `send(request:body:timeout:responseHandler:)`
 gives the rules that every transport must obey,
-such as how to handle cancellation and when not to retry a request.
+such as how to handle cancellation, when not to retry a request,
+and which redirects not to follow.
 
 In tests, a fake transport can answer each request with a fixed response:
 
@@ -1102,6 +1116,14 @@ They throw `HTTPTransportError` with `kind == .providerError`,
 the successful HTTP response, and the failed event's JSON data in `body`.
 Network failures throw the transport's own error,
 such as `URLError` or AsyncHTTPClient's `HTTPClientError`.
+
+A `URLSession` and `HTTPClient.shared` don't follow a redirect
+to another scheme, host, or port,
+so your prompt and API key go only to the server that you chose.
+The model throws an `HTTPTransportError` with the redirect response instead.
+An `HTTPClient` that you make never sends the prompt to another server,
+but it can send an Anthropic or a Gemini API key there
+unless you [turn off its redirects](#http-transport).
 
 Streamed requests give the model's `responseStartTimeout` to the transport
 as the `timeout` of `send(request:body:timeout:responseHandler:)`.
@@ -1152,6 +1174,10 @@ import HTTPTypes
 import JavaScriptEventLoop
 import JavaScriptKit
 
+struct RedirectError: Error, CustomStringConvertible {
+    var description: String { "The server redirected the request, which wasn't followed." }
+}
+
 struct FetchTransport: HTTPTransport {
     func send<Return>(
         request: HTTPRequest,
@@ -1172,6 +1198,8 @@ struct FetchTransport: HTTPTransport {
         let options = JSObject()
         options.method = .string(request.method.rawValue)
         options.headers = .object(headers)
+        // A redirect could send the prompt and the API key to another server.
+        options.redirect = .string("manual")
        
         if let body {
             options.body = .string(String(decoding: body, as: UTF8.self))
@@ -1201,6 +1229,10 @@ struct FetchTransport: HTTPTransport {
             let fetch = JSObject.global.fetch.function!
             let response = try await JSPromise(fetch(url.absoluteString, options).object!)!.value.object!
             clearTimer()
+            // A browser hides the status and headers of a redirect that it didn't follow.
+            if response.type.string == "opaqueredirect" {
+                throw HTTPTransportError(kind: .invalidResponse, underlyingError: RedirectError())
+            }
             let text = try await JSPromise(response.text!().object!)!.value.string!
             return (response, text)
         } onCancel: {
