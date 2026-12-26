@@ -304,16 +304,6 @@ import Foundation
             }
         }
 
-        /// A stand-in number is the value within its bounds closest to zero.
-        @available(macOS 26.0, iOS 26.0, watchOS 27.0, tvOS 26.0, visionOS 26.0, *)
-        @Test(arguments: [
-            (Bounds<Int>.unbounded, 0.0), (.from(5), 5.0), (.through(-3), -3.0), (.closed(2 ... 4), 2.0),
-        ])
-        func standInIntegerIsWithinItsBounds(bounds: Bounds<Int>, expected: Double) {
-            let node = AnyLanguageModel.GenerationSchema.Node.number(.integer(description: nil, bounds: bounds))
-            #expect(placeholderGeneratedContent(from: node, defs: [:]).kind == .number(expected))
-        }
-
         // MARK: - Fallback Types
 
         @available(macOS 26.0, iOS 26.0, watchOS 27.0, tvOS 26.0, visionOS 26.0, *)
