@@ -1085,6 +1085,20 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     }
                                     break responseEvents
                                 case .failed(let failure):
+                                    // The rounds that ran must reach the caller, so that a retry doesn't repeat them.
+                                    if !state.entries.isEmpty {
+                                        RequestUsageChannel.countBeforeThrowing(state.requests)
+                                        throw LanguageModelSession.IncompleteResponse(
+                                            provider: "OpenAI",
+                                            reason: responseFailureReason(
+                                                code: failure?.code,
+                                                message: failure?.message
+                                            ),
+                                            partialText: state.responseText,
+                                            transcriptEntries: ArraySlice(state.entries),
+                                            defaultTokenLimit: nil
+                                        )
+                                    }
                                     throw OpenAILanguageModelError.streamFailed(
                                         code: failure?.code,
                                         message: failure?.message
@@ -2618,6 +2632,9 @@ public enum OpenAILanguageModelError: LocalizedError {
 
     /// The server sent a `response.failed` event
     /// while streaming from the Responses API.
+    ///
+    /// If tools ran before the failure, the stream throws
+    /// ``LanguageModelSession/IncompleteResponse`` with their rounds instead.
     ///
     /// - Parameters:
     ///   - code: The error code from the failed response, if the server sent one.

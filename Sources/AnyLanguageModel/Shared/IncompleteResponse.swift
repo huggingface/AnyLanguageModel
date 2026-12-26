@@ -12,6 +12,8 @@ extension LanguageModelSession {
     ///   Its JSON may have lost the end of a string or the last items of an array.
     /// - The last reply has no text.
     /// - The provider reported that the response failed.
+    ///   A stream that fails before any tools ran throws the model's own error instead,
+    ///   such as ``OpenAILanguageModelError/streamFailed(code:message:)``.
     /// - The package's default token limit ended the reply, and not a limit that the caller set.
     ///
     /// A text response that ends early for another reason, such as

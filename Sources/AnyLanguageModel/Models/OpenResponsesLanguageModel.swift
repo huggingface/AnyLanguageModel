@@ -666,6 +666,17 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 }
                                 break responseEvents
                             case .failed(let failure):
+                                // The rounds that ran must reach the caller, so that a retry doesn't repeat them.
+                                if !state.entries.isEmpty {
+                                    RequestUsageChannel.countBeforeThrowing(state.requests)
+                                    throw LanguageModelSession.IncompleteResponse(
+                                        provider: "Open Responses",
+                                        reason: responseFailureReason(code: failure?.code, message: failure?.message),
+                                        partialText: state.responseText,
+                                        transcriptEntries: ArraySlice(state.entries),
+                                        defaultTokenLimit: nil
+                                    )
+                                }
                                 throw OpenResponsesLanguageModelError.streamFailed(
                                     code: failure?.code,
                                     message: failure?.message
@@ -1534,6 +1545,9 @@ public enum OpenResponsesLanguageModelError: LocalizedError, Sendable {
     case noResponseGenerated
 
     /// The server sent a `response.failed` event while streaming.
+    ///
+    /// If tools ran before the failure, the stream throws
+    /// ``LanguageModelSession/IncompleteResponse`` with their rounds instead.
     ///
     /// - Parameters:
     ///   - code: The error code from the failed response, if the server sent one.

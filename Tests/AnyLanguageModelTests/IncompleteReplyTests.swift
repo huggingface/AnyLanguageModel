@@ -387,6 +387,30 @@ struct IncompleteReplyTests {
         }
     }
 
+    /// Without a finished round, a failed stream throws the provider's `streamFailed` error instead.
+    @Test(arguments: [Provider.responses, .openResponses])
+    func aFailedStreamKeepsTheRoundsThatRan(provider: Provider) async throws {
+        let failure = ["code": "server_error", "message": "Out of capacity"]
+        let transport = FakeTransport(replies: [
+            try Self.toolCallReply(provider, arguments: "{}", cutOffFor: nil, streaming: true),
+            try Self.sseReply([
+                ["type": "response.output_text.delta", "delta": "Once upon"],
+                ["type": "response.failed", "response": ["id": "2", "status": "failed", "error": failure]],
+            ]),
+        ])
+        let tool = SaveTool()
+        let session = LanguageModelSession(model: provider.model(transport), tools: [tool])
+
+        let error = try await #require(throws: LanguageModelSession.IncompleteResponse.self) {
+            try await Self.answer(from: session, streaming: true)
+        }
+        #expect(tool.callCount.withLock { $0 } == 1)
+        #expect(error.reason == "the response failed (server_error): Out of capacity")
+        #expect(error.partialText == "Once upon")
+        #expect(error.transcriptEntries.count == 2)
+        #expect(session.usage.input.totalTokenCount == 9)
+    }
+
     @Test(arguments: Provider.allCases, [false, true])
     func theErrorKeepsTheRoundsFromBeforeAHandoff(provider: Provider, streaming: Bool) async throws {
         let tool = SaveTool()
