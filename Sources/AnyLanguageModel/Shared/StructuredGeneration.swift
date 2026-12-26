@@ -139,12 +139,16 @@ final class StructuredGenerationTokenCache: Sendable {
 struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     /// Minimum per-string token allocation to ensure small budgets still yield content.
     private static var freeStringMinTokenLimit: Int { 16 }
-    /// Divisor used to compute the per-string share of the total token budget.
+    /// Divisor used to compute the share of the total token budget that each string can use
+    /// even when that leaves too few tokens for the structure that must follow.
     private static var freeStringTokenBudgetDivisor: Int { 16 }
 
     /// Upper bounds for numeric token generation heuristics.
     private static var maxIntegerTokenLimit: Int { 20 }
     private static var maxDecimalTokenLimit: Int { 32 }
+
+    /// Keeps the sums of reserved tokens from overflowing for a large schema.
+    private static var maxReservedTokens: Int { 1 << 20 }
 
     /// Includes sampled content and forced syntax decoded through the backend.
     var generatedTokenCount: Int { backend.totalTokenBudget - backend.remainingTokens }
@@ -152,6 +156,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     private var backend: Backend
     private let schema: GenerationSchema
     private var emittedText = ""
+    /// Tokens to keep for the structure that must follow the current value.
+    private var reservedTokens = 0
+    /// The result of ``tokensToReserve(for:)`` for each definition.
+    private var reservedTokensByDefinition: [String: Int] = [:]
     private let quoteToken: Int
 
     private let stringTerminators: Set<Int>
@@ -232,13 +240,70 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         return text
     }
 
+    /// The tokens that each free string can use, whatever must follow it.
+    private var freeStringTokenShare: Int {
+        max(Self.freeStringMinTokenLimit, backend.totalTokenBudget / Self.freeStringTokenBudgetDivisor)
+    }
+
+    /// A free string can use the budget, less what must follow it.
     private func maxFreeStringTokens() -> Int {
-        let perStringLimit = max(
-            Self.freeStringMinTokenLimit,
-            backend.totalTokenBudget / Self.freeStringTokenBudgetDivisor
-        )
         let remainingAfterClosingQuote = max(0, backend.remainingTokens - 1)
-        return min(remainingAfterClosingQuote, perStringLimit)
+        return min(remainingAfterClosingQuote, max(freeStringTokenShare, remainingAfterClosingQuote - reservedTokens))
+    }
+
+    /// The tokens to reserve for a value that must still be generated.
+    ///
+    /// Numbers and free strings can take more or fewer tokens than this.
+    /// The result is never more than the token budget.
+    private mutating func tokensToReserve(for node: GenerationSchema.Node) throws -> Int {
+        let tokens: Int
+        switch node {
+        case .object(let object):
+            tokens = try 2 + tokensToReserve(forKeys: object.required, of: object)
+        case .array(let array):
+            let minItems = min(max(0, array.minItems ?? 0), Self.maxReservedTokens)
+            tokens = try 2 + (minItems == 0 ? 0 : minItems * (1 + tokensToReserve(for: array.items)))
+        case .string(let string):
+            let choices = try string.enumChoices?.map { try backend.tokenize($0).count } ?? []
+            tokens = 2 + (choices.max() ?? freeStringTokenShare)
+        case .number(let number):
+            tokens = numberTokenLimit(for: number)
+        case .boolean, .null:
+            tokens = 1
+        case .ref(let typeName):
+            if let reserved = reservedTokensByDefinition[typeName] { return reserved }
+            // Stops a definition that refers to itself.
+            reservedTokensByDefinition[typeName] = 0
+            tokens = try schema.defs[typeName].map { try tokensToReserve(for: $0) } ?? 0
+            reservedTokensByDefinition[typeName] = min(tokens, Self.maxReservedTokens)
+        case .anyOf(let variants):
+            tokens = try variants.reduce(0) { try max($0, tokensToReserve(for: $1)) }
+        }
+        return min(tokens, Self.maxReservedTokens)
+    }
+
+    /// The tokens to reserve for the properties `keys` of `object`.
+    private mutating func tokensToReserve(
+        forKeys keys: some Collection<String>,
+        of object: GenerationSchema.ObjectNode
+    ) throws -> Int {
+        var tokens = 0
+        for key in keys {
+            guard let node = object.properties[key] else { continue }
+            tokens += try backend.tokenize(",\"\(key)\":").count + tokensToReserve(for: node)
+        }
+        return min(tokens, Self.maxReservedTokens)
+    }
+
+    /// Generates a value, keeping `tokens` for what must follow it.
+    private mutating func reserving<T>(
+        _ tokens: Int,
+        _ generate: (inout Self) async throws -> T
+    ) async throws -> T {
+        reservedTokens += tokens
+        let result = try await generate(&self)
+        reservedTokens -= tokens
+        return result
     }
 
     private mutating func generateFreeString(maxTokens: Int) async throws -> String {
@@ -331,7 +396,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         return (text, index)
     }
 
-    private func maxNumberTokens(for node: GenerationSchema.NumberNode) -> Int {
+    private func numberTokenLimit(for node: GenerationSchema.NumberNode) -> Int {
         var limit =
             node.isInteger
             ? Self.maxIntegerTokenLimit
@@ -343,7 +408,11 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             limit = max(limit, digits + 1)
         }
 
-        return min(backend.remainingTokens, limit)
+        return limit
+    }
+
+    private func maxNumberTokens(for node: GenerationSchema.NumberNode) -> Int {
+        min(backend.remainingTokens, numberTokenLimit(for: node))
     }
 
     private mutating func generateNumber(_ node: GenerationSchema.NumberNode) async throws -> String {
@@ -611,7 +680,14 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 throw ConstrainedGenerationError.tokenizationFailed
             }
             emittedKeys.insert(key)
-            output += try await generateValue(forKey: key, of: variants, narrowing: &live)
+            var tokensToFinish = 0
+            for index in live {
+                let missing = variants[index].required.subtracting(emittedKeys)
+                tokensToFinish = try max(tokensToFinish, tokensToReserve(forKeys: missing, of: variants[index]))
+            }
+            output += try await reserving(tokensToFinish + 1) { generator in
+                try await generator.generateValue(forKey: key, of: variants, narrowing: &live)
+            }
         }
 
         output += try await emit("}")
@@ -842,8 +918,12 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 }
             }
 
-            output += try await generateNode(node.items)
             count += 1
+            let missingItems = min(max(0, minItems - count), Self.maxReservedTokens)
+            let tokensToFinish = try missingItems == 0 ? 0 : missingItems * (1 + tokensToReserve(for: node.items))
+            output += try await reserving(tokensToFinish + 1) { generator in
+                try await generator.generateNode(node.items)
+            }
         }
 
         output += try await emit("]")
