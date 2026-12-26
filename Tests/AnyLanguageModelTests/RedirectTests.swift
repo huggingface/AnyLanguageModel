@@ -203,33 +203,91 @@ struct RedirectTests {
     #endif
 
     #if canImport(AsyncHTTPClient)
-        /// The shared client follows redirects, as a client that a caller supplies can.
+        /// The shared client's configuration follows redirects.
         @Test(arguments: [301, 302, 303, 307, 308])
-        func aClientThatFollowsRedirectsNeverResendsTheBody(status: Int) async throws {
+        func theSharedClientSendsNothingToAnotherOrigin(status: Int) async throws {
             let target = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
             defer { target.stop() }
             let origin = try LoopbackServer(.redirect(status: status, location: target.url.absoluteString))
             defer { origin.stop() }
 
-            func send() async throws -> Int {
-                try await HTTPClient.shared.send(
-                    request: Self.request(to: origin.url),
-                    body: Data("prompt".utf8),
-                    timeout: .seconds(10)
-                ) { response, _ in response.status.code }
-            }
-
-            if status >= 307 {
-                #expect(try await send() == status)
-                #expect(target.requests.isEmpty)
-            } else {
-                let error = await #expect(throws: HTTPTransportError.self) { try await send() }
-                #expect(error?.kind == .invalidResponse)
-                #expect(target.requests.allSatisfy { $0.method == "GET" && $0.body.isEmpty })
-            }
+            #expect(try await Self.send(through: HTTPClient.shared, to: origin.url) == status)
+            #expect(target.requests.isEmpty)
             #expect(origin.requests.map(\.body) == ["prompt"])
         }
+
+        /// A client that a caller configured to follow redirects, or that has the default configuration.
+        @Test(arguments: [301, 302, 303, 307, 308])
+        func aSuppliedClientNeverResendsTheBody(status: Int) async throws {
+            let target = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
+            defer { target.stop() }
+            let origin = try LoopbackServer(.redirect(status: status, location: target.url.absoluteString))
+            defer { origin.stop() }
+
+            try await HTTPClient.withHTTPClient { client in
+                if (301 ... 303).contains(status) {
+                    // AsyncHTTPClient follows these as a `GET`, which the transport can't prevent.
+                    let error = await #expect(throws: HTTPTransportError.self) {
+                        try await Self.send(through: client, to: origin.url)
+                    }
+                    #expect(error?.kind == .invalidResponse)
+                    #expect(target.requests.allSatisfy { $0.method == "GET" && $0.body.isEmpty })
+                } else {
+                    let answered = try await Self.send(through: client, to: origin.url)
+                    #expect(answered == status)
+                    #expect(target.requests.isEmpty)
+                }
+            }
+            #expect(origin.requests.map(\.method) == ["POST"])
+            #expect(origin.requests.map(\.body) == ["prompt"])
+        }
+
+        @Test(arguments: [307, 308])
+        func aClientFollowsARedirectToTheSameOrigin(status: Int) async throws {
+            try await HTTPClient.withHTTPClient { client in
+                for transport: any HTTPTransport in [makeDefaultTransport(), HTTPClient.shared, client] {
+                    let server = try LoopbackServer(.redirect(status: status, location: "/moved"))
+                    defer { server.stop() }
+
+                    let answered = try await Self.send(through: transport, to: server.url)
+                    #expect(answered == 200)
+                    #expect(server.requests.map(\.path) == ["/", "/moved"])
+                    #expect(server.requests.map(\.method) == ["POST", "POST"])
+                    #expect(server.requests.map(\.body) == ["prompt", "prompt"])
+                    #expect(server.requests.allSatisfy { $0.headerFields["x-api-key"] == "secret" })
+                }
+            }
+        }
+
+        @Test func anEndlessRedirectIsReturned() async throws {
+            let server = try LoopbackServer(.redirects(status: 307, location: "/"))
+            defer { server.stop() }
+
+            #expect(try await Self.send(through: makeDefaultTransport(), to: server.url) == 307)
+            #expect(server.requests.count == 6)
+        }
+
+        /// A caller can't shut down the client that every model shares.
+        @Test @available(*, deprecated)
+        func theDefaultClientCantBeShutDown() async throws {
+            await #expect(throws: HTTPClientError.self) { try await makeDefaultSession().shutdown() }
+            if let client = makeDefaultTransport() as? HTTPClient {
+                await #expect(throws: HTTPClientError.self) { try await client.shutdown() }
+            }
+
+            let server = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
+            defer { server.stop() }
+            #expect(try await Self.send(through: makeDefaultTransport(), to: server.url) == 200)
+        }
     #endif
+
+    private static func send(through transport: any HTTPTransport, to url: URL) async throws -> Int {
+        try await transport.send(
+            request: request(to: url),
+            body: Data("prompt".utf8),
+            timeout: .seconds(10)
+        ) { response, _ in response.status.code }
+    }
 
     @Test(arguments: [
         ("https://example.com/v1", "https://example.com/v2?a=b", true),

@@ -41,17 +41,16 @@ public protocol HTTPTransport: Sendable {
     /// so keeping to the contract is up to that transport.
     ///
     /// The package's `URLSession` transport keeps every part of this contract.
-    /// AsyncHTTPClient's `HTTPClient` follows redirects as its own configuration says,
-    /// and the transport can't change that for a client that you supply.
-    /// Such a client never resends the body to another origin,
-    /// but it can follow a redirect that drops the body, such as a 303,
-    /// to another origin as a `GET` with no body and no `Authorization` header;
-    /// the transport then throws rather than pass that response on.
-    /// That `GET` still has the request's other headers,
-    /// such as the `x-api-key` and `x-goog-api-key` that carry an Anthropic or a Gemini key,
-    /// so turn redirects off in the configuration of a client that you supply.
-    /// The client that ``makeDefaultTransport()`` returns follows no redirects,
-    /// so it keeps the whole contract.
+    /// So does AsyncHTTPClient's `HTTPClient.shared`, which ``makeDefaultTransport()`` returns
+    /// with the `AsyncHTTPClient` trait.
+    ///
+    /// - Warning: An `HTTPClient` that you make can send an API key to another origin,
+    ///   unless you set its configuration's `redirectConfiguration` to `.disallow`.
+    ///   By default it follows a 301, 302, or 303 redirect to any origin.
+    ///   That request has no body and no `Authorization` header,
+    ///   but it has the `x-api-key` or `x-goog-api-key` header
+    ///   that carries an Anthropic or a Gemini key.
+    ///   The transport throws after such a redirect, when the other server already has the key.
     ///
     /// - Parameters:
     ///   - request: The request to send.
@@ -176,20 +175,12 @@ func haveSameOrigin(_ first: URL, _ second: URL) -> Bool {
 
 #if canImport(AsyncHTTPClient)
     /// The transport a remote model sends its requests with unless it's given another:
-    /// an AsyncHTTPClient client with the shared client's configuration,
-    /// except that it follows no redirects.
-    public func makeDefaultTransport() -> any HTTPTransport {
-        defaultHTTPClient
-    }
-
-    /// A client like `HTTPClient.shared` that doesn't follow redirects.
+    /// AsyncHTTPClient's shared client, which can't be shut down.
     ///
-    /// It's never shut down, as it lasts as long as the process.
-    private let defaultHTTPClient: HTTPClient = {
-        var configuration = HTTPClient.Configuration.singletonConfiguration
-        configuration.redirectConfiguration = .disallow
-        return HTTPClient(eventLoopGroup: HTTPClient.defaultEventLoopGroup, configuration: configuration)
-    }()
+    /// As a transport, it follows no redirects to another origin.
+    public func makeDefaultTransport() -> any HTTPTransport {
+        HTTPClient.shared
+    }
 
     /// The client a remote model sent its requests with.
     @available(*, deprecated, message: "Use HTTPTransport, and makeDefaultTransport() for the default.")
@@ -197,7 +188,7 @@ func haveSameOrigin(_ first: URL, _ second: URL) -> Bool {
 
     @available(*, deprecated, message: "Use makeDefaultTransport(), which returns any HTTPTransport.")
     public func makeDefaultSession() -> HTTPSession {
-        return defaultHTTPClient
+        return HTTPClient.shared
     }
 #elseif os(WASI)
     /// WASI has no networking of its own, so a remote model needs its `transport` given,

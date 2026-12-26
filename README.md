@@ -994,8 +994,7 @@ or to answer requests in tests without a network connection.
 By default, a model uses `makeDefaultTransport()`,
 which returns a `URLSession` with the default configuration.
 With the `AsyncHTTPClient` [trait](#package-traits),
-it returns an AsyncHTTPClient `HTTPClient` instead,
-configured like the shared client except that it follows no redirects.
+it returns AsyncHTTPClient's `HTTPClient.shared` instead.
 On WASI, there's no default transport,
 so instead provide a remote model one of your own
 ([see below](#transports-on-wasi)).
@@ -1011,6 +1010,19 @@ let model = OllamaLanguageModel(
     transport: URLSession(configuration: configuration)
 )
 ```
+
+> [!WARNING]
+> If you make your own `HTTPClient`, turn off its redirects:
+>
+> ```swift
+> var configuration = HTTPClient.Configuration()
+> configuration.redirectConfiguration = .disallow
+> ```
+>
+> Otherwise, a server can redirect a request to another server
+> and `HTTPClient` sends your Anthropic or Gemini API key there.
+> AnyLanguageModel can't prevent that for a client that you make.
+> `HTTPClient.shared` and `URLSession` are safe to use as they are.
 
 To write your own transport,
 conform a type to `HTTPTransport`
@@ -1105,15 +1117,13 @@ the successful HTTP response, and the failed event's JSON data in `body`.
 Network failures throw the transport's own error,
 such as `URLError` or AsyncHTTPClient's `HTTPClientError`.
 
-A `URLSession` and the default `HTTPClient` don't follow a redirect
+A `URLSession` and `HTTPClient.shared` don't follow a redirect
 to another scheme, host, or port,
 so your prompt and API key go only to the server that you chose.
 The model throws an `HTTPTransportError` with the redirect response instead.
-An `HTTPClient` that you supply follows redirects as its own configuration says.
-It never sends the prompt to another server,
-but after a redirect such as a 303 it can send headers there,
-including an Anthropic or a Gemini API key.
-To prevent that, set its `redirectConfiguration` to `.disallow`.
+An `HTTPClient` that you make never sends the prompt to another server,
+but it can send an Anthropic or a Gemini API key there
+unless you [turn off its redirects](#http-transport).
 
 Streamed requests give the model's `responseStartTimeout` to the transport
 as the `timeout` of `send(request:body:timeout:responseHandler:)`.

@@ -17,6 +17,8 @@ final class LoopbackServer: @unchecked Sendable {
         case partial(contentLength: Int, body: String)
         /// A redirect to `location` for the first request, and `{}` for each one after it.
         case redirect(status: Int, location: String)
+        /// A redirect to `location` for every request.
+        case redirects(status: Int, location: String)
     }
 
     /// A request as the server read it, with its header names in lowercase.
@@ -103,7 +105,8 @@ final class LoopbackServer: @unchecked Sendable {
                 break
             case .partial(let contentLength, let body):
                 respond(on: connection, "200 OK", contentLength: contentLength, body: body)
-            case .redirect(let status, let location) where isFirst:
+            case .redirect(let status, let location) where isFirst,
+                .redirects(let status, let location):
                 // Each request is read from a connection of its own.
                 let fields = "Location: \(location)\r\nConnection: close\r\n"
                 respond(on: connection, "\(status) Redirect", fields: fields, contentLength: 0, body: "")
