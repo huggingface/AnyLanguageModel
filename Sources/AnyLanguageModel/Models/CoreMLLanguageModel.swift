@@ -134,9 +134,6 @@
                 )
             }
 
-            // Convert AnyLanguageModel GenerationOptions to swift-transformers GenerationConfig
-            let generationConfig = toGenerationConfig(options)
-
             let tokens: [Int]
             if let chatTemplateHandler = chatTemplateHandler {
                 // Use chat template handler with optional tools
@@ -147,6 +144,9 @@
                 // Fall back to direct tokenizer encoding
                 tokens = tokenizer.encode(text: prompt.description)
             }
+
+            // Convert AnyLanguageModel GenerationOptions to swift-transformers GenerationConfig
+            let generationConfig = try limited(toGenerationConfig(options), promptTokenCount: tokens.count)
 
             // Reset model state for new generation
             await model.resetState()
@@ -228,9 +228,6 @@
                 }
             }
 
-            // Convert AnyLanguageModel GenerationOptions to swift-transformers GenerationConfig
-            let generationConfig = toGenerationConfig(options)
-
             // Transform the generation into ResponseStream snapshots
             let stream: AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> = .init {
                 @Sendable continuation in
@@ -250,6 +247,12 @@
                             // Fall back to direct tokenizer encoding
                             tokens = tokenizer.encode(text: prompt.description)
                         }
+
+                        // Convert AnyLanguageModel GenerationOptions to swift-transformers GenerationConfig
+                        let generationConfig = try limited(
+                            toGenerationConfig(options),
+                            promptTokenCount: tokens.count
+                        )
 
                         await model.resetState()
 
@@ -372,6 +375,45 @@
                 }
             }
 
+            return config
+        }
+
+        /// Returns `config` with the end token and the token limits for a prompt of `promptTokenCount` tokens.
+        private func limited(_ config: GenerationConfig, promptTokenCount: Int) throws -> GenerationConfig {
+            var config = config
+            config.eosTokenId = tokenizer.eosTokenId
+            config.bosTokenId = tokenizer.bosTokenId
+            return try Self.limited(
+                config,
+                promptTokenCount: promptTokenCount,
+                maxContextLength: model.maxContextLength
+            )
+        }
+
+        /// Returns `config` with token limits that keep the prompt and the output within the model's context.
+        ///
+        /// swift-transformers stops at `maxLength`, which counts the prompt and is 20 unless it's set.
+        /// It doesn't check the context length,
+        /// and stops the process when it pads a sequence that fills the context.
+        ///
+        /// - Throws: ``LanguageModelSession/GenerationError/exceededContextWindowSize(_:)``
+        ///   if the prompt leaves no room for a response.
+        static func limited(
+            _ config: GenerationConfig,
+            promptTokenCount: Int,
+            maxContextLength: Int
+        ) throws -> GenerationConfig {
+            guard promptTokenCount < maxContextLength else {
+                throw LanguageModelSession.GenerationError.exceededContextWindowSize(
+                    .init(
+                        debugDescription:
+                            "The prompt has \(promptTokenCount) tokens, and the model's context holds \(maxContextLength)"
+                    )
+                )
+            }
+            var config = config
+            config.maxNewTokens = min(config.maxNewTokens, maxContextLength - promptTokenCount)
+            config.maxLength = promptTokenCount + config.maxNewTokens
             return config
         }
 
