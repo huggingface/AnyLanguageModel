@@ -100,6 +100,14 @@ extension URLSessionExtensionsTests {
             #expect(waited < .milliseconds(Int(expected * 1000) + 1500), "\(waited)")
         }
 
+        #if canImport(AsyncHTTPClient)
+            /// The shared client's own configuration stops a request after 90 seconds without data.
+            @Test func theSharedClientSendsWithoutAReadTimeout() {
+                #expect(HTTPClient.Configuration.singletonConfiguration.timeout.read != nil)
+                #expect(sharedModelClientConfiguration.timeout.read == nil)
+            }
+        #endif
+
         /// A streamed response's start timeout too long to wait for at all is no limit to speak of
         /// through a URL session, rather than a trap on Linux.
         @Test func aHugeResponseStartTimeoutDoesntTrap() async throws {

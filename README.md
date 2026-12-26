@@ -1142,8 +1142,13 @@ The default is `nil`, and requests that don't stream always pass `nil`.
 With `nil`, the transport decides:
 a `URLSession` uses its configuration's `timeoutIntervalForRequest`,
 and AsyncHTTPClient waits up to 180 seconds for the response to start.
+After that, `HTTPClient.shared` has no limit:
+if a response starts and then stops, the request waits until you cancel it
+or the connection closes.
 The two transports apply a timeout differently.
 AsyncHTTPClient applies it only until the response starts.
+An `HTTPClient` that you make also applies its configuration's read timeout,
+if it has one, to each pause before and after the response starts.
 A `URLSession` applies it to each pause in the response,
 so it also limits the wait between parts of a stream.
 On Linux, a `URLSession` counts only whole seconds,
