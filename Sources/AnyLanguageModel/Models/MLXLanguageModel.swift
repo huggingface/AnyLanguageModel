@@ -2420,6 +2420,10 @@ import Foundation
             return decoded.isEmpty ? nil : decoded
         }
 
+        func text(of tokens: [Int], after previous: Int) -> String {
+            text(of: tokens, after: previous) { tokenizer.decode(tokenIds: $0, skipSpecialTokens: false) }
+        }
+
         mutating func decode(_ token: Int) async throws {
             let inputText = MLXLMCommon.LMInput.Text(tokens: MLXArray([Int32(token)]))
             let output = model(
