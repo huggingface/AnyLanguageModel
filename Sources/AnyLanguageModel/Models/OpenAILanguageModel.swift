@@ -1184,7 +1184,7 @@ private enum ChatCompletions {
     ) throws -> JSONValue {
         var body: [String: JSONValue] = [
             "model": .string(model),
-            "messages": .array(messages.map { $0.jsonValue(for: .chatCompletions) }),
+            "messages": .array(try messages.map { try $0.readingLocalImages().jsonValue(for: .chatCompletions) }),
             "stream": .bool(stream),
         ]
 
@@ -1370,7 +1370,7 @@ private enum Responses {
             switch msg.role {
             case .user:
 
-                let userMessage = msg
+                let userMessage = try msg.readingLocalImages()
                 // Wrap user content into a single top-level message as required by Responses API
                 let contentBlocks: [JSONValue]
                 switch userMessage.content {
@@ -1851,6 +1851,17 @@ private struct OpenAIMessage: Hashable, Codable, Sendable {
     let content: Content
     /// Reasoning fields sent back on an assistant message (``ChatCompletionsReasoning``).
     var reasoning: [String: JSONValue] = [:]
+
+    /// This message with the data of its local image files in place of their URLs,
+    /// for a request that sends the message's images.
+    func readingLocalImages() throws -> OpenAIMessage {
+        guard case .blocks(let blocks) = content else { return self }
+        let readBlocks = try blocks.map { block in
+            guard case .imageURL(let url) = block else { return block }
+            return .imageURL(try LocalImageFile.sendableURL(for: url, provider: "OpenAI"))
+        }
+        return OpenAIMessage(role: role, content: .blocks(readBlocks), reasoning: reasoning)
+    }
 
     /// The message's content as the Responses API's text-only assistant content,
     /// with an `<image>` placeholder for each image, as in tool outputs.

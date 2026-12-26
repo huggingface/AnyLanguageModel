@@ -908,10 +908,11 @@ private enum OpenResponsesAPI {
                 case .text(let t):
                     contentBlocks = [.object(["type": .string("input_text"), "text": .string(t)])]
                 case .blocks(let blocks):
-                    contentBlocks = blocks.map { b in
+                    contentBlocks = try blocks.map { b in
                         switch b {
                         case .text(let t): return .object(["type": .string("input_text"), "text": .string(t)])
                         case .imageURL(let url):
+                            let url = try LocalImageFile.sendableURL(for: url, provider: "Open Responses")
                             return .object(["type": .string("input_image"), "image_url": .string(url)])
                         }
                     }

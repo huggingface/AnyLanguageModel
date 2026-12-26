@@ -1,0 +1,66 @@
+import Foundation
+
+/// A local image file, read so that its data goes to a hosted provider, which can't read a file URL.
+struct LocalImageFile {
+    let data: Data
+    let mimeType: String
+
+    /// Reads the image at `url`, whose extension gives its type.
+    ///
+    /// Throws if `provider` doesn't accept the type, or if the file can't be read.
+    init(contentsOf url: URL, accepting mimeTypes: Set<String>, provider: String) throws {
+        guard let mimeType = toolOutputImageMIMEType(forPathExtension: url.pathExtension),
+            mimeTypes.contains(mimeType)
+        else {
+            throw LocalImageFileError.unsupportedType(
+                fileName: url.lastPathComponent,
+                provider: provider,
+                mimeTypes: mimeTypes.sorted()
+            )
+        }
+        self.mimeType = mimeType
+        do {
+            self.data = try Data(contentsOf: url)
+        } catch {
+            throw LocalImageFileError.unreadable(
+                fileName: url.lastPathComponent,
+                provider: provider,
+                underlyingError: error
+            )
+        }
+    }
+
+    /// The URL to send to an OpenAI-compatible API for the image at `url`:
+    /// a `data:` URL for a local file, and otherwise `url` itself.
+    ///
+    /// Call this only for an image that the request sends.
+    /// A transcript can name a file that no longer exists in an entry whose images aren't sent.
+    static func sendableURL(for url: String, provider: String) throws -> String {
+        guard url.hasPrefix("file:"), let fileURL = URL(string: url) else { return url }
+        let file = try LocalImageFile(contentsOf: fileURL, accepting: openAITypes, provider: provider)
+        return "data:\(file.mimeType);base64,\(file.data.base64EncodedString())"
+    }
+
+    /// The types that OpenAI's APIs accept.
+    static let openAITypes: Set<String> = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+
+    /// The types that Gemini accepts.
+    static let geminiTypes: Set<String> = ["image/png", "image/jpeg", "image/webp", "image/heic", "image/heif"]
+}
+
+enum LocalImageFileError: LocalizedError {
+    case unsupportedType(fileName: String, provider: String, mimeTypes: [String])
+    /// The underlying error doesn't name the file on every platform.
+    case unreadable(fileName: String, provider: String, underlyingError: any Error)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedType(let fileName, let provider, let mimeTypes):
+            "\(provider) accepts images of the types \(mimeTypes.joined(separator: ", ")), "
+                + "and the extension of \(fileName) isn't for one of them."
+        case .unreadable(let fileName, let provider, let underlyingError):
+            "The image file \(fileName) can't be read to send it to \(provider): "
+                + underlyingError.localizedDescription
+        }
+    }
+}
