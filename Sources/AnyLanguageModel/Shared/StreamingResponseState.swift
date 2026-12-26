@@ -4,7 +4,15 @@ struct StreamingResponseState<Content: Generable> {
     var text = ""
     var entries: [Transcript.Entry] = []
     /// The current round's usage.
-    var usage = ReportedUsage()
+    ///
+    /// Each change counts what it adds for the response being made, if any,
+    /// as when a model of another library collects this stream in its `respond`.
+    /// So the response counts each token once, and keeps the count if it throws.
+    var usage = ReportedUsage() {
+        didSet { RequestUsageChannel.report(usage.value.increment(since: &countedUsage)) }
+    }
+    /// The part of the current round's usage that's counted.
+    private var countedUsage = LanguageModelSession.Usage.zero
     /// The usage of the rounds before the current one.
     private var earlierRequests = RequestsUsage()
 
@@ -26,7 +34,7 @@ struct StreamingResponseState<Content: Generable> {
     /// The usage of each round's request so far, the current one's last.
     var requests: RequestsUsage {
         var requests = earlierRequests
-        requests.add(usage.value)
+        requests.append(usage.value)
         return requests
     }
 
@@ -90,8 +98,9 @@ struct StreamingResponseState<Content: Generable> {
     }
 
     mutating func beginNextRound() {
-        earlierRequests.add(usage.value)
+        earlierRequests.append(usage.value)
         usage = ReportedUsage()
+        countedUsage = .zero
         earlierText = responseText
         text = ""
     }
