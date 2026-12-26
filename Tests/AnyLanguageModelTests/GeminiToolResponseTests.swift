@@ -49,6 +49,50 @@ struct GeminiToolResponseTests {
     }
 
     @Test(arguments: [false, true])
+    func functionCallIDsSurviveContinuationAndReplay(streaming: Bool) async throws {
+        let parts: [[String: Any]] = [
+            [
+                "functionCall": ["id": "call-a", "name": "getWeather", "args": ["city": "Paris"]],
+                "thoughtSignature": "signature",
+            ],
+            Self.call("getWeather", city: "Tokyo"),
+            ["functionCall": ["id": "call-b", "name": "getWeather", "args": ["city": "Seoul"]]],
+        ]
+        let transport = FakeTransport(replies: [
+            try Self.reply(parts: parts, streaming: streaming),
+            try Self.reply(parts: [Self.text("All sunny.")], streaming: streaming),
+            try Self.reply(parts: [Self.text("You're welcome.")], streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: Self.model(transport), tools: [WeatherTool()])
+        _ = try await Self.ask(session, "Weather in Paris, Tokyo and Seoul?", streaming: streaming)
+
+        let saved = try JSONDecoder().decode(Transcript.self, from: try JSONEncoder().encode(session.transcript))
+        let calls = saved.flatMap { entry -> [Transcript.ToolCall] in
+            if case .toolCalls(let calls) = entry { Array(calls) } else { [] }
+        }
+        try #require(calls.count == 3)
+        #expect(calls[0].id == "call-a")
+        #expect(!calls[1].id.isEmpty)
+        #expect(calls[2].id == "call-b")
+
+        let restored = LanguageModelSession(model: Self.model(transport), transcript: saved)
+        _ = try await Self.ask(restored, "Thanks", streaming: streaming)
+        try #require(transport.bodies.count == 3)
+        for body in transport.bodies.dropFirst() {
+            let contents = try Self.contents(in: body)
+            try #require(contents.count >= 3)
+            for (index, key) in [(1, "functionCall"), (2, "functionResponse")] {
+                let sent = try #require(contents[index]["parts"] as? [[String: Any]])
+                let ids = sent.map { ($0[key] as? [String: Any])?["id"] as? String }
+                #expect(ids == ["call-a", nil, "call-b"])
+                if index == 1 {
+                    #expect(sent.first?["thoughtSignature"] as? String == "signature")
+                }
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
     func parallelFunctionCallsContinueAndReplayInOneUserContent(streaming: Bool) async throws {
         let transport = FakeTransport(replies: [
             try Self.reply(
