@@ -148,7 +148,7 @@ struct RedirectTests {
         let origin = try LoopbackServer(.redirect(status: 307, location: target.url.absoluteString))
         defer { origin.stop() }
 
-        let session = URLSession(configuration: .ephemeral, delegate: FollowsRedirects(), delegateQueue: nil)
+        let session = URLSession(configuration: .ephemeral, delegate: Redirects { $0 }, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let status = try await session.send(
             request: Self.request(to: origin.url),
@@ -159,6 +159,48 @@ struct RedirectTests {
         #expect(status == 307)
         #expect(target.requests.isEmpty)
     }
+
+    #if !canImport(FoundationNetworking)
+        /// On Linux, the session's delegate isn't used.
+        @Test func aSessionsDelegateCanRefuseARedirectToTheSameOrigin() async throws {
+            let server = try LoopbackServer(.redirect(status: 307, location: "/moved"))
+            defer { server.stop() }
+
+            let session = URLSession(configuration: .ephemeral, delegate: Redirects { _ in nil }, delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+            let status = try await session.send(
+                request: Self.request(to: server.url),
+                body: Data("prompt".utf8),
+                timeout: .seconds(10)
+            ) { response, _ in response.status.code }
+
+            #expect(status == 307)
+            #expect(server.requests.map(\.path) == ["/"])
+        }
+
+        @Test func aSessionsDelegateCantSendARedirectToAnotherOrigin() async throws {
+            let target = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
+            defer { target.stop() }
+            let server = try LoopbackServer(.redirect(status: 307, location: "/moved"))
+            defer { server.stop() }
+
+            let delegate = Redirects { [url = target.url] request in
+                var request = request
+                request.url = url
+                return request
+            }
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+            let status = try await session.send(
+                request: Self.request(to: server.url),
+                body: Data("prompt".utf8),
+                timeout: .seconds(10)
+            ) { response, _ in response.status.code }
+
+            #expect(status == 307)
+            #expect(target.requests.isEmpty)
+        }
+    #endif
 
     #if canImport(AsyncHTTPClient)
         /// The shared client follows redirects, as a client that a caller supplies can.
@@ -203,8 +245,14 @@ struct RedirectTests {
     }
 }
 
-/// A session delegate that follows every redirect.
-private final class FollowsRedirects: NSObject, URLSessionTaskDelegate {
+/// A session delegate that answers each redirect with what `follow` returns for its request.
+private final class Redirects: NSObject, URLSessionTaskDelegate {
+    private let follow: @Sendable (URLRequest) -> URLRequest?
+
+    init(_ follow: @escaping @Sendable (URLRequest) -> URLRequest?) {
+        self.follow = follow
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -212,6 +260,6 @@ private final class FollowsRedirects: NSObject, URLSessionTaskDelegate {
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
-        completionHandler(request)
+        completionHandler(follow(request))
     }
 }

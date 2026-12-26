@@ -279,8 +279,10 @@ import HTTPTypes
 
         /// Follows a redirect only to the origin of the request that the task started with.
         ///
-        /// A task's own delegate receives this message before the session's delegate,
-        /// so a session's delegate can't send a request to another origin.
+        /// The session's delegate decides about such a redirect if it implements this method,
+        /// as this delegate receives the message in its place,
+        /// but it can't send the request to another origin either.
+        /// On Linux, the session is this delegate's own, so there's no other delegate to ask.
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,
@@ -295,6 +297,23 @@ import HTTPTypes
                 completionHandler(nil)
                 return
             }
+            #if !canImport(FoundationNetworking)
+                if let delegate = session.delegate as? any URLSessionTaskDelegate,
+                    let decide = delegate.urlSession(
+                        _:
+                        task:
+                        willPerformHTTPRedirection:
+                        newRequest:
+                        completionHandler:
+                    )
+                {
+                    decide(session, task, response, request) { request in
+                        let isAllowed = request?.url.map { haveSameOrigin(original, $0) } ?? false
+                        completionHandler(isAllowed ? request : nil)
+                    }
+                    return
+                }
+            #endif
             completionHandler(request)
         }
 
