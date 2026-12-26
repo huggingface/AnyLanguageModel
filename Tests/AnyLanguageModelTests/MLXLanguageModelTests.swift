@@ -983,6 +983,29 @@ import Testing
             await model.removeFromCache()
         }
 
+        @Test(arguments: [false, true])
+        func requestWaitsForPrewarm(_ streaming: Bool) async throws {
+            let pause = ScriptedMLXPause()
+            let model = makeScriptedMLXModel(outputs: ["ok"], prefillPause: pause).model
+            let session = LanguageModelSession(model: model, instructions: "Be brief.")
+            session.prewarm()
+            await pause.waitUntilReached()
+
+            let request = Task {
+                try await streaming
+                    ? session.streamResponse(to: "Hi.", options: options).collect()
+                    : session.respond(to: "Hi.", options: options)
+            }
+            // Give the request time to reach the model while the prewarm holds the session.
+            try await Task.sleep(for: .milliseconds(100))
+            pause.resume()
+
+            let response = try await request.value
+            #expect(response.content == "ok")
+            #expect(response.usage.input.cachedTokenCount > 0)
+            await model.removeFromCache()
+        }
+
         /// A tool that ignores cancellation and returns only when the test says so.
         struct HeldTool: Tool {
             let name = "hold"

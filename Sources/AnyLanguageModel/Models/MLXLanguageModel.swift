@@ -627,7 +627,12 @@ import Foundation
         private final class SessionGenerationGate: @unchecked Sendable {
             private let lock = NSLock()
             private var activeSessions: Set<ObjectIdentifier> = []
+            private var prewarms: [ObjectIdentifier: Task<Void, Never>] = [:]
 
+            /// Reserves the session for a request, unless another request has it.
+            ///
+            /// A prewarm doesn't stop a request from taking the session,
+            /// but the request must call ``waitForPrewarm(session:)`` before it generates.
             func acquire(session: LanguageModelSession) -> Bool {
                 lock.withLock {
                     let id = ObjectIdentifier(session)
@@ -636,6 +641,37 @@ import Foundation
                     }
                     activeSessions.insert(id)
                     return true
+                }
+            }
+
+            /// Starts a prewarm, unless the session has a request or another prewarm.
+            func startPrewarm(
+                session: LanguageModelSession,
+                operation: @escaping @Sendable () async -> Void
+            ) -> Task<Void, Never>? {
+                lock.withLock {
+                    let id = ObjectIdentifier(session)
+                    guard !activeSessions.contains(id), prewarms[id] == nil else {
+                        return nil
+                    }
+                    let task = Task {
+                        await operation()
+                        finishPrewarm(session: session)
+                    }
+                    prewarms[id] = task
+                    return task
+                }
+            }
+
+            /// Waits for a prewarm that started before the session's request.
+            func waitForPrewarm(session: LanguageModelSession) async {
+                let task = lock.withLock { prewarms[ObjectIdentifier(session)] }
+                await task?.value
+            }
+
+            private func finishPrewarm(session: LanguageModelSession) {
+                lock.withLock {
+                    prewarms[ObjectIdentifier(session)] = nil
                 }
             }
 
@@ -1170,6 +1206,7 @@ import Foundation
                 throw Self.concurrentSessionError()
             }
             defer { Self.releaseGenerationSlot(for: session) }
+            await Self.sessionGenerationGate.waitForPrewarm(session: session)
 
             // Get cached or load fresh ModelContext
             let loaded = try await loadContext(modelId: modelId, hub: hub, directory: directory)
@@ -1475,6 +1512,10 @@ import Foundation
                     }
 
                     do {
+                        await Self.sessionGenerationGate.waitForPrewarm(session: session)
+                        // The stream can end during the wait, and another request can take the session.
+                        try Task.checkCancellation()
+
                         // Get cached or load fresh ModelContext
                         let loaded = try await loadContext(modelId: modelId, hub: hub, directory: directory)
                         defer { withExtendedLifetime(loaded) {} }
@@ -1687,16 +1728,20 @@ import Foundation
             }
         }
 
-        /// Fills the session cache with the session's instructions.
+        /// Fills the session cache with the session's instructions, unless the session is busy.
+        ///
+        /// A request that starts in the meantime waits for this to finish.
         internal func prewarmSessionCache(for session: LanguageModelSession) async {
+            let prewarm = Self.sessionGenerationGate.startPrewarm(session: session) {
+                await fillSessionCache(for: session)
+            }
+            await prewarm?.value
+        }
+
+        private func fillSessionCache(for session: LanguageModelSession) async {
             let modelId = self.modelId
             let hub = self.hub
             let directory = self.directory
-
-            guard Self.acquireGenerationSlot(for: session) else {
-                return
-            }
-            defer { Self.releaseGenerationSlot(for: session) }
 
             let generationScope = beginGenerationScope()
             defer { endGenerationScope(generationScope) }

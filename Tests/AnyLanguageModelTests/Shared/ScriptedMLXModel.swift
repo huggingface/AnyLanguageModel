@@ -70,6 +70,7 @@
     ///   - replacing: When set, the scripted model takes the place of the one that this model runs.
     ///     A request that already runs keeps its own.
     ///   - pause: When set, stops the model in its first pass.
+    ///   - prefillPause: When set, stops the model before its first pass evaluates the prompt.
     ///   - onDeinit: Runs when nothing uses the scripted model any longer.
     func makeScriptedMLXModel(
         outputs: [String],
@@ -78,6 +79,7 @@
         rewindLimit: Int? = nil,
         replacing replaced: MLXLanguageModel? = nil,
         pause: ScriptedMLXPause? = nil,
+        prefillPause: ScriptedMLXPause? = nil,
         onDeinit: @escaping @Sendable () -> Void = {}
     ) -> (model: MLXLanguageModel, log: ScriptedMLXLog) {
         let log = ScriptedMLXLog()
@@ -93,6 +95,7 @@
                 rewindLimit: rewindLimit,
                 log: log,
                 pause: pause,
+                prefillPause: prefillPause,
                 onDeinit: onDeinit
             ),
             processor: ScriptedTemplate(generationPrompt: generationPrompt, log: log),
@@ -169,6 +172,7 @@
         let rewindLimit: Int?
         let log: ScriptedMLXLog
         let pause: ScriptedMLXPause?
+        let prefillPause: ScriptedMLXPause?
         let onDeinit: @Sendable () -> Void
         private var pass = -1
         private var index = 0
@@ -178,12 +182,14 @@
             rewindLimit: Int?,
             log: ScriptedMLXLog,
             pause: ScriptedMLXPause?,
+            prefillPause: ScriptedMLXPause?,
             onDeinit: @escaping @Sendable () -> Void
         ) {
             self.outputs = outputs
             self.rewindLimit = rewindLimit
             self.log = log
             self.pause = pause
+            self.prefillPause = prefillPause
             self.onDeinit = onDeinit
             super.init()
         }
@@ -206,6 +212,7 @@
             )
             pass += 1
             index = 0
+            if pass == 0 { prefillPause?.pause() }
             return .tokens(input.text)
         }
 
