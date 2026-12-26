@@ -297,6 +297,14 @@ import HTTPTypes
                 completionHandler(nil)
                 return
             }
+            // A URL session removes this header from a redirected request.
+            var request = request
+            if request.value(forHTTPHeaderField: "Authorization") == nil {
+                request.setValue(
+                    task.originalRequest?.value(forHTTPHeaderField: "Authorization"),
+                    forHTTPHeaderField: "Authorization"
+                )
+            }
             #if !canImport(FoundationNetworking)
                 if let delegate = session.delegate as? any URLSessionTaskDelegate,
                     let decide = delegate.urlSession(

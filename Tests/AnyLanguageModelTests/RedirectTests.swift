@@ -126,14 +126,18 @@ struct RedirectTests {
         let server = try LoopbackServer(.redirect(status: 307, location: "/moved"))
         defer { server.stop() }
 
+        var request = Self.request(to: server.url)
+        request.headerFields[.authorization] = "Bearer secret"
         let body = try await URLSession(configuration: .ephemeral).send(
-            request: Self.request(to: server.url),
+            request: request,
             body: Data("prompt".utf8),
             timeout: .seconds(10)
         ) { _, body in try await body.collect() }
 
         #expect(body == Data("{}".utf8))
         #expect(server.requests.map(\.path) == ["/", "/moved"])
+        #expect(server.requests.map { $0.headerFields["authorization"] } == ["Bearer secret", "Bearer secret"])
+        #expect(server.requests.map { $0.headerFields["x-api-key"] } == ["secret", "secret"])
         #if canImport(FoundationNetworking)
             // FoundationNetworking follows every redirect without the body.
             #expect(server.requests.map(\.body) == ["prompt", ""])
