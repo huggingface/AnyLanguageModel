@@ -10,6 +10,10 @@
     /// This transport follows a 307 or 308 redirect to the same origin itself, a few times,
     /// even if the client's configuration disallows redirects.
     /// It passes other redirects to the response handler.
+    /// So a client configuration's `retainHTTPMethodAndBodyOn301`
+    /// and `retainHTTPMethodAndBodyOn302` have no effect with this transport:
+    /// it doesn't follow a 301 or 302 with the method and the body kept,
+    /// even to the same origin.
     ///
     /// - Warning: A client that you make can send an API key to another origin.
     ///   A client follows redirects as its configuration says, and a request can't change that.
