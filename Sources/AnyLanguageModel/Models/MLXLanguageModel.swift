@@ -2236,7 +2236,7 @@ import Foundation
 
     /// Merges system prompts and schema instructions into a user message.
     /// Consecutive messages with the same role are merged to reduce prompt tokens.
-    private func normalizeChatForStructuredGeneration(
+    func normalizeChatForStructuredGeneration(
         _ chat: [MLXLMCommon.Chat.Message],
         schemaPrompt: String?
     ) -> [MLXLMCommon.Chat.Message] {
@@ -2257,7 +2257,13 @@ import Foundation
             }
 
             if let last = messages.last, last.role == message.role {
-                let merged = MLXLMCommon.Chat.Message(role: last.role, content: "\(last.content)\n\(message.content)")
+                let merged = MLXLMCommon.Chat.Message(
+                    role: last.role,
+                    content: "\(last.content)\n\(message.content)",
+                    images: last.images + message.images,
+                    videos: last.videos + message.videos,
+                    audios: last.audios + message.audios
+                )
                 messages.removeLast()
                 messages.append(merged)
             } else {
@@ -2277,7 +2283,7 @@ import Foundation
 
         if let firstUserIndex = messages.firstIndex(where: { $0.role == .user }) {
             let existing = messages[firstUserIndex].content
-            messages[firstUserIndex] = MLXLMCommon.Chat.Message(role: .user, content: "\(systemPrefix)\n\n\(existing)")
+            messages[firstUserIndex].content = "\(systemPrefix)\n\n\(existing)"
             return messages
         }
 
