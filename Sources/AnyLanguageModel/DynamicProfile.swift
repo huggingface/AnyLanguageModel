@@ -801,7 +801,7 @@ extension LanguageModelSession.Profile: PrimitiveDynamicProfile {
         let history = SessionPropertyBinding.history.map {
             SessionHistoryBinding($0.entries, isWritable: false)
         }
-        let dynamic = SessionPropertyBinding.$history.withValue(history) {
+        let dynamic = SessionPropertyBinding.withHistory(history) {
             dynamicInstructions.resolveForRequest()
         }
         return ResolvedDynamicProfile(
@@ -1197,7 +1197,7 @@ actor ProfileLifecycle {
         operation: @Sendable () async throws -> Result
     ) async rethrows -> Result {
         return try await SessionPropertyBinding.$values.withValue(properties) {
-            try await SessionPropertyBinding.$history.withValue(history) {
+            try await SessionPropertyBinding.withHistory(history) {
                 try await operation()
             }
         }
