@@ -2031,6 +2031,8 @@
                         let fmTextStream: FoundationModels.LanguageModelSession.ResponseStream<String> =
                             fmSession.streamResponse(to: fmPrompt, options: fmOptions)
 
+                        // Types such as `Bool` convert from plain text, but `GeneratedContent` keeps it as it is.
+                        let convertsText = type != GeneratedContent.self
                         var accumulatedText = ""
                         var didYield = false
                         var finalUsage = AnyLanguageModel.LanguageModelSession.Usage.zero
@@ -2050,7 +2052,7 @@
                                 )
 
                                 if let partialContent = try? GeneratedContent(json: accumulatedText),
-                                    type != GeneratedContent.self || schema.hasRootKind(of: partialContent)
+                                    schema.hasRootKind(of: partialContent, convertingText: convertsText)
                                 {
                                     let partial: Content.PartiallyGenerated? = try? .init(partialContent)
                                     if let partial {
@@ -2065,15 +2067,18 @@
                                     }
                                 }
                             }
-                            // Text that isn't JSON can still give a partial value with no properties set.
-                            let isAnswer: Bool
-                            if type == GeneratedContent.self {
-                                // Any text converts to this type, so check the text against the schema.
-                                let json = try? JSONDecoder().decode(JSONValue.self, from: Data(accumulatedText.utf8))
-                                isAnswer = json.map { schema.hasRootKind(of: GeneratedContent($0)) } ?? false
-                            } else {
-                                isAnswer = (try? type.init(GeneratedContent(json: accumulatedText))) != nil
-                            }
+                            // `GeneratedContent` and a type whose properties are all optional
+                            // convert from any text, so check the text against the schema too.
+                            let answer =
+                                convertsText
+                                ? try? GeneratedContent(json: accumulatedText)
+                                : (try? JSONDecoder().decode(JSONValue.self, from: Data(accumulatedText.utf8)))
+                                    .map { GeneratedContent($0) }
+                            let isAnswer =
+                                answer.map { answer in
+                                    schema.hasRootKind(of: answer, convertingText: convertsText)
+                                        && (try? type.init(answer)) != nil
+                                } ?? false
                             continuation.finish(throwing: isAnswer ? nil : originalError)
                         } catch {
                             let isRetryError = await record.hasCalls
@@ -2164,13 +2169,16 @@
         /// Whether `content` is the kind of value that the schema's root describes, such as an object.
         ///
         /// This doesn't check what's in an object or an array.
-        fileprivate func hasRootKind(of content: GeneratedContent) -> Bool {
+        /// With `convertingText`, a string can also stand for a number or a Boolean value.
+        fileprivate func hasRootKind(of content: GeneratedContent, convertingText: Bool) -> Bool {
             var resolvedNames: Set<String> = []
             func matches(_ node: Node) -> Bool {
                 switch (node, content.kind) {
                 case (.object, .structure), (.array, .array), (.string, .string), (.number, .number),
                     (.boolean, .bool), (.null, .null):
                     true
+                case (.number, .string), (.boolean, .string):
+                    convertingText
                 case (.anyOf(let nodes), _):
                     nodes.contains(where: matches)
                 case (.ref(let name), _):
