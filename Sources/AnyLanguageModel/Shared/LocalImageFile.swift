@@ -19,7 +19,15 @@ struct LocalImageFile {
             )
         }
         self.mimeType = mimeType
-        self.data = try Data(contentsOf: url)
+        do {
+            self.data = try Data(contentsOf: url)
+        } catch {
+            throw LocalImageFileError.unreadable(
+                fileName: url.lastPathComponent,
+                provider: provider,
+                underlyingError: error
+            )
+        }
     }
 
     /// The URL to send to an OpenAI-compatible API for the image at `url`:
@@ -42,12 +50,17 @@ struct LocalImageFile {
 
 enum LocalImageFileError: LocalizedError {
     case unsupportedType(fileName: String, provider: String, mimeTypes: [String])
+    /// The underlying error doesn't name the file on every platform.
+    case unreadable(fileName: String, provider: String, underlyingError: any Error)
 
     var errorDescription: String? {
         switch self {
         case .unsupportedType(let fileName, let provider, let mimeTypes):
             "\(provider) accepts images of the types \(mimeTypes.joined(separator: ", ")), "
                 + "and the extension of \(fileName) isn't for one of them."
+        case .unreadable(let fileName, let provider, let underlyingError):
+            "The image file \(fileName) can't be read to send it to \(provider): "
+                + underlyingError.localizedDescription
         }
     }
 }
