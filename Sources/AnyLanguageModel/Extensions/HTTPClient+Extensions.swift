@@ -37,6 +37,9 @@
     /// A client's own read timeout applies to each pause, before and after the response starts,
     /// and a request can't change it.
     /// The shared client's is 90 seconds, which is shorter than some models take to answer.
+    /// Without it, a request through `HTTPClient.shared` has no limit after the response starts:
+    /// if the response then stops, the request waits until its task is canceled
+    /// or the connection closes.
     extension HTTPClient: HTTPTransport {
         public func send<Return>(
             request: HTTPRequest,
