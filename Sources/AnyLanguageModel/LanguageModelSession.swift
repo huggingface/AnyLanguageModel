@@ -788,13 +788,7 @@ public final class LanguageModelSession: @unchecked Sendable {
     /// the text of the base instructions from the session's initial history.
     nonisolated private func profileRequestInstructions(_ instructions: Instructions?) -> Instructions? {
         if let instructions { return instructions }
-        guard let profileBaseInstructions else { return nil }
-        let text = profileBaseInstructions.segments.compactMap { segment -> String? in
-            if case .text(let text) = segment { return text.content }
-            return nil
-        }
-        guard !text.isEmpty else { return nil }
-        return Instructions(content: text.joined(separator: "\n"))
+        return profileBaseInstructions.flatMap(Self.instructions(from:))
     }
 
     /// Records the instructions entry for the profile that `context` resolved
@@ -833,7 +827,11 @@ public final class LanguageModelSession: @unchecked Sendable {
             if case .instructions(let instructions)? = locked.transcript.first { return instructions }
             return nil
         }
-        guard current != entry else { return }
+        // Tool definitions are equal even when their parameters differ.
+        guard
+            current != entry
+                || current?.toolDefinitions.map(\.parameters) != entry?.toolDefinitions.map(\.parameters)
+        else { return }
         withTranscriptMutation {
             state.withLock { $0.setLeadingInstructions(entry) }
         }
@@ -1303,13 +1301,19 @@ public final class LanguageModelSession: @unchecked Sendable {
     }
 
     private static func instructions(from transcript: Transcript) -> Instructions? {
-        guard case .instructions(let instructions)? = transcript.first else { return nil }
-        guard instructions.segments.count == 1,
-            case .text(let text) = instructions.segments[0]
-        else {
+        guard case .instructions(let entry)? = transcript.first else { return nil }
+        return instructions(from: entry)
+    }
+
+    /// The text of an instructions entry, with each text segment on its own line,
+    /// or `nil` if it has none.
+    private static func instructions(from entry: Transcript.Instructions) -> Instructions? {
+        let text = entry.segments.compactMap { segment -> String? in
+            if case .text(let text) = segment { return text.content }
             return nil
         }
-        return Instructions(content: text.content)
+        guard !text.isEmpty else { return nil }
+        return Instructions(content: text.joined(separator: "\n"))
     }
 
     public func prewarm(promptPrefix: Prompt? = nil) {
