@@ -35,10 +35,20 @@ struct ResponsesIncompleteDetails: Decodable, Sendable {
 
 /// Describes a `response.failed` event for an error description.
 func streamFailureDescription(code: String?, message: String?) -> String {
-    switch (code, message) {
-    case let (code?, message?): return "The response failed while streaming (\(code)): \(message)"
-    case let (code?, nil): return "The response failed while streaming (\(code))"
-    case let (nil, message?): return "The response failed while streaming: \(message)"
-    case (nil, nil): return "The response failed while streaming"
-    }
+    failureDescription("The response failed while streaming", code: code, message: message)
+}
+
+/// Describes a response with the status `failed` for an error description.
+func responseFailureDescription(code: String?, message: String?) -> String {
+    failureDescription("The response failed", code: code, message: message)
+}
+
+/// Describes a response that ended before it had any text, for an error description.
+func incompleteResponseDescription(reason: String?) -> String {
+    let summary = "The response ended before the model wrote an answer"
+    return reason.map { "\(summary): \($0)" } ?? summary
+}
+
+private func failureDescription(_ summary: String, code: String?, message: String?) -> String {
+    summary + (code.map { " (\($0))" } ?? "") + (message.map { ": \($0)" } ?? "")
 }

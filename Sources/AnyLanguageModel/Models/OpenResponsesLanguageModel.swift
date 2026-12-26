@@ -614,7 +614,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 refusal.appendDelta(delta)
                             case .refusalDone(let message):
                                 refusal.appendDone(message)
-                            case .completed(let response):
+                            case .completed(let response), .incomplete(let response):
                                 state.usage.merge(response?.usage?.reportedUsage)
                                 refusal.recordCompletedOutput(response?.output)
                                 if refusal.message != nil {
@@ -632,6 +632,14 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 // The completed response contains full tool arguments and
                                 // the output items required by the next request.
                                 toolCalls = extractToolCallsFromOutput(response?.output)
+                                let isIncomplete = event.isIncomplete || response?.status == "incomplete"
+                                if isIncomplete, !toolCalls.isEmpty {
+                                    RequestUsageChannel.countBeforeThrowing(state.requests)
+                                    throw toolCallsCutOffError(
+                                        provider: "Open Responses",
+                                        reason: response?.incompleteReason ?? "unknown reason"
+                                    )
+                                }
                                 if !toolCalls.isEmpty, let output = response?.output {
                                     for item in output {
                                         inFlightMessages.append(
@@ -647,6 +655,13 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                     !completedText.isEmpty
                                 {
                                     state.text = completedText
+                                }
+                                // Text that was cut off is still a reply.
+                                if isIncomplete, state.text.isEmpty {
+                                    RequestUsageChannel.countBeforeThrowing(state.requests)
+                                    throw OpenResponsesLanguageModelError.incompleteResponse(
+                                        reason: response?.incompleteDetails?.reason
+                                    )
                                 }
                                 let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                 if let snapshot = state.snapshot(providerMetadata: metadata) {
@@ -794,6 +809,12 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
 
             usage.add(resp.usage?.reportedUsage)
 
+            if resp.status == "failed" {
+                throw OpenResponsesLanguageModelError.responseFailed(
+                    code: resp.error?.code,
+                    message: resp.error?.message
+                )
+            }
             if let refusalMessage = extractRefusalFromOutput(resp.output) {
                 throw providerRefusalError(provider: "Open Responses", message: refusalMessage)
             }
@@ -854,6 +875,10 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                 }
             }
 
+            // Text that was cut off is still a reply.
+            if resp.status == "incomplete", roundText.isEmpty {
+                throw OpenResponsesLanguageModelError.incompleteResponse(reason: resp.incompleteDetails?.reason)
+            }
             text = earlierText + roundText
             break
         }
@@ -1449,6 +1474,8 @@ private enum OpenResponsesStreamEvent: Decodable, Sendable {
     case refusalDelta(String)
     case refusalDone(String)
     case completed(OpenResponsesAPI.Response?)
+    /// The response ended early, for example at the token limit.
+    case incomplete(OpenResponsesAPI.Response?)
     case failed(ResponseStreamFailure?)
     case ignored
 
@@ -1468,12 +1495,19 @@ private enum OpenResponsesStreamEvent: Decodable, Sendable {
             self = .refusalDone(try c.decodeIfPresent(String.self, forKey: .refusal) ?? "")
         case "response.completed":
             self = .completed(try c.decodeIfPresent(OpenResponsesAPI.Response.self, forKey: .response))
+        case "response.incomplete":
+            self = .incomplete(try c.decodeIfPresent(OpenResponsesAPI.Response.self, forKey: .response))
         case "response.failed":
             self = .failed(ResponseStreamFailure(from: c, forKey: .response))
         default:
             self = .ignored
         }
     }
+
+    var isIncomplete: Bool {
+        if case .incomplete = self { true } else { false }
+    }
+
     private enum CodingKeys: String, CodingKey { case type, delta, refusal, response, usage }
 }
 
@@ -1497,10 +1531,25 @@ public enum OpenResponsesLanguageModelError: LocalizedError, Sendable {
     ///   - message: The error message from the failed response, if the server sent one.
     case streamFailed(code: String?, message: String?)
 
+    /// The server returned a response with the status `failed`.
+    ///
+    /// - Parameters:
+    ///   - code: The error code from the failed response, if the server sent one.
+    ///   - message: The error message from the failed response, if the server sent one.
+    case responseFailed(code: String?, message: String?)
+
+    /// The server ended the response before the model wrote any text,
+    /// for example because reasoning used all the output tokens.
+    ///
+    /// - Parameter reason: The reason that the server gave, such as `max_output_tokens`.
+    case incompleteResponse(reason: String?)
+
     public var errorDescription: String? {
         switch self {
         case .noResponseGenerated: return "No response was generated by the model"
         case .streamFailed(let code, let message): return streamFailureDescription(code: code, message: message)
+        case .responseFailed(let code, let message): return responseFailureDescription(code: code, message: message)
+        case .incompleteResponse(let reason): return incompleteResponseDescription(reason: reason)
         }
     }
 }

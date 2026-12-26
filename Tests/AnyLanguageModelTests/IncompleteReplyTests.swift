@@ -162,8 +162,7 @@ struct IncompleteReplyTests {
             case .responses, .openResponses: "max_output_tokens"
             case .anthropic: "max_tokens"
             }
-        // The streamed Responses paths don't read `response.incomplete`.
-        for streaming in provider == .responses || provider == .openResponses ? [false] : [false, true] {
+        for streaming in [false, true] {
             let tool = spy(on: SaveTool())
             let transport = FakeTransport(replies: [
                 try Self.toolCallReply(provider, arguments: arguments, cutOffFor: reason, streaming: streaming),
@@ -229,5 +228,68 @@ struct IncompleteReplyTests {
             return
         }
         #expect(await tool.calls.isEmpty)
+    }
+
+    // MARK: - Responses API
+
+    private static func responsesReply(
+        status: String,
+        text: String = "",
+        error: [String: Any]? = nil,
+        streaming: Bool
+    ) throws -> FakeTransport.Reply {
+        var output: [[String: Any]] = [["type": "reasoning", "id": "rs_1", "summary": []]]
+        if !text.isEmpty {
+            output.append([
+                "type": "message", "role": "assistant", "content": [["type": "output_text", "text": text]],
+            ])
+        }
+        var response: [String: Any] = [
+            "id": "resp_1", "status": status, "output": output, "usage": ["input_tokens": 9, "output_tokens": 5],
+        ]
+        response["incomplete_details"] = status == "incomplete" ? ["reason": "max_output_tokens"] : NSNull()
+        response["error"] = error ?? NSNull()
+        guard streaming else { return try jsonReply(response) }
+        var events: [[String: Any]] = [["type": "response.\(status)", "response": response]]
+        if !text.isEmpty { events.insert(["type": "response.output_text.delta", "delta": text], at: 0) }
+        return try sseReply(events)
+    }
+
+    @Test(arguments: [Provider.responses, .openResponses], [false, true])
+    func throwsForAnIncompleteResponseWithoutText(provider: Provider, streaming: Bool) async throws {
+        let reply = try Self.responsesReply(status: "incomplete", streaming: streaming)
+        let session = LanguageModelSession(model: provider.model(FakeTransport(replies: [reply])))
+
+        let error = try await #require(throws: (any Error).self) {
+            try await Self.answer(from: session, streaming: streaming)
+        }
+        #expect(error.localizedDescription.contains("max_output_tokens"))
+        #expect(session.usage.input.totalTokenCount == 9)
+        #expect(session.usage.output.totalTokenCount == 5)
+    }
+
+    @Test(arguments: [Provider.responses, .openResponses], [false, true])
+    func keepsTheTextAndUsageOfAnIncompleteResponse(provider: Provider, streaming: Bool) async throws {
+        let reply = try Self.responsesReply(status: "incomplete", text: "Once upon", streaming: streaming)
+        let session = LanguageModelSession(model: provider.model(FakeTransport(replies: [reply])))
+
+        #expect(try await Self.answer(from: session, streaming: streaming) == "Once upon")
+        #expect(session.usage.input.totalTokenCount == 9)
+        #expect(session.usage.output.totalTokenCount == 5)
+    }
+
+    @Test(arguments: [Provider.responses, .openResponses])
+    func throwsForAFailedResponse(provider: Provider) async throws {
+        let reply = try Self.responsesReply(
+            status: "failed",
+            error: ["code": "server_error", "message": "Out of capacity"],
+            streaming: false
+        )
+        let session = LanguageModelSession(model: provider.model(FakeTransport(replies: [reply])))
+
+        let error = try await #require(throws: (any Error).self) {
+            try await Self.answer(from: session, streaming: false)
+        }
+        #expect(error.localizedDescription == "The response failed (server_error): Out of capacity")
     }
 }
