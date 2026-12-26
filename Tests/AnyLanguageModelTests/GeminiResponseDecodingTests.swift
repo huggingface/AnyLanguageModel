@@ -455,6 +455,77 @@ struct GeminiResponseDecodingTests {
         #expect(try await Self.answer(from: session, streaming: streaming) == "Once upon")
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func throwsForABlockedPrompt(streaming: Bool, includesUsage: Bool) async throws {
+        var payload: [String: Any] = ["promptFeedback": ["blockReason": "SAFETY"]]
+        if includesUsage { payload["usageMetadata"] = ["promptTokenCount": 5, "totalTokenCount": 5] }
+        let reply = try Self.reply([payload], streaming: streaming)
+        let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+
+        let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
+            try await Self.answer(from: session, streaming: streaming)
+        }
+        guard case .guardrailViolation(let context) = error else {
+            Issue.record("Unexpected error: \(error)")
+            return
+        }
+        #expect(context.debugDescription.contains("SAFETY"))
+        #expect(session.usage.input.totalTokenCount == (includesUsage ? 5 : 0))
+        #expect(!session.transcript.contains { if case .response = $0 { true } else { false } })
+    }
+
+    @Test(arguments: [false, true])
+    func throwsForAReplyWithoutACandidate(streaming: Bool) async throws {
+        let payload: [String: Any] = ["usageMetadata": ["promptTokenCount": 5, "totalTokenCount": 5]]
+        let reply = try Self.reply([payload], streaming: streaming)
+        let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+
+        let error = try await #require(throws: GeminiError.self) {
+            try await Self.answer(from: session, streaming: streaming)
+        }
+        guard case .noCandidate = error else {
+            Issue.record("Unexpected error: \(error)")
+            return
+        }
+        #expect(session.usage.input.totalTokenCount == 5)
+    }
+
+    /// The tool ran, so the error must have its round, or a retry can run it again.
+    @Test(arguments: [false, true], ["SAFETY", nil])
+    func aFailureAfterAToolRoundKeepsTheRound(streaming: Bool, blockReason: String?) async throws {
+        let call: [String: Any] = ["functionCall": ["name": "getWeather", "args": ["city": "Paris"]]]
+        var failure: [String: Any] = ["usageMetadata": ["promptTokenCount": 5, "totalTokenCount": 5]]
+        if let blockReason { failure["promptFeedback"] = ["blockReason": blockReason] }
+        let transport = FakeTransport(replies: [
+            try Self.reply([Self.payload(parts: [["text": "Checking. "], call])], streaming: streaming),
+            try Self.reply([failure], streaming: streaming),
+        ])
+        let tool = spy(on: WeatherTool())
+        let session = LanguageModelSession(model: Self.model(transport), tools: [tool])
+
+        let error = try await #require(throws: LanguageModelSession.IncompleteResponse.self) {
+            try await Self.answer(from: session, streaming: streaming)
+        }
+        #expect(await tool.calls.count == 1)
+        #expect(error.reason.contains(blockReason ?? "No candidate"))
+        #expect(error.partialText == "Checking. ")
+        #expect(error.transcriptEntries.count == 2)
+        #expect(session.usage.input.totalTokenCount == 5)
+    }
+
+    /// Feedback without a block reason, such as safety ratings, doesn't stop the answer.
+    @Test(arguments: [false, true])
+    func acceptsPromptFeedbackWithoutABlockReason(streaming: Bool) async throws {
+        let payload: [String: Any] = [
+            "promptFeedback": ["safetyRatings": []],
+            "candidates": [["content": ["role": "model", "parts": [["text": "Hello"]]], "finishReason": "STOP"]],
+        ]
+        let reply = try Self.reply([payload], streaming: streaming)
+        let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+
+        #expect(try await Self.answer(from: session, streaming: streaming) == "Hello")
+    }
+
     @Test(arguments: [false, true], ["STOP", nil])
     func acceptsEmptyReplyWithoutFailureReason(streaming: Bool, finishReason: String?) async throws {
         for parts in [nil, []] as [[[String: Any]]?] {
