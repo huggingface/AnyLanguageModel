@@ -1164,6 +1164,10 @@ import HTTPTypes
 import JavaScriptEventLoop
 import JavaScriptKit
 
+struct RedirectError: Error, CustomStringConvertible {
+    var description: String { "The server redirected the request, which wasn't followed." }
+}
+
 struct FetchTransport: HTTPTransport {
     func send<Return>(
         request: HTTPRequest,
@@ -1215,6 +1219,10 @@ struct FetchTransport: HTTPTransport {
             let fetch = JSObject.global.fetch.function!
             let response = try await JSPromise(fetch(url.absoluteString, options).object!)!.value.object!
             clearTimer()
+            // A browser hides the status and headers of a redirect that it didn't follow.
+            if response.type.string == "opaqueredirect" {
+                throw HTTPTransportError(kind: .invalidResponse, underlyingError: RedirectError())
+            }
             let text = try await JSPromise(response.text!().object!)!.value.string!
             return (response, text)
         } onCancel: {
