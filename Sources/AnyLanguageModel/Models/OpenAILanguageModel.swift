@@ -1091,7 +1091,8 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             var finishReason: String?
                             for try await chunk in events {
                                 state.usage.merge(chunk.usage?.reportedUsage)
-                                let choice = chunk.choices.first
+                                // With more than one completion, each chunk has a delta of one of them.
+                                let choice = chunk.choices.first { ($0.index ?? 0) == 0 }
                                 finishReason = choice?.finishReason ?? finishReason
                                 let delta = choice?.delta
                                 if let piece = delta?.content { state.text += piece }
@@ -2204,10 +2205,13 @@ private struct OpenAIChatCompletionsChunk: Decodable, Sendable {
                 case reasoningDetails = "reasoning_details"
             }
         }
+        /// Which completion the delta belongs to. Some compatible servers leave it out.
+        let index: Int?
         let delta: Delta
         let finishReason: String?
 
         private enum CodingKeys: String, CodingKey {
+            case index
             case delta
             case finishReason = "finish_reason"
         }
