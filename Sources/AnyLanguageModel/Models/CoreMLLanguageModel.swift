@@ -681,30 +681,14 @@
                 let maskedScores = floatScores + maskTensor
                 let processedScores = await logitsProcessorList(inputIds, maskedScores)
 
-                let tokenTensor: MLTensor
                 if config.doSample {
-                    // Multinomial sample from candidate probabilities
-                    let probs = processedScores.softmax(alongAxis: -1)
-                    let prefixShape = Array(processedScores.shape.dropLast())
-                    let randomShape = prefixShape + [1]
-                    let rndTensor = MLTensor(randomUniform: randomShape, in: 0 ..< 1, scalarType: Float.self)
-                    let cumulativeProbs = probs.cumulativeSum(alongAxis: -1)
-                    let rnd =
-                        cumulativeProbs.scalarType == Float.self
-                        ? rndTensor : rndTensor.cast(to: cumulativeProbs.scalarType)
-
-                    let mask = cumulativeProbs .< rnd
-                    let penalized = mask * 1000.0
-                    let indexed = penalized + cumulativeProbs
-                    let sampledIndex = indexed.argmin(alongAxis: -1)
-                    tokenTensor =
-                        sampledIndex.scalarType == Int32.self ? sampledIndex : sampledIndex.cast(to: Int32.self)
-                } else {
-                    // Greedy select the best-scoring candidate
-                    let selectedIndex = processedScores.argmax(alongAxis: -1)
-                    tokenTensor =
-                        selectedIndex.scalarType == Int32.self ? selectedIndex : selectedIndex.cast(to: Int32.self)
+                    return await CoreMLLanguageModel.sampleToken(from: processedScores)
                 }
+
+                // Greedy select the best-scoring candidate
+                let selectedIndex = processedScores.argmax(alongAxis: -1)
+                let tokenTensor =
+                    selectedIndex.scalarType == Int32.self ? selectedIndex : selectedIndex.cast(to: Int32.self)
 
                 // Materialize the chosen token id
                 let tokenArray = await tokenTensor.shapedArray(of: Int32.self)
@@ -714,6 +698,37 @@
 
                 return Int(token)
             }
+        }
+
+        /// Samples a token in proportion to its probability.
+        ///
+        /// This searches the cumulative probabilities on the CPU,
+        /// because comparing them as tensors gives a wrong token
+        /// for a vocabulary of more than 65,536 tokens.
+        static func sampleToken(from scores: MLTensor) async -> Int {
+            let probabilities = scores.cast(to: Float.self).softmax(alongAxis: -1)
+            let cumulative = await probabilities.cumulativeSum(alongAxis: -1).shapedArray(of: Float.self).scalars
+            return sampleIndex(cumulative: cumulative, draw: Float.random(in: 0 ..< 1))
+        }
+
+        /// Returns the first index whose cumulative probability is above `draw`, a fraction of the total.
+        ///
+        /// An index that adds no probability is never the first one above,
+        /// so this can't return a token that the scores exclude.
+        static func sampleIndex(cumulative: [Float], draw: Float) -> Int {
+            guard let total = cumulative.last, total > 0 else { return 0 }
+            let target = min(draw * total, total.nextDown)
+            var low = 0
+            var high = cumulative.count - 1
+            while low < high {
+                let middle = (low + high) / 2
+                if cumulative[middle] > target {
+                    high = middle
+                } else {
+                    low = middle + 1
+                }
+            }
+            return low
         }
 
         fileprivate static func makeLogitsProcessorList(config: GenerationConfig) -> LogitsProcessorList {

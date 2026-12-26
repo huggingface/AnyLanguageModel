@@ -107,6 +107,30 @@ import Testing
             }
         #endif
 
+        @Test("Structured sampling returns an allowed token from a large vocabulary")
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func structuredSamplingReturnsAllowedToken() async {
+            var scores = [Float](repeating: -.infinity, count: 100_000)
+            scores[70_000] = 1
+            scores[90_000] = 1
+            var sampled = Set<Int>()
+            for _ in 0 ..< 64 {
+                sampled.insert(
+                    await CoreMLLanguageModel.sampleToken(from: MLTensor(shape: [1, 1, 100_000], scalars: scores))
+                )
+            }
+            #expect(sampled == [70_000, 90_000])
+        }
+
+        @Test(
+            "A draw never selects a token without probability",
+            arguments: [(Float(0), 2), (0.49, 2), (0.5, 4), (Float(1).nextDown, 4)]
+        )
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func drawSelectsLikelyToken(draw: Float, expected: Int) {
+            #expect(CoreMLLanguageModel.sampleIndex(cumulative: [0, 0, 0.5, 0.5, 1, 1], draw: draw) == expected)
+        }
+
         @Test("A chat model's turn token ends a response")
         @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
         func turnTokensEndResponse() {
