@@ -354,7 +354,7 @@ struct GeminiResponseDecodingTests {
                 return
             }
         } else {
-            #expect(error is GeminiError, sourceLocation: sourceLocation)
+            #expect(error is LanguageModelSession.IncompleteResponse, sourceLocation: sourceLocation)
         }
         let savedResponse = session.transcript.contains { entry in
             if case .response = entry { true } else { false }

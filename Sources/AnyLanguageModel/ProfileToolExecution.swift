@@ -79,6 +79,8 @@ extension LanguageModelSession {
             }
         } catch let stopped as ToolExecutionStopped {
             throw stopped.continuing(after: prefixEntries, usage: prefixUsage)
+        } catch let incomplete as IncompleteResponse {
+            throw incomplete.continuing(after: prefixEntries, text: type == String.self ? prefixText : "")
         }
 
         var earlierUsage = prefixUsage
@@ -189,6 +191,9 @@ extension LanguageModelSession {
                     continuation.finish()
                 } catch let stopped as ToolExecutionStopped {
                     continuation.finish(throwing: stopped.continuing(after: prefixEntries, usage: prefixUsage))
+                } catch let incomplete as IncompleteResponse {
+                    let text = type == String.self ? prefixText : ""
+                    continuation.finish(throwing: incomplete.continuing(after: prefixEntries, text: text))
                 } catch {
                     continuation.finish(throwing: error)
                 }

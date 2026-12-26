@@ -27,12 +27,22 @@ struct ResponseStreamFailure: Sendable, Equatable {
     }
 }
 
+/// The `incomplete_details` object of a Responses API response,
+/// which is `null` unless the response is incomplete.
+struct ResponsesIncompleteDetails: Decodable, Sendable {
+    let reason: String?
+}
+
 /// Describes a `response.failed` event for an error description.
 func streamFailureDescription(code: String?, message: String?) -> String {
-    switch (code, message) {
-    case let (code?, message?): return "The response failed while streaming (\(code)): \(message)"
-    case let (code?, nil): return "The response failed while streaming (\(code))"
-    case let (nil, message?): return "The response failed while streaming: \(message)"
-    case (nil, nil): return "The response failed while streaming"
-    }
+    failureDescription("The response failed while streaming", code: code, message: message)
+}
+
+/// Describes a response with the status `failed`, as the reason that it's incomplete.
+func responseFailureReason(code: String?, message: String?) -> String {
+    failureDescription("the response failed", code: code, message: message)
+}
+
+private func failureDescription(_ summary: String, code: String?, message: String?) -> String {
+    summary + (code.map { " (\($0))" } ?? "") + (message.map { ": \($0)" } ?? "")
 }

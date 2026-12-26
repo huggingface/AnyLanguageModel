@@ -614,7 +614,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 refusal.appendDelta(delta)
                             case .refusalDone(let message):
                                 refusal.appendDone(message)
-                            case .completed(let response):
+                            case .completed(let response), .incomplete(let response):
                                 state.usage.merge(response?.usage?.reportedUsage)
                                 refusal.recordCompletedOutput(response?.output)
                                 if refusal.message != nil {
@@ -648,12 +648,35 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 {
                                     state.text = completedText
                                 }
+                                if let error = incompleteResponse(
+                                    generating: type,
+                                    provider: "Open Responses",
+                                    reason: response?.incompleteReason ?? event.incompleteReason,
+                                    toolCalls: toolCalls.map { ($0.name, $0.arguments) },
+                                    roundText: state.text,
+                                    earlierText: state.earlierText,
+                                    completed: state.entries
+                                ) {
+                                    RequestUsageChannel.countBeforeThrowing(state.requests)
+                                    throw error
+                                }
                                 let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                 if let snapshot = state.snapshot(providerMetadata: metadata) {
                                     continuation.yield(snapshot)
                                 }
                                 break responseEvents
                             case .failed(let failure):
+                                // The rounds that ran must reach the caller, so that a retry doesn't repeat them.
+                                if !state.entries.isEmpty {
+                                    RequestUsageChannel.countBeforeThrowing(state.requests)
+                                    throw LanguageModelSession.IncompleteResponse(
+                                        provider: "Open Responses",
+                                        reason: responseFailureReason(code: failure?.code, message: failure?.message),
+                                        partialText: state.responseText,
+                                        transcriptEntries: ArraySlice(state.entries),
+                                        defaultTokenLimit: nil
+                                    )
+                                }
                                 throw OpenResponsesLanguageModelError.streamFailed(
                                     code: failure?.code,
                                     message: failure?.message
@@ -801,6 +824,27 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
             let toolCalls = extractToolCallsFromOutput(resp.output)
             lastResponse = resp
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
+            if let error = incompleteResponse(
+                generating: type,
+                provider: "Open Responses",
+                reason: resp.incompleteReason,
+                toolCalls: toolCalls.map { ($0.name, $0.arguments) },
+                roundText: roundText,
+                earlierText: earlierText,
+                completed: entries
+            ) {
+                throw error
+            }
+            if resp.status == "failed" {
+                throw LanguageModelSession.IncompleteResponse(
+                    provider: "Open Responses",
+                    reason: responseFailureReason(code: resp.error?.code, message: resp.error?.message),
+                    partialText: earlierText + roundText,
+                    transcriptEntries: ArraySlice(entries),
+                    defaultTokenLimit: nil,
+                    droppedToolCalls: !toolCalls.isEmpty
+                )
+            }
             if !toolCalls.isEmpty {
                 if let output = resp.output {
                     for item in output {
@@ -1035,6 +1079,13 @@ private enum OpenResponsesAPI {
         let usage: ResponsesUsage?
         let outputText: String?
         let error: OpenResponsesError?
+        let status: String?
+        let incompleteDetails: ResponsesIncompleteDetails?
+
+        /// Why the response is incomplete, or `nil` if its status doesn't say that it is.
+        var incompleteReason: String? {
+            status == "incomplete" ? incompleteDetails?.reason ?? "incomplete" : nil
+        }
 
         private enum CodingKeys: String, CodingKey {
             case id
@@ -1042,6 +1093,8 @@ private enum OpenResponsesAPI {
             case usage
             case outputText = "output_text"
             case error
+            case status
+            case incompleteDetails = "incomplete_details"
         }
     }
 
@@ -1412,7 +1465,7 @@ private func resolveToolCalls(
 ) async throws -> (calls: Transcript.ToolCalls, outcome: OpenResponsesToolResolutionOutcome) {
     var transcriptCalls: [Transcript.ToolCall] = []
     for c in toolCalls {
-        let args = (c.arguments.flatMap { try? GeneratedContent(json: $0) } ?? GeneratedContent(properties: [:]))
+        let args = try toolArguments(json: c.arguments)
         transcriptCalls.append(Transcript.ToolCall(id: c.id, toolName: c.name, arguments: args))
     }
     let callsEntry = Transcript.ToolCalls(transcriptCalls, providerMetadata: providerMetadata)
@@ -1439,6 +1492,8 @@ private enum OpenResponsesStreamEvent: Decodable, Sendable {
     case refusalDelta(String)
     case refusalDone(String)
     case completed(OpenResponsesAPI.Response?)
+    /// The response ended early, for example at the token limit.
+    case incomplete(OpenResponsesAPI.Response?)
     case failed(ResponseStreamFailure?)
     case ignored
 
@@ -1458,12 +1513,21 @@ private enum OpenResponsesStreamEvent: Decodable, Sendable {
             self = .refusalDone(try c.decodeIfPresent(String.self, forKey: .refusal) ?? "")
         case "response.completed":
             self = .completed(try c.decodeIfPresent(OpenResponsesAPI.Response.self, forKey: .response))
+        case "response.incomplete":
+            self = .incomplete(try c.decodeIfPresent(OpenResponsesAPI.Response.self, forKey: .response))
         case "response.failed":
             self = .failed(ResponseStreamFailure(from: c, forKey: .response))
         default:
             self = .ignored
         }
     }
+
+    /// The reason for an incomplete response that doesn't have the status itself.
+    var incompleteReason: String? {
+        guard case .incomplete(let response) = self else { return nil }
+        return response?.incompleteDetails?.reason ?? "incomplete"
+    }
+
     private enum CodingKeys: String, CodingKey { case type, delta, refusal, response, usage }
 }
 
@@ -1481,6 +1545,9 @@ public enum OpenResponsesLanguageModelError: LocalizedError, Sendable {
     case noResponseGenerated
 
     /// The server sent a `response.failed` event while streaming.
+    ///
+    /// If tools ran before the failure, the stream throws
+    /// ``LanguageModelSession/IncompleteResponse`` with their rounds instead.
     ///
     /// - Parameters:
     ///   - code: The error code from the failed response, if the server sent one.

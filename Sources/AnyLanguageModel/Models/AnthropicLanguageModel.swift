@@ -31,6 +31,13 @@ import OrderedCollections
 ///     betas: ["beta1", "beta2"]
 /// )
 /// ```
+///
+/// The Messages API requires a token limit in each request.
+/// Without ``GenerationOptions/maximumResponseTokens``, this model asks for at most 1024 tokens,
+/// and a response that reaches that limit throws an error.
+/// Set the option for longer answers.
+/// A text response that reaches a limit you set ends early without an error,
+/// and a structured response that reaches any limit throws one.
 public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLanguageModel {
     /// Custom generation options specific to Anthropic's Claude API.
     ///
@@ -559,6 +566,18 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                 if case .toolUse(let use) = block { return use }
                 return nil
             }
+            if let error = incompleteResponse(
+                generating: type,
+                provider: "Anthropic",
+                reason: cutOffReason(message.stopReason, hasOutput: !(roundText.isEmpty && toolUses.isEmpty)),
+                toolCalls: toolUses.map { ($0.name, nil) },
+                roundText: roundText,
+                earlierText: earlierText,
+                completed: completedEntries,
+                defaultTokenLimit: defaultTokenLimit(for: message.stopReason, options: requestContext.options)
+            ) {
+                throw error
+            }
             if !toolUses.isEmpty {
                 try session.recordToolRound(toolRounds, completed: completedEntries)
                 try await session.profileDidProduceEntries(
@@ -841,6 +860,21 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                         // Only a round with a client tool call sends its server-tool blocks back,
                         // so without one, a cut-off server-tool input doesn't fail the round.
                         let hasToolUse = blocks.values.contains { $0.start.type == "tool_use" }
+                        if let error = incompleteResponse(
+                            generating: type,
+                            provider: "Anthropic",
+                            reason: cutOffReason(stopReason, hasOutput: hasToolUse || !state.text.isEmpty),
+                            toolCalls: blocks.values.filter { $0.start.type == "tool_use" }.map {
+                                ($0.start.name ?? "", $0.arguments)
+                            },
+                            roundText: state.text,
+                            earlierText: state.earlierText,
+                            completed: completedEntries,
+                            defaultTokenLimit: defaultTokenLimit(for: stopReason, options: requestContext.options)
+                        ) {
+                            RequestUsageChannel.countBeforeThrowing(state.requests)
+                            throw error
+                        }
                         let content = try blocks.sorted { $0.key < $1.key }.compactMap { _, block in
                             hasToolUse || block.start.raw == nil ? try block.content() : nil
                         }
@@ -967,6 +1001,9 @@ extension AnthropicLanguageModel.CustomGenerationOptions.ToolChoice: AnthropicDe
 
 // MARK: - Conversions
 
+/// The token limit of a request whose options don't set one, because the API requires a limit.
+private let defaultMaxTokens = 1024
+
 private func createMessageParams(
     model: String,
     system: String?,
@@ -978,7 +1015,7 @@ private func createMessageParams(
     var params: [String: JSONValue] = [
         "model": .string(model),
         "messages": try JSONValue(messages),
-        "max_tokens": .int(options.maximumResponseTokens ?? 1024),
+        "max_tokens": .int(options.maximumResponseTokens ?? defaultMaxTokens),
     ]
 
     if let system {
@@ -1542,12 +1579,31 @@ private struct AnthropicMessageResponse: Codable, Sendable {
     }
 }
 
+/// The stop reason of a reply, if it says that the reply was cut off.
+///
+/// A refusal or a full context window without any output has an error of its own;
+/// see `requireAnswer(in:stopReason:)`.
+private func cutOffReason(_ stopReason: String?, hasOutput: Bool) -> String? {
+    switch stopReason {
+    case "max_tokens": stopReason
+    case "refusal", "model_context_window_exceeded": hasOutput ? stopReason : nil
+    default: nil
+    }
+}
+
+/// The default token limit, if it ended the reply because the caller didn't set one.
+private func defaultTokenLimit(for stopReason: String?, options: GenerationOptions) -> Int? {
+    guard stopReason == "max_tokens", options.maximumResponseTokens == nil,
+        options[custom: AnthropicLanguageModel.self]?.extraBody?["max_tokens"] == nil
+    else { return nil }
+    return defaultMaxTokens
+}
+
 /// Throws an error that names the stop reason
 /// if a round without client tool calls ended abnormally before Claude wrote any text.
 ///
 /// An empty round that ended with `end_turn` or `stop_sequence`, or without a reason,
 /// is a valid empty reply.
-/// Text that was cut off is still a reply.
 private func requireAnswer(in roundText: String, stopReason: String?) throws {
     guard let stopReason, roundText.isEmpty else { return }
     switch stopReason {

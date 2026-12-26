@@ -335,6 +335,20 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 includeUnsignedText: !functionCalls.isEmpty
             )
 
+            if let error = incompleteResponse(
+                generating: type,
+                provider: "Gemini",
+                reason: cutOffReason(
+                    firstCandidate.finishReason,
+                    parts: parts,
+                    hasFunctionCalls: !functionCalls.isEmpty
+                ),
+                roundText: textPartsText(parts),
+                earlierText: earlierText,
+                completed: entries
+            ) {
+                throw error
+            }
             if !functionCalls.isEmpty {
                 // Resolve function calls
                 try session.recordToolRound(toolRounds, completed: entries)
@@ -540,6 +554,17 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             {
                                 continuation.yield(snapshot)
                             }
+                        }
+                        if let error = incompleteResponse(
+                            generating: type,
+                            provider: "Gemini",
+                            reason: cutOffReason(finishReason, parts: parts, hasFunctionCalls: !functionCalls.isEmpty),
+                            roundText: state.text,
+                            earlierText: state.earlierText,
+                            completed: state.entries
+                        ) {
+                            RequestUsageChannel.countBeforeThrowing(state.requests)
+                            throw error
                         }
                         guard !functionCalls.isEmpty else {
                             try requireAnswer(in: parts, finishReason: finishReason)
@@ -813,6 +838,15 @@ private func partsWithoutThoughts(_ parts: [GeminiPart]?) -> [GeminiPart] {
         guard let signature = text.thoughtSignature else { return nil }
         return .text(GeminiTextPart(text: "", thoughtSignature: signature))
     }
+}
+
+/// The finish reason of a reply without function calls, if it says that the reply was cut off.
+///
+/// A blocked reply without any text has an error of its own; see `requireAnswer(in:finishReason:)`.
+/// Function calls arrive whole, so a finish reason doesn't cut them off.
+private func cutOffReason(_ finishReason: String?, parts: [GeminiPart], hasFunctionCalls: Bool) -> String? {
+    guard let finishReason, finishReason != "STOP", !hasFunctionCalls else { return nil }
+    return finishReason == "MAX_TOKENS" || !textPartsText(parts).isEmpty ? finishReason : nil
 }
 
 /// Throws an error that names the finish reason
