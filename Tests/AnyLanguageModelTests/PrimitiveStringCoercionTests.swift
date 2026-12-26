@@ -38,6 +38,27 @@ struct PrimitiveStringCoercionTests {
         }
     }
 
+    @Test(arguments: [1e20, -1e20, 0x1p63, 3.7, .infinity, .nan])
+    func rejectsNumbersThatIntCannotHold(value: Double) {
+        #expect(throws: GeneratedContentError.self) {
+            try Int(GeneratedContent(kind: .number(value)))
+        }
+    }
+
+    @Test(arguments: ["1e20", "-1e20", "3.7", "inf", "nan"])
+    func rejectsNumericStringsThatIntCannotHold(text: String) {
+        #expect(throws: GeneratedContentError.self) {
+            try Int(GeneratedContent(kind: .string(text)))
+        }
+    }
+
+    @Test func rejectsArgumentsThatIntCannotHold() throws {
+        let content = try GeneratedContent(json: #"{"count": 100000000000000000000}"#)
+        #expect(throws: GeneratedContentError.self) {
+            try StringifiedToolArguments(content)
+        }
+    }
+
     @Test func nativeKindsStillDecode() throws {
         #expect(try Int(GeneratedContent(kind: .number(7))) == 7)
         #expect(try Bool(GeneratedContent(kind: .bool(true))) == true)
