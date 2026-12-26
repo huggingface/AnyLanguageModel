@@ -952,7 +952,7 @@ extension Transcript {
                 messages.append(
                     .init(
                         role: .user,
-                        parts: convertSegmentsToGeminiParts(prompt.segments)
+                        parts: try convertSegmentsToGeminiParts(prompt.segments)
                     )
                 )
             case .reasoning:
@@ -963,7 +963,7 @@ extension Transcript {
                 messages.append(
                     .init(
                         role: .model,
-                        parts: restoreTextParts(from: response.providerMetadata)
+                        parts: try restoreTextParts(from: response.providerMetadata)
                             ?? convertSegmentsToGeminiParts(response.segments)
                     )
                 )
@@ -1363,7 +1363,7 @@ private struct GeminiFileData: Codable, Sendable {
     }
 }
 
-private func convertSegmentsToGeminiParts(_ segments: [Transcript.Segment]) -> [GeminiPart] {
+private func convertSegmentsToGeminiParts(_ segments: [Transcript.Segment]) throws -> [GeminiPart] {
     var parts: [GeminiPart] = []
     parts.reserveCapacity(segments.count)
     for segment in segments {
@@ -1376,6 +1376,15 @@ private func convertSegmentsToGeminiParts(_ segments: [Transcript.Segment]) -> [
             switch img.source {
             case .data(let data, let mime):
                 parts.append(.inlineData(GeminiInlineData(mimeType: mime, data: data.base64EncodedString())))
+            case .url(let url) where url.isFileURL:
+                let file = try LocalImageFile(
+                    contentsOf: url,
+                    accepting: LocalImageFile.geminiTypes,
+                    provider: "Gemini"
+                )
+                parts.append(
+                    .inlineData(GeminiInlineData(mimeType: file.mimeType, data: file.data.base64EncodedString()))
+                )
             case .url(let url):
                 parts.append(.fileData(GeminiFileData(fileURI: url.absoluteString)))
             }

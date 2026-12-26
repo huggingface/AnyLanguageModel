@@ -420,6 +420,10 @@ it goes to Foundation Models as an attachment,
 and otherwise the tool call throws the same error.
 The system bridge requires local file URLs; other provider adapters retain URL
 images in their existing transcript representation.
+`OpenAILanguageModel`, `OpenResponsesLanguageModel`, `AnthropicLanguageModel`,
+and `GeminiLanguageModel` read a prompt's local file and send its data.
+They read it again for each request that includes the prompt,
+so the file must remain at its URL while the session uses it.
 
 Ordinary Tool outputs read local image files once when the output is created,
 and retain the image bytes and MIME type in the compatibility transcript.
