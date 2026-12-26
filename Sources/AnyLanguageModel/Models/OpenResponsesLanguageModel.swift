@@ -574,7 +574,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                         let tools: [OpenResponsesTool]? =
                             requestContext.tools.isEmpty
                             ? nil : requestContext.tools.map(convertToolToOpenResponsesFormat)
-                        let messages = try openResponsesMessages(
+                        let messages = openResponsesMessages(
                             from: requestContext.transcript.saying(schemaInstructions),
                             replacing: state.entries,
                             with: inFlightMessages,
@@ -702,7 +702,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             }
                             for prompt in try await pendingPrompts(in: session) {
                                 state.entries.append(.prompt(prompt))
-                                inFlightMessages.append(try openResponsesUserMessage(prompt))
+                                inFlightMessages.append(openResponsesUserMessage(prompt))
                             }
                         }
                         let metadata = responseContentMetadata(state.responseText, roundText: "")
@@ -771,7 +771,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
             let tools: [OpenResponsesTool]? =
                 requestContext.tools.isEmpty
                 ? nil : requestContext.tools.map(convertToolToOpenResponsesFormat)
-            let messages = try openResponsesMessages(
+            let messages = openResponsesMessages(
                 from: requestContext.transcript.saying(schemaInstructions),
                 replacing: entries,
                 with: inFlightMessages,
@@ -843,7 +843,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                         }
                         for prompt in try await pendingPrompts(in: session) {
                             entries.append(.prompt(prompt))
-                            inFlightMessages.append(try openResponsesUserMessage(prompt))
+                            inFlightMessages.append(openResponsesUserMessage(prompt))
                         }
                         if type == String.self { earlierText += roundText }
                         continue
@@ -908,10 +908,11 @@ private enum OpenResponsesAPI {
                 case .text(let t):
                     contentBlocks = [.object(["type": .string("input_text"), "text": .string(t)])]
                 case .blocks(let blocks):
-                    contentBlocks = blocks.map { b in
+                    contentBlocks = try blocks.map { b in
                         switch b {
                         case .text(let t): return .object(["type": .string("input_text"), "text": .string(t)])
                         case .imageURL(let url):
+                            let url = try LocalImageFile.sendableURL(for: url, provider: "Open Responses")
                             return .object(["type": .string("input_image"), "image_url": .string(url)])
                         }
                     }
@@ -1147,12 +1148,12 @@ private enum OpenResponsesBlock: Sendable {
 
 /// A prompt as an Open Responses server is sent it: in a transcript's history, and added to a
 /// response in progress (`pendingPrompts`), in the same form.
-private func openResponsesUserMessage(_ prompt: Transcript.Prompt) throws -> OpenResponsesMessage {
-    OpenResponsesMessage(role: .user, content: .blocks(try openResponsesConvertSegmentsToBlocks(prompt.segments)))
+private func openResponsesUserMessage(_ prompt: Transcript.Prompt) -> OpenResponsesMessage {
+    OpenResponsesMessage(role: .user, content: .blocks(openResponsesConvertSegmentsToBlocks(prompt.segments)))
 }
 
 extension Transcript {
-    fileprivate func toOpenResponsesMessages() throws -> [OpenResponsesMessage] {
+    fileprivate func toOpenResponsesMessages() -> [OpenResponsesMessage] {
         var list: [OpenResponsesMessage] = []
         for item in replayEntries {
             switch item {
@@ -1160,11 +1161,11 @@ extension Transcript {
                 list.append(
                     OpenResponsesMessage(
                         role: .system,
-                        content: .blocks(try openResponsesConvertSegmentsToBlocks(inst.segments))
+                        content: .blocks(openResponsesConvertSegmentsToBlocks(inst.segments))
                     )
                 )
             case .prompt(let prompt):
-                list.append(try openResponsesUserMessage(prompt))
+                list.append(openResponsesUserMessage(prompt))
             case .reasoning:
                 // Keep display history in the transcript without sending unsupported replay state.
                 continue
@@ -1172,7 +1173,7 @@ extension Transcript {
                 list.append(
                     OpenResponsesMessage(
                         role: .assistant(id: "msg_\(response.id)"),
-                        content: .blocks(try openResponsesConvertSegmentsToBlocks(response.segments))
+                        content: .blocks(openResponsesConvertSegmentsToBlocks(response.segments))
                     )
                 )
             case .toolCalls(let toolCalls):
@@ -1210,8 +1211,8 @@ extension Transcript {
     }
 }
 
-private func openResponsesConvertSegmentsToBlocks(_ segments: [Transcript.Segment]) throws -> [OpenResponsesBlock] {
-    try segments.map { seg in
+private func openResponsesConvertSegmentsToBlocks(_ segments: [Transcript.Segment]) -> [OpenResponsesBlock] {
+    segments.map { seg in
         switch seg {
         case .text(let t): return .text(t.content)
         case .structure(let s):
@@ -1221,13 +1222,6 @@ private func openResponsesConvertSegmentsToBlocks(_ segments: [Transcript.Segmen
             }
         case .image(let img):
             switch img.source {
-            case .url(let u) where u.isFileURL:
-                let file = try LocalImageFile(
-                    contentsOf: u,
-                    accepting: LocalImageFile.openAITypes,
-                    provider: "Open Responses"
-                )
-                return .imageURL(file.dataURL)
             case .url(let u): return .imageURL(u.absoluteString)
             case .data(let data, let mime):
                 return .imageURL("data:\(mime);base64,\(data.base64EncodedString())")
@@ -1395,13 +1389,13 @@ private func openResponsesMessages(
     replacing currentRoundEntries: [Transcript.Entry],
     with continuation: [OpenResponsesMessage],
     hasDynamicProfile: Bool
-) throws -> [OpenResponsesMessage] {
-    try toolContinuationMessages(
+) -> [OpenResponsesMessage] {
+    toolContinuationMessages(
         from: transcript,
         replacing: currentRoundEntries,
         with: continuation,
         hasDynamicProfile: hasDynamicProfile,
-        convert: { try $0.toOpenResponsesMessages() }
+        convert: { $0.toOpenResponsesMessages() }
     )
 }
 

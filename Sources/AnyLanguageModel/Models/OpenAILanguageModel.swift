@@ -577,7 +577,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             let tools =
                 requestContext.tools.isEmpty
                 ? nil : requestContext.tools.map(convertToolToOpenAIFormat)
-            let messages = try openAIMessages(
+            let messages = openAIMessages(
                 from: requestContext.transcript.saying(schemaInstructions),
                 replacing: entries,
                 with: inFlightMessages,
@@ -659,7 +659,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         }
                         for prompt in try await pendingPrompts(in: session) {
                             entries.append(.prompt(prompt))
-                            inFlightMessages.append(try openAIUserMessage(prompt))
+                            inFlightMessages.append(openAIUserMessage(prompt))
                         }
                         if type == String.self { earlierText += toolCallMessage.content ?? "" }
                         continue
@@ -747,7 +747,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             let tools =
                 requestContext.tools.isEmpty
                 ? nil : requestContext.tools.map(convertToolToOpenAIFormat)
-            let messages = try openAIMessages(
+            let messages = openAIMessages(
                 from: requestContext.transcript.saying(schemaInstructions),
                 replacing: entries,
                 with: inFlightMessages,
@@ -821,7 +821,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         }
                         for prompt in try await pendingPrompts(in: session) {
                             entries.append(.prompt(prompt))
-                            inFlightMessages.append(try openAIUserMessage(prompt))
+                            inFlightMessages.append(openAIUserMessage(prompt))
                         }
                         if type == String.self { earlierText += roundText }
                         continue
@@ -941,7 +941,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         let tools =
                             requestContext.tools.isEmpty
                             ? nil : requestContext.tools.map(convertToolToOpenAIFormat)
-                        let messages = try openAIMessages(
+                        let messages = openAIMessages(
                             from: requestContext.transcript.saying(schemaInstructions),
                             replacing: state.entries,
                             with: inFlightMessages,
@@ -1149,7 +1149,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             }
                             for prompt in try await pendingPrompts(in: session) {
                                 state.entries.append(.prompt(prompt))
-                                inFlightMessages.append(try openAIUserMessage(prompt))
+                                inFlightMessages.append(openAIUserMessage(prompt))
                             }
                         }
                         // This round's text now goes with its tool calls, so a response that
@@ -1184,7 +1184,7 @@ private enum ChatCompletions {
     ) throws -> JSONValue {
         var body: [String: JSONValue] = [
             "model": .string(model),
-            "messages": .array(messages.map { $0.jsonValue(for: .chatCompletions) }),
+            "messages": .array(try messages.map { try $0.readingLocalImages().jsonValue(for: .chatCompletions) }),
             "stream": .bool(stream),
         ]
 
@@ -1370,7 +1370,7 @@ private enum Responses {
             switch msg.role {
             case .user:
 
-                let userMessage = msg
+                let userMessage = try msg.readingLocalImages()
                 // Wrap user content into a single top-level message as required by Responses API
                 let contentBlocks: [JSONValue]
                 switch userMessage.content {
@@ -1776,13 +1776,13 @@ private struct ChatCompletionsReasoning {
 
 /// A prompt as OpenAI is sent it: in a transcript's history, and added to a response in
 /// progress (`pendingPrompts`), in the same form.
-private func openAIUserMessage(_ prompt: Transcript.Prompt) throws -> OpenAIMessage {
-    OpenAIMessage(role: .user, content: .blocks(try convertSegmentsToOpenAIBlocks(prompt.segments)))
+private func openAIUserMessage(_ prompt: Transcript.Prompt) -> OpenAIMessage {
+    OpenAIMessage(role: .user, content: .blocks(convertSegmentsToOpenAIBlocks(prompt.segments)))
 }
 
 extension Transcript {
     /// The transcript as messages for a request to the API at `host`.
-    fileprivate func toOpenAIMessages(host: String?) throws -> [OpenAIMessage] {
+    fileprivate func toOpenAIMessages(host: String?) -> [OpenAIMessage] {
         var messages = [OpenAIMessage]()
         // A Chat Completions reasoning entry goes back on the assistant message right after
         // it, when the request goes to the host that wrote it.
@@ -1795,11 +1795,11 @@ extension Transcript {
                 messages.append(
                     .init(
                         role: .system,
-                        content: .blocks(try convertSegmentsToOpenAIBlocks(instructions.segments))
+                        content: .blocks(convertSegmentsToOpenAIBlocks(instructions.segments))
                     )
                 )
             case .prompt(let prompt):
-                messages.append(try openAIUserMessage(prompt))
+                messages.append(openAIUserMessage(prompt))
             case .reasoning(let entry):
                 // Other providers' and hosts' reasoning stays display history.
                 pendingReasoning = entry
@@ -1808,7 +1808,7 @@ extension Transcript {
                 messages.append(
                     .init(
                         role: .assistant,
-                        content: .blocks(try convertSegmentsToOpenAIBlocks(response.segments)),
+                        content: .blocks(convertSegmentsToOpenAIBlocks(response.segments)),
                         reasoning: ChatCompletionsReasoning(reasoning, sentTo: host).fields
                     )
                 )
@@ -1851,6 +1851,17 @@ private struct OpenAIMessage: Hashable, Codable, Sendable {
     let content: Content
     /// Reasoning fields sent back on an assistant message (``ChatCompletionsReasoning``).
     var reasoning: [String: JSONValue] = [:]
+
+    /// This message with the data of its local image files in place of their URLs,
+    /// for a request that sends the message's images.
+    func readingLocalImages() throws -> OpenAIMessage {
+        guard case .blocks(let blocks) = content else { return self }
+        let readBlocks = try blocks.map { block in
+            guard case .imageURL(let url) = block else { return block }
+            return .imageURL(try LocalImageFile.sendableURL(for: url, provider: "OpenAI"))
+        }
+        return OpenAIMessage(role: role, content: .blocks(readBlocks), reasoning: reasoning)
+    }
 
     /// The message's content as the Responses API's text-only assistant content,
     /// with an `<image>` placeholder for each image, as in tool outputs.
@@ -1952,7 +1963,7 @@ private enum Block: Hashable, Codable, Sendable {
     }
 }
 
-private func convertSegmentsToOpenAIBlocks(_ segments: [Transcript.Segment]) throws -> [Block] {
+private func convertSegmentsToOpenAIBlocks(_ segments: [Transcript.Segment]) -> [Block] {
     var blocks: [Block] = []
     blocks.reserveCapacity(segments.count)
     for segment in segments {
@@ -1968,13 +1979,6 @@ private func convertSegmentsToOpenAIBlocks(_ segments: [Transcript.Segment]) thr
             }
         case .image(let image):
             switch image.source {
-            case .url(let url) where url.isFileURL:
-                let file = try LocalImageFile(
-                    contentsOf: url,
-                    accepting: LocalImageFile.openAITypes,
-                    provider: "OpenAI"
-                )
-                blocks.append(.imageURL(file.dataURL))
             case .url(let url):
                 blocks.append(.imageURL(url.absoluteString))
             case .data(let data, let mimeType):
@@ -2369,13 +2373,13 @@ private func openAIMessages(
     with continuation: [OpenAIMessage],
     hasDynamicProfile: Bool,
     host: String?
-) throws -> [OpenAIMessage] {
-    try toolContinuationMessages(
+) -> [OpenAIMessage] {
+    toolContinuationMessages(
         from: transcript,
         replacing: currentRoundEntries,
         with: continuation,
         hasDynamicProfile: hasDynamicProfile,
-        convert: { try $0.toOpenAIMessages(host: host) }
+        convert: { $0.toOpenAIMessages(host: host) }
     )
 }
 

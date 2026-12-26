@@ -22,8 +22,16 @@ struct LocalImageFile {
         self.data = try Data(contentsOf: url)
     }
 
-    /// The image as a `data:` URL.
-    var dataURL: String { "data:\(mimeType);base64,\(data.base64EncodedString())" }
+    /// The URL to send to an OpenAI-compatible API for the image at `url`:
+    /// a `data:` URL for a local file, and otherwise `url` itself.
+    ///
+    /// Call this only for an image that the request sends.
+    /// A transcript can name a file that no longer exists in an entry whose images aren't sent.
+    static func sendableURL(for url: String, provider: String) throws -> String {
+        guard url.hasPrefix("file:"), let fileURL = URL(string: url) else { return url }
+        let file = try LocalImageFile(contentsOf: fileURL, accepting: openAITypes, provider: provider)
+        return "data:\(file.mimeType);base64,\(file.data.base64EncodedString())"
+    }
 
     /// The types that OpenAI's APIs accept.
     static let openAITypes: Set<String> = ["image/png", "image/jpeg", "image/gif", "image/webp"]

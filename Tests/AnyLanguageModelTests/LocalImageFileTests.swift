@@ -104,6 +104,31 @@ struct LocalImageFileTests {
         }
     }
 
+    /// These requests send a placeholder for a response's image and leave out an instruction's,
+    /// so a file that was deleted since doesn't matter.
+    @Test(arguments: [Provider.responses, .openResponses], [false, true])
+    func doesNotReadAFileThatIsNotSent(provider: Provider, streaming: Bool) async throws {
+        let missing = Transcript.Segment.image(.init(url: URL(fileURLWithPath: "/missing/drawing.heic")))
+        let transport = FakeTransport(replies: [provider.reply(streaming: streaming)])
+        let session = LanguageModelSession(
+            model: provider.model(transport),
+            transcript: Transcript(entries: [
+                .instructions(.init(segments: [.text(.init(content: "Be brief.")), missing], toolDefinitions: [])),
+                .prompt(.init(segments: [.text(.init(content: "Draw a house"))])),
+                .response(.init(assetIDs: [], segments: [missing])),
+            ])
+        )
+        if streaming {
+            _ = try await session.streamResponse(to: "Thanks").collect()
+        } else {
+            _ = try await session.respond(to: "Thanks")
+        }
+
+        let body = String(decoding: transport.bodies[0], as: UTF8.self)
+        #expect(body.contains("<image>"))
+        #expect(!body.contains("drawing.heic"))
+    }
+
     @Test(arguments: Provider.allCases)
     func keepsARemoteURL(provider: Provider) async throws {
         let transport = FakeTransport(replies: [provider.reply(streaming: false)])
