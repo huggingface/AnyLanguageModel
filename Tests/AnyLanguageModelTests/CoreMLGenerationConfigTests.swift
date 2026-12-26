@@ -58,12 +58,12 @@ import Testing
             #expect(try await generate([1, 2, 3], after: longPrompt, maxNewTokens: 2) == [1, 2])
         }
 
-        @Test("A cancelled response stops before the next token")
+        @Test("A cancelled response stops before the next token", arguments: [100, 1])
         @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
-        func cancellationStopsGeneration() async throws {
+        func cancellationStopsGeneration(maxNewTokens: Int) async throws {
             let generatedCount = Locked(0)
             let task = Task {
-                try await generate([1, 2, 3], after: longPrompt) { _ in
+                try await generate([1, 2, 3], after: longPrompt, maxNewTokens: maxNewTokens) { _ in
                     generatedCount.withLock { $0 += 1 }
                     withUnsafeCurrentTask { $0?.cancel() }
                 }

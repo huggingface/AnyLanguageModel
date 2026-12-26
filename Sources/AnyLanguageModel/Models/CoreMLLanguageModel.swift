@@ -462,6 +462,7 @@
                 tokens = output
                 onTokens(tokens)
             }
+            try Task.checkCancellation()
             return tokens
         }
 
