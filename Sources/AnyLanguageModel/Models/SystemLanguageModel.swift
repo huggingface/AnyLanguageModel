@@ -2049,7 +2049,9 @@
                                     lastLength: &lastLength
                                 )
 
-                                if let partialContent = try? GeneratedContent(json: accumulatedText) {
+                                if let partialContent = try? GeneratedContent(json: accumulatedText),
+                                    type != GeneratedContent.self || schema.hasRootKind(of: partialContent)
+                                {
                                     let partial: Content.PartiallyGenerated? = try? .init(partialContent)
                                     if let partial {
                                         continuation.yield(
@@ -2064,8 +2066,15 @@
                                 }
                             }
                             // Text that isn't JSON can still give a partial value with no properties set.
-                            let answer = (try? GeneratedContent(json: accumulatedText)).flatMap { try? type.init($0) }
-                            continuation.finish(throwing: answer == nil ? originalError : nil)
+                            let isAnswer: Bool
+                            if type == GeneratedContent.self {
+                                // Any text converts to this type, so check the text against the schema.
+                                let json = try? JSONDecoder().decode(JSONValue.self, from: Data(accumulatedText.utf8))
+                                isAnswer = json.map { schema.hasRootKind(of: GeneratedContent($0)) } ?? false
+                            } else {
+                                isAnswer = (try? type.init(GeneratedContent(json: accumulatedText))) != nil
+                            }
+                            continuation.finish(throwing: isAnswer ? nil : originalError)
                         } catch {
                             let isRetryError = await record.hasCalls
                             continuation.finish(throwing: didYield || isRetryError ? error : originalError)
@@ -2149,5 +2158,29 @@
             }
 
         return LanguageModelSession.ResponseStream(stream: stream)
+    }
+
+    extension GenerationSchema {
+        /// Whether `content` is the kind of value that the schema's root describes, such as an object.
+        ///
+        /// This doesn't check what's in an object or an array.
+        fileprivate func hasRootKind(of content: GeneratedContent) -> Bool {
+            var resolvedNames: Set<String> = []
+            func matches(_ node: Node) -> Bool {
+                switch (node, content.kind) {
+                case (.object, .structure), (.array, .array), (.string, .string), (.number, .number),
+                    (.boolean, .bool), (.null, .null):
+                    true
+                case (.anyOf(let nodes), _):
+                    nodes.contains(where: matches)
+                case (.ref(let name), _):
+                    // A name that was already resolved can't match now.
+                    if resolvedNames.insert(name).inserted, let node = defs[name] { matches(node) } else { false }
+                default:
+                    false
+                }
+            }
+            return matches(root)
+        }
     }
 #endif

@@ -89,6 +89,34 @@ import Testing
             #expect(String(describing: error).contains("FirstFailure"))
         }
 
+        /// With an explicit schema, the content's type accepts any value.
+        @Test(arguments: [
+            "I can't answer that.", #""I can't answer that.""#, "[1]", "3", "null", #"{"name": "nail", "#,
+        ])
+        func aStreamWithASchemaThrowsItsFirstErrorWhenTheRetryHasNoAnswer(text: String) async throws {
+            guard #available(macOS 27.0, iOS 27.0, visionOS 27.0, watchOS 27.0, *) else { return }
+            let (session, model) = Self.session([.failure(FirstFailure()), .text(text)])
+            let error = await #expect(throws: (any Error).self) {
+                let stream = session.streamResponse(to: "Item?", schema: Item.generationSchema)
+                for try await snapshot in stream {
+                    guard case .structure = snapshot.content.kind else {
+                        Issue.record("Yielded \(snapshot.content)")
+                        continue
+                    }
+                }
+            }
+            #expect(model.requestCount == 2)
+            #expect(String(describing: error).contains("FirstFailure"))
+        }
+
+        @Test func aStreamWithASchemaStillRetriesAsText() async throws {
+            guard #available(macOS 27.0, iOS 27.0, visionOS 27.0, watchOS 27.0, *) else { return }
+            let answer = #"{"name": "nail", "count": 3}"#
+            let (session, _) = Self.session([.failure(FirstFailure()), .text(answer)])
+            let response = try await session.streamResponse(to: "Item?", schema: Item.generationSchema).collect()
+            #expect(try Item(response.content) == Item(name: "nail", count: 3))
+        }
+
         @Test func aStreamStillRetriesAsTextWhenNoToolRan() async throws {
             guard #available(macOS 27.0, iOS 27.0, visionOS 27.0, watchOS 27.0, *) else { return }
             let (session, _) = Self.session([.failure(FirstFailure()), .text(#"{"name": "nail", "count": 3}"#)])
