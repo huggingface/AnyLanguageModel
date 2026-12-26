@@ -21,7 +21,7 @@ struct StreamingResponseState<Content: Generable> {
     /// a string response includes the text from every round.
     /// Structured content uses only the current round,
     /// because text from separate rounds doesn't form one JSON value.
-    private var earlierText = ""
+    private(set) var earlierText = ""
 
     /// The usage of each round's request so far, the current one's last.
     var requests: RequestsUsage {

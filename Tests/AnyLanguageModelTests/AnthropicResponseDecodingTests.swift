@@ -431,6 +431,8 @@ struct AnthropicResponseDecodingTests {
                 Issue.record("Expected a context window error, got \(error)", sourceLocation: sourceLocation)
                 return
             }
+        } else if stopReason == "max_tokens" {
+            #expect(error is LanguageModelSession.IncompleteResponse, sourceLocation: sourceLocation)
         } else {
             #expect(error is AnthropicError, sourceLocation: sourceLocation)
         }
@@ -538,10 +540,11 @@ struct AnthropicResponseDecodingTests {
         let transport = FakeTransport(replies: [reply])
         let session = LanguageModelSession(model: Self.model(transport))
 
-        let error = try await #require(throws: AnthropicError.self) {
+        let error = try await #require(throws: LanguageModelSession.IncompleteResponse.self) {
             try await Self.answer(from: session, streaming: streaming)
         }
-        #expect(error.description.contains("1024"))
+        #expect(error.partialText == "Once upon")
+        #expect(error.defaultTokenLimit == 1024)
         #expect(error.description.contains("maximumResponseTokens"))
         let body = try JSONDecoder().decode(JSONValue.self, from: transport.bodies[0])
         #expect(body.objectValue?["max_tokens"] == .int(1024))
@@ -566,7 +569,7 @@ struct AnthropicResponseDecodingTests {
         let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
         let options = GenerationOptions(maximumResponseTokens: 10)
 
-        let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
+        let error = try await #require(throws: LanguageModelSession.IncompleteResponse.self) {
             if streaming {
                 _ = try await session.streamResponse(to: "Hi", generating: SearchSummary.self, options: options)
                     .collect()
@@ -574,11 +577,7 @@ struct AnthropicResponseDecodingTests {
                 _ = try await session.respond(to: "Hi", generating: SearchSummary.self, options: options)
             }
         }
-        guard case .decodingFailure(let context) = error else {
-            Issue.record("Unexpected error: \(error)")
-            return
-        }
-        #expect(context.debugDescription.contains(stopReason))
+        #expect(error.reason == stopReason)
         #expect(session.usage.input.totalTokenCount == 9)
     }
 

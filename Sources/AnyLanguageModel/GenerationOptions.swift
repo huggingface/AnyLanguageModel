@@ -171,7 +171,10 @@ public struct GenerationOptions: Sendable, Equatable {
     /// The maximum number of tokens the model is allowed to produce in its response.
     ///
     /// If the model produce `maximumResponseTokens` before it naturally completes its response,
-    /// the response will be terminated early. No error will be thrown. This property
+    /// the response will be terminated early. No error will be thrown for a text response.
+    /// The hosted models throw ``LanguageModelSession/IncompleteResponse``
+    /// for a structured response, a tool call, or a reply without text that was terminated early,
+    /// because the part that arrived isn't usable as a whole. This property
     /// can be used to protect against unexpectedly verbose responses and runaway generations.
     ///
     /// If no value is specified, then the model is allowed to produce the longest answer

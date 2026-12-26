@@ -1309,6 +1309,13 @@ say which API they follow.
   `SystemLanguageModel`, `PrivateCloudComputeLanguageModel`, and `FoundationLanguageModel`
   ignore the limit, so end their tool loops
   [another way](#foundation-models-27-request-options).
+- `LanguageModelSession.IncompleteResponse`:
+  the error for a hosted model's response that ended early,
+  for example at the token limit,
+  while it called tools, generated structured content, or had no text.
+  It has the partial text and the tool rounds that ran.
+  Add those rounds to the transcript before you retry,
+  or the model can run their tools again.
 - `responseStartTimeout` on remote models:
   how long a [streamed request](#http-transport) waits for its response to start.
 - Public initializers for `Response`, `ResponseStream`, `ResponseStream.Snapshot`,
@@ -1992,7 +1999,7 @@ let response = try await session.respond {
 
 The Messages API requires a token limit in each request.
 Without `maximumResponseTokens`, the limit is 1024 tokens,
-and a response that reaches it throws an error.
+and a response that reaches it throws `LanguageModelSession.IncompleteResponse`.
 Set the option for longer answers:
 
 ```swift

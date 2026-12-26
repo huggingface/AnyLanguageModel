@@ -613,8 +613,18 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
             let toolCallMessage = choice.message
             let reasoning = toolCallMessage.reasoningEntry(host: baseURL.host)
+            if let error = incompleteResponse(
+                generating: type,
+                provider: "OpenAI",
+                reason: cutOffReason(choice.finishReason),
+                toolCalls: (toolCallMessage.toolCalls ?? []).map { ($0.function?.name ?? "", $0.function?.arguments) },
+                roundText: toolCallMessage.content ?? "",
+                earlierText: earlierText,
+                completed: entries
+            ) {
+                throw error
+            }
             if let toolCalls = toolCallMessage.toolCalls, !toolCalls.isEmpty {
-                if let error = unfinishedToolCallsError(finishReason: choice.finishReason) { throw error }
                 try session.recordToolRound(toolRounds, completed: entries)
                 if let reasoning {
                     entries.append(.reasoning(reasoning))
@@ -773,9 +783,6 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
             usage.add(resp.usage?.reportedUsage)
 
-            if resp.status == "failed" {
-                throw OpenAILanguageModelError.responseFailed(code: resp.error?.code, message: resp.error?.message)
-            }
             if let refusalMessage = extractRefusalFromOutput(resp.output) {
                 throw providerRefusalError(provider: "OpenAI", message: refusalMessage)
             }
@@ -783,10 +790,28 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             let toolCalls = extractToolCallsFromOutput(resp.output)
             lastResponse = resp
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
+            if let error = incompleteResponse(
+                generating: type,
+                provider: "OpenAI",
+                reason: resp.incompleteReason,
+                toolCalls: toolCalls.map { ($0.function?.name ?? "", $0.function?.arguments) },
+                roundText: roundText,
+                earlierText: earlierText,
+                completed: entries
+            ) {
+                throw error
+            }
+            if resp.status == "failed" {
+                throw LanguageModelSession.IncompleteResponse(
+                    provider: "OpenAI",
+                    reason: responseFailureReason(code: resp.error?.code, message: resp.error?.message),
+                    partialText: earlierText + roundText,
+                    transcriptEntries: ArraySlice(entries),
+                    defaultTokenLimit: nil,
+                    droppedToolCalls: !toolCalls.isEmpty
+                )
+            }
             if !toolCalls.isEmpty {
-                if resp.status == "incomplete" {
-                    throw toolCallsCutOffError(provider: "OpenAI", reason: resp.incompleteReason)
-                }
                 if let output = resp.output {
                     for msg in output {
                         inFlightMessages.append(OpenAIMessage(role: .raw(rawContent: msg), content: .text("")))
@@ -836,10 +861,6 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 }
             }
 
-            // Text that was cut off is still a reply.
-            if resp.status == "incomplete", roundText.isEmpty {
-                throw OpenAILanguageModelError.incompleteResponse(reason: resp.incompleteDetails?.reason)
-            }
             text = earlierText + roundText
             break
         }
@@ -1030,14 +1051,6 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     // The completed response contains full tool arguments and
                                     // the output items required by the next request.
                                     toolCalls = extractToolCallsFromOutput(response?.output)
-                                    let isIncomplete = event.isIncomplete || response?.status == "incomplete"
-                                    if isIncomplete, !toolCalls.isEmpty {
-                                        RequestUsageChannel.countBeforeThrowing(state.requests)
-                                        throw toolCallsCutOffError(
-                                            provider: "OpenAI",
-                                            reason: response?.incompleteReason ?? "unknown reason"
-                                        )
-                                    }
                                     if !toolCalls.isEmpty, let output = response?.output {
                                         for item in output {
                                             inFlightMessages.append(
@@ -1054,12 +1067,17 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     {
                                         state.text = completedText
                                     }
-                                    // Text that was cut off is still a reply.
-                                    if isIncomplete, state.text.isEmpty {
+                                    if let error = incompleteResponse(
+                                        generating: type,
+                                        provider: "OpenAI",
+                                        reason: response?.incompleteReason ?? event.incompleteReason,
+                                        toolCalls: toolCalls.map { ($0.function?.name ?? "", $0.function?.arguments) },
+                                        roundText: state.text,
+                                        earlierText: state.earlierText,
+                                        completed: state.entries
+                                    ) {
                                         RequestUsageChannel.countBeforeThrowing(state.requests)
-                                        throw OpenAILanguageModelError.incompleteResponse(
-                                            reason: response?.incompleteDetails?.reason
-                                        )
+                                        throw error
                                     }
                                     let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                     if let snapshot = state.snapshot(providerMetadata: metadata) {
@@ -1113,9 +1131,15 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 throw providerRefusalError(provider: "OpenAI", message: roundRefusal)
                             }
                             toolCalls = try calls.toolCalls
-                            if !toolCalls.isEmpty,
-                                let error = unfinishedToolCallsError(finishReason: finishReason)
-                            {
+                            if let error = incompleteResponse(
+                                generating: type,
+                                provider: "OpenAI",
+                                reason: cutOffReason(finishReason),
+                                toolCalls: toolCalls.map { ($0.function?.name ?? "", $0.function?.arguments) },
+                                roundText: state.text,
+                                earlierText: state.earlierText,
+                                completed: state.entries
+                            ) {
                                 RequestUsageChannel.countBeforeThrowing(state.requests)
                                 throw error
                             }
@@ -1635,8 +1659,10 @@ private enum Responses {
         let status: String?
         let incompleteDetails: ResponsesIncompleteDetails?
 
-        /// Why the response is incomplete, for an error.
-        var incompleteReason: String { incompleteDetails?.reason ?? "unknown reason" }
+        /// Why the response is incomplete, or `nil` if its status doesn't say that it is.
+        var incompleteReason: String? {
+            status == "incomplete" ? incompleteDetails?.reason ?? "incomplete" : nil
+        }
 
         private enum CodingKeys: String, CodingKey {
             case id
@@ -2173,8 +2199,10 @@ private enum OpenAIResponsesServerEvent: Decodable, Sendable {
         }
     }
 
-    var isIncomplete: Bool {
-        if case .incomplete = self { true } else { false }
+    /// The reason for an incomplete response that doesn't have the status itself.
+    var incompleteReason: String? {
+        guard case .incomplete(let response) = self else { return nil }
+        return response?.incompleteDetails?.reason ?? "incomplete"
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -2379,7 +2407,7 @@ private func resolveToolCalls(
     transcriptCalls.reserveCapacity(toolCalls.count)
     for call in toolCalls {
         guard let function = call.function else { continue }
-        let args = try toolArguments(json: function.arguments, toolName: function.name)
+        let args = try toolArguments(json: function.arguments)
         let callID = call.id ?? UUID().uuidString
         transcriptCalls.append(
             Transcript.ToolCall(
@@ -2446,10 +2474,9 @@ private func convertToolToOpenAIFormat(_ tool: any Tool) -> OpenAITool {
     return OpenAITool(type: "function", function: fn)
 }
 
-/// The error for a Chat Completions reply with tool calls, if its finish reason says it was cut off.
-private func unfinishedToolCallsError(finishReason: String?) -> (any Error)? {
-    guard let finishReason, ["length", "content_filter"].contains(finishReason) else { return nil }
-    return toolCallsCutOffError(provider: "OpenAI", reason: finishReason)
+/// The finish reason of a Chat Completions reply, if it says that the reply was cut off.
+private func cutOffReason(_ finishReason: String?) -> String? {
+    finishReason.flatMap { ["length", "content_filter"].contains($0) ? $0 : nil }
 }
 
 private func extractTextFromOutput(_ output: [JSONValue]?) -> String? {
@@ -2597,29 +2624,12 @@ public enum OpenAILanguageModelError: LocalizedError {
     ///   - message: The error message from the failed response, if the server sent one.
     case streamFailed(code: String?, message: String?)
 
-    /// The Responses API returned a response with the status `failed`.
-    ///
-    /// - Parameters:
-    ///   - code: The error code from the failed response, if the server sent one.
-    ///   - message: The error message from the failed response, if the server sent one.
-    case responseFailed(code: String?, message: String?)
-
-    /// The Responses API ended the response before the model wrote any text,
-    /// for example because reasoning used all the output tokens.
-    ///
-    /// - Parameter reason: The reason that the server gave, such as `max_output_tokens`.
-    case incompleteResponse(reason: String?)
-
     public var errorDescription: String? {
         switch self {
         case .noResponseGenerated:
             return "No response was generated by the model"
         case .streamFailed(let code, let message):
             return streamFailureDescription(code: code, message: message)
-        case .responseFailed(let code, let message):
-            return responseFailureDescription(code: code, message: message)
-        case .incompleteResponse(let reason):
-            return incompleteResponseDescription(reason: reason)
         }
     }
 }

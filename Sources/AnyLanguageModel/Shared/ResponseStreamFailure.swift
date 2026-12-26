@@ -38,15 +38,9 @@ func streamFailureDescription(code: String?, message: String?) -> String {
     failureDescription("The response failed while streaming", code: code, message: message)
 }
 
-/// Describes a response with the status `failed` for an error description.
-func responseFailureDescription(code: String?, message: String?) -> String {
-    failureDescription("The response failed", code: code, message: message)
-}
-
-/// Describes a response that ended before it had any text, for an error description.
-func incompleteResponseDescription(reason: String?) -> String {
-    let summary = "The response ended before the model wrote an answer"
-    return reason.map { "\(summary): \($0)" } ?? summary
+/// Describes a response with the status `failed`, as the reason that it's incomplete.
+func responseFailureReason(code: String?, message: String?) -> String {
+    failureDescription("the response failed", code: code, message: message)
 }
 
 private func failureDescription(_ summary: String, code: String?, message: String?) -> String {
