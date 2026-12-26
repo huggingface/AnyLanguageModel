@@ -1006,6 +1006,45 @@ import Testing
             await model.removeFromCache()
         }
 
+        @Test(arguments: [false, true])
+        func cancelledRequestLeavesThePrewarm(_ streaming: Bool) async throws {
+            let pause = ScriptedMLXPause()
+            let (model, log) = makeScriptedMLXModel(outputs: ["ok"], prefillPause: pause)
+            let session = LanguageModelSession(model: model, instructions: "Be brief.")
+            session.prewarm()
+            await pause.waitUntilReached()
+
+            let cancelled = Task {
+                _ =
+                    try await streaming
+                    ? session.streamResponse(to: "Hi.", options: options).collect()
+                    : session.respond(to: "Hi.", options: options)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            cancelled.cancel()
+            // Ends the prewarm if the cancelled request waits for it, so that the test fails and doesn't hang.
+            let didTimeOut = Locked(false)
+            let timeout = Task {
+                try await Task.sleep(for: .seconds(10))
+                didTimeOut.withLock { $0 = true }
+                pause.resume()
+            }
+            await #expect(throws: CancellationError.self) { try await cancelled.value }
+            await session.waitForResponseCompletion()
+            timeout.cancel()
+            try #require(!didTimeOut.withLock { $0 })
+
+            let request = Task { try await session.respond(to: "Again.", options: options) }
+            try await Task.sleep(for: .milliseconds(100))
+            pause.resume()
+            let response = try await request.value
+            #expect(response.content == "ok")
+            #expect(response.usage.input.cachedTokenCount > 0)
+            // The prewarm and the second request ran the model; the cancelled request didn't.
+            #expect(log.passes.count == 2)
+            await model.removeFromCache()
+        }
+
         /// A tool that ignores cancellation and returns only when the test says so.
         struct HeldTool: Tool {
             let name = "hold"

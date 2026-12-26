@@ -664,9 +664,19 @@ import Foundation
             }
 
             /// Waits for a prewarm that started before the session's request.
-            func waitForPrewarm(session: LanguageModelSession) async {
-                let task = lock.withLock { prewarms[ObjectIdentifier(session)] }
-                await task?.value
+            ///
+            /// Throws `CancellationError` if the request is cancelled, and lets the prewarm go on.
+            func waitForPrewarm(session: LanguageModelSession) async throws {
+                if let prewarm = lock.withLock({ prewarms[ObjectIdentifier(session)] }) {
+                    // Waiting for the stream ends on cancellation, which waiting for a task's value doesn't.
+                    let (finished, continuation) = AsyncStream<Never>.makeStream()
+                    Task {
+                        await prewarm.value
+                        continuation.finish()
+                    }
+                    for await _ in finished {}
+                }
+                try Task.checkCancellation()
             }
 
             private func finishPrewarm(session: LanguageModelSession) {
@@ -1206,7 +1216,7 @@ import Foundation
                 throw Self.concurrentSessionError()
             }
             defer { Self.releaseGenerationSlot(for: session) }
-            await Self.sessionGenerationGate.waitForPrewarm(session: session)
+            try await Self.sessionGenerationGate.waitForPrewarm(session: session)
 
             // Get cached or load fresh ModelContext
             let loaded = try await loadContext(modelId: modelId, hub: hub, directory: directory)
@@ -1512,9 +1522,8 @@ import Foundation
                     }
 
                     do {
-                        await Self.sessionGenerationGate.waitForPrewarm(session: session)
                         // The stream can end during the wait, and another request can take the session.
-                        try Task.checkCancellation()
+                        try await Self.sessionGenerationGate.waitForPrewarm(session: session)
 
                         // Get cached or load fresh ModelContext
                         let loaded = try await loadContext(modelId: modelId, hub: hub, directory: directory)
