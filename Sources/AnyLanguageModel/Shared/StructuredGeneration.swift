@@ -263,6 +263,23 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         return result
     }
 
+    /// Generates the content of a string that is one of `choices`, escaped for JSON.
+    ///
+    /// - Returns: The escaped text, and the position in `choices` of the choice,
+    ///   or `nil` when the budget runs out before one is complete.
+    private mutating func generateStringChoice(_ choices: [String]) async throws -> (json: String, index: Int?) {
+        let choice = try await generateIndexedChoice(choices.map { try Self.escapedForJSON($0) })
+        return (choice.text, choice.index)
+    }
+
+    /// Returns `text` as it appears between the quotation marks of a JSON string.
+    private static func escapedForJSON(_ text: String) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let json = String(decoding: try encoder.encode(text), as: UTF8.self)
+        return String(json.dropFirst().dropLast())
+    }
+
     private mutating func generateChoice(_ candidates: [String]) async throws -> String {
         try await generateIndexedChoice(candidates).text
     }
@@ -648,7 +665,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 all.append(choice)
             }
             var output = try await emit("\"")
-            let (value, index) = try await generateIndexedChoice(all)
+            let (value, index) = try await generateStringChoice(all)
             output += value
             output += try await emit("\"")
             // Without a choice, the budget ran out and the live variants stay as they were.
@@ -959,6 +976,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     private mutating func generateString(_ node: GenerationSchema.StringNode) async throws -> String {
         var output = try await emit("\"")
         let content: String
+        // The JSON text of the content. A free string has no characters that need escaping.
+        let json: String
         let pattern = node.pattern
         let regex = try pattern.map { try compilePattern($0) }
 
@@ -975,9 +994,12 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             } else {
                 applicableChoices = choices
             }
-            content = try await generateChoice(applicableChoices)
+            let choice = try await generateStringChoice(applicableChoices)
+            json = choice.json
+            content = choice.index.map { applicableChoices[$0] } ?? json
         } else {
             content = try await generateFreeString(maxTokens: maxFreeStringTokens())
+            json = content
         }
 
         if let pattern, let regex {
@@ -988,7 +1010,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             }
         }
 
-        output += content
+        output += json
         output += try await emit("\"")
         return output
     }
