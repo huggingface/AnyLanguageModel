@@ -181,7 +181,7 @@ public final class LanguageModelSession: @unchecked Sendable {
 
         func toolsForExecution(in session: LanguageModelSession, offeredTools: [any Tool]? = nil) -> [any Tool] {
             (offeredTools ?? tools).map {
-                $0.bindingSessionProperties(session.properties, history: canonicalTranscript)
+                $0.bindingSessionProperties(session.properties, history: canonicalTranscript, protecting: pendingEntryKeys)
             }
         }
 
@@ -1240,15 +1240,15 @@ public final class LanguageModelSession: @unchecked Sendable {
 
         let state = Locked(State(finalTranscript))
         self.state = state
-        let setHistory: @Sendable ([Transcript.Entry]) -> Void = { history in
-            let history = history.filter { entry in
-                if case .instructions = entry { return false }
-                return true
-            }
+        let setHistory: @Sendable (@Sendable ([Transcript.Entry]) -> [Transcript.Entry]) -> Void = { update in
             state.withLock { locked in
                 let instructions = locked.transcript.prefix {
                     if case .instructions = $0 { return true }
                     return false
+                }
+                let history = update(Array(locked.transcript.dropFirst(instructions.count))).filter { entry in
+                    if case .instructions = entry { return false }
+                    return true
                 }
                 locked.transcript = Transcript(entries: Array(instructions) + history)
             }
@@ -1262,7 +1262,9 @@ public final class LanguageModelSession: @unchecked Sendable {
                 locked.replaceHistory(with: history, ifVersion: version) ? locked.historyVersion : nil
             }
         }
-        let observedHistorySetter = Locked<(@Sendable ([Transcript.Entry]) -> Void)?>(nil)
+        let observedHistorySetter = Locked<
+            (@Sendable (@Sendable ([Transcript.Entry]) -> [Transcript.Entry]) -> Void)?
+        >(nil)
         let observedHistoryReplacer = Locked<(@Sendable ([Transcript.Entry], UInt64) -> UInt64?)?>(nil)
         self.properties = SessionPropertyValues(
             historyGetter: {
@@ -1273,11 +1275,11 @@ public final class LanguageModelSession: @unchecked Sendable {
                     }
                 }
             },
-            historySetter: { history in
+            historySetter: { update in
                 if let setter = observedHistorySetter.withLock({ $0 }) {
-                    setter(history)
+                    setter(update)
                 } else {
-                    setHistory(history)
+                    setHistory(update)
                 }
             },
             historyReplacer: { history, version in
@@ -1296,13 +1298,13 @@ public final class LanguageModelSession: @unchecked Sendable {
             }
         }
         observedHistorySetter.withLock { setter in
-            setter = { [weak self] history in
+            setter = { [weak self] update in
                 guard let self else {
-                    setHistory(history)
+                    setHistory(update)
                     return
                 }
                 self.withMutation(keyPath: \.transcript) {
-                    setHistory(history)
+                    setHistory(update)
                 }
             }
         }
