@@ -269,13 +269,19 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
     /// Generates one of `candidates`.
     ///
+    /// When one choice is complete and longer ones continue it,
+    /// the model selects the complete one by sampling `terminator`,
+    /// which the caller must emit, because this doesn't decode it.
+    /// Without a terminator, the complete choice ends the generation.
+    ///
     /// - Returns: The choice the sampled tokens spell, and its position in `candidates`.
     ///   The tokens can decode to other text, like a piece with a leading space,
     ///   so the choice comes from the token IDs.
     ///   When the budget runs out before a choice is complete,
     ///   the text is what the tokens decode to and the position is `nil`.
     private mutating func generateIndexedChoice(
-        _ candidates: [String]
+        _ candidates: [String],
+        terminator: Int? = nil
     ) async throws -> (text: String, index: Int?) {
         guard !candidates.isEmpty else {
             throw ConstrainedGenerationError.tokenizationFailed
@@ -289,34 +295,28 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             }
         }
 
-        let hasEmptyCandidate = candidates.contains("")
-        let hasPrefixCollision = Self.hasPrefixCollision(tokenized: tokenized)
-        if hasEmptyCandidate || hasPrefixCollision {
-            let chosen = deterministicChoice(from: candidates)
-            if !chosen.isEmpty {
-                _ = try await emit(chosen)
-            }
-            return (chosen, candidates.firstIndex(of: chosen))
-        }
-
         var prefixes = Array(tokenized.indices)
         var emitted = ""
         var position = 0
 
         while backend.remainingTokens > 0 {
-            if prefixes.contains(where: { tokenized[$0].count == position }) { break }
-
-            let allowed = Set(
+            let isComplete = prefixes.contains { tokenized[$0].count == position }
+            var allowed = Set(
                 prefixes.compactMap { index -> Int? in
                     guard position < tokenized[index].count else { return nil }
                     return tokenized[index][position]
                 }
             )
+            if isComplete {
+                guard let terminator, !allowed.isEmpty else { break }
+                allowed.insert(terminator)
+            }
 
             let token = try await backend.sample(from: allowed)
             if backend.endTokens.contains(token) {
                 throw ConstrainedGenerationError.earlyTermination(emittedText + emitted)
             }
+            if isComplete, token == terminator { break }
             emitted += backend.tokenText(token) ?? ""
             try await backend.decode(token)
 
@@ -648,7 +648,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 all.append(choice)
             }
             var output = try await emit("\"")
-            let (value, index) = try await generateIndexedChoice(all)
+            let (value, index) = try await generateIndexedChoice(all, terminator: quoteToken)
             output += value
             output += try await emit("\"")
             // Without a choice, the budget ran out and the live variants stay as they were.
@@ -975,7 +975,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             } else {
                 applicableChoices = choices
             }
-            content = try await generateChoice(applicableChoices)
+            content = try await generateIndexedChoice(applicableChoices, terminator: quoteToken).text
         } else {
             content = try await generateFreeString(maxTokens: maxFreeStringTokens())
         }
@@ -1003,59 +1003,6 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             totalTokenBudget: backend.totalTokenBudget
         )
         return backend.remainingTokens > minimumBudget
-    }
-
-    private func deterministicChoice(from candidates: [String]) -> String {
-        guard !candidates.isEmpty else { return "" }
-        if candidates.contains("") { return "" }
-        return candidates.max(by: { $0.count < $1.count }) ?? ""
-    }
-
-    /// A simple trie node used to detect prefix collisions between token sequences.
-    private final class PrefixTrieNode {
-        var children: [Int: PrefixTrieNode] = [:]
-        var isTerminal: Bool = false
-
-        func insertAndCheckCollision(_ sequence: [Int]) -> Bool {
-            var current = self
-
-            if sequence.isEmpty {
-                if current.isTerminal { return false }
-                if !current.children.isEmpty { return true }
-                current.isTerminal = true
-                return false
-            }
-
-            for (index, token) in sequence.enumerated() {
-                if current.isTerminal { return true }
-
-                if let child = current.children[token] {
-                    current = child
-                } else {
-                    let child = PrefixTrieNode()
-                    current.children[token] = child
-                    current = child
-                }
-
-                if index == sequence.count - 1 {
-                    if current.isTerminal { return false }
-                    if !current.children.isEmpty { return true }
-                    current.isTerminal = true
-                }
-            }
-
-            return false
-        }
-    }
-
-    private static func hasPrefixCollision(tokenized: [[Int]]) -> Bool {
-        let root = PrefixTrieNode()
-        for sequence in tokenized {
-            if root.insertAndCheckCollision(sequence) {
-                return true
-            }
-        }
-        return false
     }
 
     private func compilePattern(_ pattern: String) throws -> NSRegularExpression {

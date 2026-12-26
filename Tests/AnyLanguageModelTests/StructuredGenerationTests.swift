@@ -175,27 +175,48 @@ struct StructuredGenerationTests {
         #expect(backend.capture.decodedText == #""ab"#)
     }
 
-    @Test func prefixEnumSelectsLongerCandidateDeterministically() async throws {
+    /// The tokens of "a" start the tokens of "ab". After "a", the closing quote (0) selects "a".
+    @Test(arguments: [
+        ([8, 0], #""a""#, 3),
+        ([8, 9], #""ab""#, 4),
+        ([10], #""x""#, 3),
+    ])
+    func modelChoosesAmongChoicesThatStartAlike(sampling: [Int], expected: String, tokenCount: Int) async throws {
         let maps = baseTokenMaps()
-        let stringNode = GenerationSchema.StringNode(
-            description: nil,
-            pattern: nil,
-            enumChoices: ["a", "ab"]
-        )
-        let schema = GenerationSchema.primitive(String.self, node: .string(stringNode))
-        let eosToken = 50
         let backend = MockTokenBackend(
             tokenToText: maps.tokenToText,
             textToTokens: maps.textToTokens,
-            eosToken: eosToken,
-            endTokens: [eosToken],
-            maximumTokens: 4
+            eosToken: 50,
+            endTokens: [50],
+            maximumTokens: 8,
+            samplingQueue: sampling
         )
-
+        let schema = GenerationSchema.primitive(
+            String.self,
+            node: .string(.init(description: nil, pattern: nil, enumChoices: ["a", "ab", "x"]))
+        )
         var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
-        let result = try await generator.generate()
-        #expect(result == "\"ab\"")
-        #expect(generator.generatedTokenCount == 4)
+        #expect(try await generator.generate() == expected)
+        #expect(generator.generatedTokenCount == tokenCount)
+    }
+
+    @Test(arguments: [([0], #""""#), ([8], #""a""#)])
+    func modelChoosesBetweenEmptyAndOtherChoices(sampling: [Int], expected: String) async throws {
+        let maps = baseTokenMaps()
+        let backend = MockTokenBackend(
+            tokenToText: maps.tokenToText,
+            textToTokens: maps.textToTokens,
+            eosToken: 50,
+            endTokens: [50],
+            maximumTokens: 8,
+            samplingQueue: sampling
+        )
+        let schema = GenerationSchema.primitive(
+            String.self,
+            node: .string(.init(description: nil, pattern: nil, enumChoices: ["", "a"]))
+        )
+        var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
+        #expect(try await generator.generate() == expected)
     }
 
     @Test func eosStopsGenerationAndReturnsPartialOutput() async throws {
