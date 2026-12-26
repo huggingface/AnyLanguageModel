@@ -181,7 +181,11 @@ public final class LanguageModelSession: @unchecked Sendable {
 
         func toolsForExecution(in session: LanguageModelSession, offeredTools: [any Tool]? = nil) -> [any Tool] {
             (offeredTools ?? tools).map {
-                $0.bindingSessionProperties(session.properties, history: canonicalTranscript, protecting: pendingEntryKeys)
+                $0.bindingSessionProperties(
+                    session.properties,
+                    history: canonicalTranscript,
+                    protecting: pendingEntryKeys
+                )
             }
         }
 
