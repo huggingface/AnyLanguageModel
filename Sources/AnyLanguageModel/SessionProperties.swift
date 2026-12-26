@@ -112,6 +112,7 @@ public final class SessionPropertyValues: @unchecked Sendable {
     ///
     /// - Important: Setting this property from dynamic instructions or a Tool's `call`
     ///   stops the process with a precondition failure.
+    ///   A task that you start there can set it after the instructions or the call returns.
     public var history: Transcript.HistoryView {
         get {
             _accessSessionProperty(keyPath: \.history)
@@ -262,7 +263,48 @@ public final class SessionPropertyValues: @unchecked Sendable {
 
 enum SessionPropertyBinding {
     @TaskLocal static var values: SessionPropertyValues?
-    @TaskLocal static var history: SessionHistoryBinding?
+    @TaskLocal private static var historyScope: SessionHistoryScope?
+
+    /// The history bound for the operation that's running, or `nil` once that operation is over.
+    ///
+    /// A task that the operation started inherits the binding, and can outlive the operation.
+    static var history: SessionHistoryBinding? { historyScope?.history }
+
+    /// Binds `history` until `operation` returns.
+    static func withHistory<Result>(
+        _ history: SessionHistoryBinding?,
+        operation: () throws -> Result
+    ) rethrows -> Result {
+        let scope = history.map(SessionHistoryScope.init)
+        defer { scope?.end() }
+        return try $historyScope.withValue(scope, operation: operation)
+    }
+
+    /// Binds `history` until `operation` returns.
+    static func withHistory<Result>(
+        _ history: SessionHistoryBinding,
+        isolation: isolated (any Actor)? = #isolation,
+        operation: () async throws -> Result
+    ) async rethrows -> Result {
+        let scope = SessionHistoryScope(history)
+        defer { scope.end() }
+        return try await $historyScope.withValue(scope, operation: operation, isolation: isolation)
+    }
+}
+
+/// How long a history binding applies.
+private final class SessionHistoryScope: Sendable {
+    private let binding: Locked<SessionHistoryBinding?>
+
+    init(_ history: SessionHistoryBinding) {
+        binding = Locked(history)
+    }
+
+    var history: SessionHistoryBinding? { binding.withLock { $0 } }
+
+    func end() {
+        binding.withLock { $0 = nil }
+    }
 }
 
 final class SessionHistoryBinding: @unchecked Sendable {
@@ -397,7 +439,7 @@ private struct SessionPropertyTool<Wrapped: Tool>: Tool, SessionPropertyBoundToo
             ? SessionPropertyBinding.history?.entries ?? history : history
         let history = SessionHistoryBinding(entries, isWritable: false)
         return try await SessionPropertyBinding.$values.withValue(properties) {
-            try await SessionPropertyBinding.$history.withValue(history) {
+            try await SessionPropertyBinding.withHistory(history) {
                 try await wrapped.call(arguments: arguments)
             }
         }

@@ -315,6 +315,54 @@ struct SessionPropertyTests {
         #expect(session.transcript[1] == prompt)
     }
 
+    /// Before the Tool returns, its task can't write the history.
+    @Test func aTaskThatOutlivesAToolUsesTheSessionHistory() async throws {
+        let (resume, resumeContinuation) = AsyncStream<Void>.makeStream()
+        let tool = OutlivingTaskTool(resume: resume)
+        let session = LanguageModelSession(model: SessionPropertyFixtureModel(), tools: [tool])
+        session.properties.history = [.prompt(.init(segments: [.text(.init(content: "Earlier"))]))]
+        tool.session.withLock { $0 = session }
+        let bound = try #require(session.resolvedRequestContext().toolsForExecution(in: session).first)
+        _ = try await bound.makeOutputSegments(from: GeneratedContent("start"))
+
+        let replacement = Transcript.Entry.prompt(.init(segments: [.text(.init(content: "Replacement"))]))
+        session.properties.history = [replacement, replacement]
+        resumeContinuation.yield()
+        let count = await tool.task.withLock { $0 }?.value
+
+        #expect(count == 2)
+        #expect(session.properties.history.isEmpty)
+    }
+
+    @Test func aTaskThatOutlivesACallbackUsesTheSessionHistory() async throws {
+        let (resume, resumeContinuation) = AsyncStream<Void>.makeStream()
+        let sessionBox = Locked<LanguageModelSession?>(nil)
+        let task = Locked<Task<Int?, Never>?>(nil)
+        let session = LanguageModelSession(
+            profile: LanguageModelSession.Profile { Instructions("Summarize") }
+                .model(CompletingSessionPropertyModel())
+                .onResponse { _ in
+                    guard task.withLock({ $0 }) == nil else { return }
+                    let session = sessionBox.withLock { $0 }
+                    let outliving = Task {
+                        for await _ in resume.prefix(1) {}
+                        let count = session?.properties.history.count
+                        session?.properties.history = []
+                        return count
+                    }
+                    task.withLock { $0 = outliving }
+                }
+        )
+        sessionBox.withLock { $0 = session }
+        _ = try await session.respond(to: "First")
+        _ = try await session.respond(to: "Second")
+        resumeContinuation.yield()
+        let count = await task.withLock { $0 }?.value
+
+        #expect(count == 4)
+        #expect(session.properties.history.isEmpty)
+    }
+
     @Test func boundHistoryOnlyAppliesToItsOwningSession() {
         let earlier = Transcript.Entry.prompt(.init(segments: [.text(.init(content: "Earlier"))]))
         let replacement = Transcript.Entry.prompt(.init(segments: [.text(.init(content: "Replacement"))]))
@@ -383,6 +431,27 @@ private enum DerivedPropertyKey: SessionPropertyKey {
 }
 
 private enum PausedHistoryError: Error { case failed }
+
+/// Starts a task that replaces the session's history after the call.
+private struct OutlivingTaskTool: Tool {
+    let name = "outliving"
+    let description = "Starts a task"
+    let resume: AsyncStream<Void>
+    let session = Locked<LanguageModelSession?>(nil)
+    let task = Locked<Task<Int?, Never>?>(nil)
+
+    func call(arguments: String) async throws -> String {
+        let session = session.withLock { $0 }
+        let outliving = Task { [resume] in
+            for await _ in resume.prefix(1) {}
+            let count = session?.properties.history.count
+            session?.properties.history = []
+            return count
+        }
+        task.withLock { $0 = outliving }
+        return "Started"
+    }
+}
 
 private struct PausedHistoryModel: LanguageModel {
     typealias UnavailableReason = Never

@@ -589,7 +589,7 @@ public final class LanguageModelSession: @unchecked Sendable {
             let history = properties.historyBinding(canonical, isWritable: false)
             let resolved = dynamicInstructionsLock.withLock {
                 SessionPropertyBinding.$values.withValue(properties) {
-                    SessionPropertyBinding.$history.withValue(history) {
+                    SessionPropertyBinding.withHistory(history) {
                         dynamicInstructions.resolveForRequest()
                     }
                 }
@@ -626,7 +626,7 @@ public final class LanguageModelSession: @unchecked Sendable {
         // so they run under the same lock.
         let (resolved, projected) = dynamicProfileLock.withLock {
             let resolved = SessionPropertyBinding.$values.withValue(properties) {
-                SessionPropertyBinding.$history.withValue(history) {
+                SessionPropertyBinding.withHistory(history) {
                     dynamicProfile.resolveForRequest()
                 }
             }
@@ -704,7 +704,7 @@ public final class LanguageModelSession: @unchecked Sendable {
         for transform in transforms {
             let transformHistory = binding(canonical)
             projected = SessionPropertyBinding.$values.withValue(properties) {
-                SessionPropertyBinding.$history.withValue(transformHistory) {
+                SessionPropertyBinding.withHistory(transformHistory) {
                     transform(projected)
                 }
             }
@@ -819,7 +819,7 @@ public final class LanguageModelSession: @unchecked Sendable {
         let history = properties.historyBinding(Array(transcript), isWritable: true)
         let resolved = dynamicProfileLock.withLock {
             SessionPropertyBinding.$values.withValue(properties) {
-                SessionPropertyBinding.$history.withValue(history) {
+                SessionPropertyBinding.withHistory(history) {
                     dynamicProfile.resolveForRequest()
                 }
             }
@@ -1022,7 +1022,7 @@ public final class LanguageModelSession: @unchecked Sendable {
         operation: @Sendable () async throws -> Result
     ) async rethrows -> Result {
         return try await SessionPropertyBinding.$values.withValue(properties) {
-            try await SessionPropertyBinding.$history.withValue(history) {
+            try await SessionPropertyBinding.withHistory(history) {
                 try await operation()
             }
         }
