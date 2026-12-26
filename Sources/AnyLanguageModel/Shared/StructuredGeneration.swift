@@ -240,14 +240,15 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         return text
     }
 
+    /// The tokens that each free string can use, whatever must follow it.
+    private var freeStringTokenShare: Int {
+        max(Self.freeStringMinTokenLimit, backend.totalTokenBudget / Self.freeStringTokenBudgetDivisor)
+    }
+
     /// A free string can use the budget, less what must follow it.
     private func maxFreeStringTokens() -> Int {
-        let perStringLimit = max(
-            Self.freeStringMinTokenLimit,
-            backend.totalTokenBudget / Self.freeStringTokenBudgetDivisor
-        )
         let remainingAfterClosingQuote = max(0, backend.remainingTokens - 1)
-        return min(remainingAfterClosingQuote, max(perStringLimit, remainingAfterClosingQuote - reservedTokens))
+        return min(remainingAfterClosingQuote, max(freeStringTokenShare, remainingAfterClosingQuote - reservedTokens))
     }
 
     /// The tokens to reserve for a value that must still be generated.
@@ -264,7 +265,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             tokens = try 2 + (minItems == 0 ? 0 : minItems * (1 + tokensToReserve(for: array.items)))
         case .string(let string):
             let choices = try string.enumChoices?.map { try backend.tokenize($0).count } ?? []
-            tokens = 2 + (choices.max() ?? Self.freeStringMinTokenLimit)
+            tokens = 2 + (choices.max() ?? freeStringTokenShare)
         case .number(let number):
             tokens = numberTokenLimit(for: number)
         case .boolean, .null:

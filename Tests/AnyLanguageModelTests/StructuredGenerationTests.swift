@@ -908,6 +908,38 @@ struct StructuredGenerationTests {
         #expect(try await generator.generate() == #"{"x":"\#(x)","y":"\#(y)","z":1}"#)
     }
 
+    /// Each later string can use a sixteenth of the budget, so the first string must leave that much for each.
+    @Test func freeStringLeavesTheShareOfEachLaterString() async throws {
+        let maps = objectTokenMaps()
+        let text = GenerationSchema.Node.string(.init(description: nil, pattern: nil, enumChoices: nil))
+        let object = GenerationSchema.ObjectNode(
+            description: nil,
+            properties: ["x": text, "y": text, "z": text],
+            required: ["x", "y", "z"]
+        )
+        let budget = 512
+        // {"x":" takes 6 tokens. After x's text, the reserve holds
+        // " and ,"y":"…" and ,"z":"…" (5 + 2 + 32 each) and }.
+        let firstTextCount = budget - 6 - 1 - 2 * 39 - 1
+        let backend = MockTokenBackend(
+            tokenToText: maps.tokenToText,
+            textToTokens: maps.textToTokens,
+            eosToken: 50,
+            endTokens: [50],
+            maximumTokens: budget,
+            samplingQueue: [0, 10, 0, 4] + [Int](repeating: 8, count: firstTextCount)
+                + [1, 0, 11, 0, 4] + [Int](repeating: 9, count: 30) + [0]
+                + [1, 0, 12, 0, 4] + [Int](repeating: 8, count: 5) + [0, 2]
+        )
+        var generator = try ConstrainedJSONGenerator(
+            backend: backend,
+            schema: .primitive(String.self, node: .object(object))
+        )
+        let x = String(repeating: "a", count: firstTextCount)
+        let y = String(repeating: "b", count: 30)
+        #expect(try await generator.generate() == #"{"x":"\#(x)","y":"\#(y)","z":"aaaaa"}"#)
+    }
+
     // MARK: - Tokens that decode with a leading space
 
     /// Token maps like a SentencePiece vocabulary that adds a leading space:
