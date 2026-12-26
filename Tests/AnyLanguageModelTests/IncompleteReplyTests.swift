@@ -411,6 +411,33 @@ struct IncompleteReplyTests {
         #expect(session.usage.input.totalTokenCount == 9)
     }
 
+    /// A connection can close inside a call's arguments, before the event that has the stop reason.
+    @Test func anAnthropicStreamThatEndsInsideAToolCallKeepsTheRoundsThatRan() async throws {
+        let transport = FakeTransport(replies: [
+            try Self.toolCallReply(.anthropic, arguments: "{}", cutOffFor: nil, streaming: true),
+            try Self.sseReply([
+                [
+                    "type": "content_block_start", "index": 0,
+                    "content_block": ["type": "tool_use", "id": "toolu_2", "name": "save", "input": [:]],
+                ],
+                [
+                    "type": "content_block_delta", "index": 0,
+                    "delta": ["type": "input_json_delta", "partial_json": #"{"contents":"Port"#],
+                ],
+            ]),
+        ])
+        let tool = SaveTool()
+        let session = LanguageModelSession(model: Provider.anthropic.model(transport), tools: [tool])
+
+        let error = try await #require(throws: LanguageModelSession.IncompleteResponse.self) {
+            try await Self.answer(from: session, streaming: true)
+        }
+        #expect(tool.callCount.withLock { $0 } == 1)
+        #expect(error.reason.contains("'save'"))
+        #expect(error.defaultTokenLimit == nil)
+        #expect(error.transcriptEntries.count == 2)
+    }
+
     @Test(arguments: Provider.allCases, [false, true])
     func theErrorKeepsTheRoundsFromBeforeAHandoff(provider: Provider, streaming: Bool) async throws {
         let tool = SaveTool()

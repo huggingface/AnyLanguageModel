@@ -865,7 +865,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                             provider: "Anthropic",
                             reason: cutOffReason(stopReason, hasOutput: hasToolUse || !state.text.isEmpty),
                             toolCalls: blocks.values.filter { $0.start.type == "tool_use" }.map {
-                                ($0.start.name ?? "", nil)
+                                ($0.start.name ?? "", $0.arguments)
                             },
                             roundText: state.text,
                             earlierText: state.earlierText,
