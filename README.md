@@ -1990,6 +1990,18 @@ let response = try await session.respond {
 }
 ```
 
+The Messages API requires a token limit in each request.
+Without `maximumResponseTokens`, the limit is 1024 tokens,
+and a response that reaches it throws an error.
+Set the option for longer answers:
+
+```swift
+let response = try await session.respond(
+    to: "Write a detailed travel guide to San Francisco",
+    options: GenerationOptions(maximumResponseTokens: 8192)
+)
+```
+
 You can include images with your prompt.
 You can point to remote URLs or construct from image data:
 

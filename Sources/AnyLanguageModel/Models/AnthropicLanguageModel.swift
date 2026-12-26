@@ -31,6 +31,13 @@ import OrderedCollections
 ///     betas: ["beta1", "beta2"]
 /// )
 /// ```
+///
+/// The Messages API requires a token limit in each request.
+/// Without ``GenerationOptions/maximumResponseTokens``, this model asks for at most 1024 tokens,
+/// and a response that reaches that limit throws an error.
+/// Set the option for longer answers.
+/// A text response that reaches a limit you set ends early without an error,
+/// and a structured response that reaches any limit throws one.
 public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLanguageModel {
     /// Custom generation options specific to Anthropic's Claude API.
     ///
@@ -613,7 +620,12 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                 }
             }
 
-            try requireAnswer(in: roundText, stopReason: message.stopReason, generating: type)
+            try requireAnswer(
+                in: roundText,
+                stopReason: message.stopReason,
+                generating: type,
+                options: requestContext.options
+            )
             let text = earlierText + roundText
             if type == String.self {
                 return .init(
@@ -854,7 +866,12 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                             return nil
                         }
                         guard !toolUses.isEmpty else {
-                            try requireAnswer(in: state.text, stopReason: stopReason, generating: type)
+                            try requireAnswer(
+                                in: state.text,
+                                stopReason: stopReason,
+                                generating: type,
+                                options: requestContext.options
+                            )
                             break
                         }
                         try Task.checkCancellation()
@@ -972,6 +989,9 @@ extension AnthropicLanguageModel.CustomGenerationOptions.ToolChoice: AnthropicDe
 
 // MARK: - Conversions
 
+/// The token limit of a request whose options don't set one, because the API requires a limit.
+private let defaultMaxTokens = 1024
+
 private func createMessageParams(
     model: String,
     system: String?,
@@ -983,7 +1003,7 @@ private func createMessageParams(
     var params: [String: JSONValue] = [
         "model": .string(model),
         "messages": try JSONValue(messages),
-        "max_tokens": .int(options.maximumResponseTokens ?? 1024),
+        "max_tokens": .int(options.maximumResponseTokens ?? defaultMaxTokens),
     ]
 
     if let system {
@@ -1552,12 +1572,15 @@ private struct AnthropicMessageResponse: Codable, Sendable {
 ///
 /// An empty round that ended with `end_turn` or `stop_sequence`, or without a reason,
 /// is a valid empty reply.
-/// Text that was cut off is still a reply, but JSON that was cut off isn't:
+/// Text that was cut off at a limit that the caller set is still a reply.
+/// At the default limit, which the caller may not know of, it's an error.
+/// JSON that was cut off is never a reply:
 /// completing it would give a value with a shortened string or missing items that looks whole.
 private func requireAnswer<Content>(
     in roundText: String,
     stopReason: String?,
-    generating type: Content.Type
+    generating type: Content.Type,
+    options: GenerationOptions
 ) throws {
     guard let stopReason else { return }
     guard roundText.isEmpty else {
@@ -1565,6 +1588,11 @@ private func requireAnswer<Content>(
             throw LanguageModelSession.GenerationError.decodingFailure(
                 .init(debugDescription: "Anthropic cut off the structured response, with stop reason \(stopReason)")
             )
+        }
+        if stopReason == "max_tokens", options.maximumResponseTokens == nil,
+            options[custom: AnthropicLanguageModel.self]?.extraBody?["max_tokens"] == nil
+        {
+            throw AnthropicError.reachedDefaultTokenLimit
         }
         return
     }
@@ -1604,11 +1632,15 @@ private func anthropicRefusalError(stopReason: String) -> LanguageModelSession.G
 
 enum AnthropicError: Error, CustomStringConvertible {
     case noAnswer(stopReason: String)
+    case reachedDefaultTokenLimit
 
     var description: String {
         switch self {
         case .noAnswer(let stopReason):
             return "No answer in response, which ended with stop reason \(stopReason)"
+        case .reachedDefaultTokenLimit:
+            return "The response reached the default limit of \(defaultMaxTokens) tokens. "
+                + "Set maximumResponseTokens in the generation options for a longer response"
         }
     }
 }
