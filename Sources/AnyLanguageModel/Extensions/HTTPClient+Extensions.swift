@@ -31,7 +31,12 @@
     ///
     /// `HTTPClient.shared` doesn't have this problem:
     /// its requests go through a client of the package's own
-    /// that has the same configuration, except that it follows no redirects.
+    /// that has the same configuration, except that it follows no redirects
+    /// and has no read timeout.
+    ///
+    /// A client's own read timeout applies to each pause, before and after the response starts,
+    /// and a request can't change it.
+    /// The shared client's is 90 seconds, which is shorter than some models take to answer.
     extension HTTPClient: HTTPTransport {
         public func send<Return>(
             request: HTTPRequest,
@@ -54,7 +59,7 @@
             let overflowed = multiplicationOverflowed || additionOverflowed
             // The deadline covers every request that a redirect adds.
             let deadline = NIODeadline.now() + .nanoseconds(overflowed ? .max : nanoseconds)
-            let client = self === HTTPClient.shared ? sharedClientWithoutRedirects : self
+            let client = self === HTTPClient.shared ? sharedModelClient : self
             var redirects = 0
             var reply = try await client.reply(to: request, body: body, at: url, deadline: deadline)
             while case .redirect(let target) = reply {
@@ -151,15 +156,22 @@
         }
     }
 
-    /// A client with the shared client's configuration, except that it follows no redirects.
+    /// The shared client's configuration, except that it follows no redirects and has no read timeout.
+    let sharedModelClientConfiguration: HTTPClient.Configuration = {
+        var configuration = HTTPClient.Configuration.singletonConfiguration
+        configuration.redirectConfiguration = .disallow
+        configuration.timeout.read = nil
+        return configuration
+    }()
+
+    /// The client that sends the requests of `HTTPClient.shared`.
     ///
     /// It's never shut down, as it lasts as long as the process,
     /// and it stays private, so that a caller can't shut it down either.
-    private let sharedClientWithoutRedirects: HTTPClient = {
-        var configuration = HTTPClient.Configuration.singletonConfiguration
-        configuration.redirectConfiguration = .disallow
-        return HTTPClient(eventLoopGroup: HTTPClient.defaultEventLoopGroup, configuration: configuration)
-    }()
+    private let sharedModelClient = HTTPClient(
+        eventLoopGroup: HTTPClient.defaultEventLoopGroup,
+        configuration: sharedModelClientConfiguration
+    )
 
     /// The client followed a redirect to another origin.
     private struct CrossOriginRedirect: Error, CustomStringConvertible {

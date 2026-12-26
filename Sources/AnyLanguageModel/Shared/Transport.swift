@@ -60,8 +60,9 @@ public protocol HTTPTransport: Sendable {
     ///     The transport decides when that time starts,
     ///     so a request that waits for a free slot before it's sent doesn't use up its deadline.
     ///     AsyncHTTPClient applies it only until the response starts, and waits 180 seconds without
-    ///     one. A URL session applies it to every pause in the response too, and without one waits
-    ///     as long as its own `timeoutIntervalForRequest`.
+    ///     one. An `HTTPClient` other than the shared one also applies its configuration's read
+    ///     timeout, if it has one, to every pause. A URL session applies it to every pause in the
+    ///     response too, and without one waits as long as its own `timeoutIntervalForRequest`.
     ///   - responseHandler: Reads the response, its body as it arrives.
     func send<Return>(
         request: HTTPRequest,
