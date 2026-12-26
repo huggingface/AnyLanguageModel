@@ -614,6 +614,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             let toolCallMessage = choice.message
             let reasoning = toolCallMessage.reasoningEntry(host: baseURL.host)
             if let toolCalls = toolCallMessage.toolCalls, !toolCalls.isEmpty {
+                if let error = unfinishedToolCallsError(finishReason: choice.finishReason) { throw error }
                 try session.recordToolRound(toolRounds, completed: entries)
                 if let reasoning {
                     entries.append(.reasoning(reasoning))
@@ -780,6 +781,9 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             lastResponse = resp
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
             if !toolCalls.isEmpty {
+                if resp.status == "incomplete" {
+                    throw toolCallsCutOffError(provider: "OpenAI", reason: resp.incompleteReason)
+                }
                 if let output = resp.output {
                     for msg in output {
                         inFlightMessages.append(OpenAIMessage(role: .raw(rawContent: msg), content: .text("")))
@@ -1063,9 +1067,12 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 )
                             var calls = OpenAIStreamedToolCalls()
                             var roundRefusal = ""
+                            var finishReason: String?
                             for try await chunk in events {
                                 state.usage.merge(chunk.usage?.reportedUsage)
-                                let delta = chunk.choices.first?.delta
+                                let choice = chunk.choices.first
+                                finishReason = choice?.finishReason ?? finishReason
+                                let delta = choice?.delta
                                 if let piece = delta?.content { state.text += piece }
                                 if let piece = delta?.refusal { roundRefusal += piece }
                                 roundReasoning.add(delta)
@@ -1084,6 +1091,12 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 throw providerRefusalError(provider: "OpenAI", message: roundRefusal)
                             }
                             toolCalls = try calls.toolCalls
+                            if !toolCalls.isEmpty,
+                                let error = unfinishedToolCallsError(finishReason: finishReason)
+                            {
+                                RequestUsageChannel.countBeforeThrowing(state.requests)
+                                throw error
+                            }
                         }
 
                         let reasoning = roundReasoning.entry
@@ -1597,6 +1610,11 @@ private enum Responses {
         let error: ResponseError?
         let outputText: String?
         let finishReason: String?
+        let status: String?
+        let incompleteDetails: ResponsesIncompleteDetails?
+
+        /// Why the response is incomplete, for an error.
+        var incompleteReason: String { incompleteDetails?.reason ?? "unknown reason" }
 
         private enum CodingKeys: String, CodingKey {
             case id
@@ -1605,6 +1623,8 @@ private enum Responses {
             case outputText = "output_text"
             case finishReason = "finish_reason"
             case error = "error"
+            case status
+            case incompleteDetails = "incomplete_details"
         }
     }
 
@@ -2326,7 +2346,7 @@ private func resolveToolCalls(
     transcriptCalls.reserveCapacity(toolCalls.count)
     for call in toolCalls {
         guard let function = call.function else { continue }
-        let args = try toGeneratedContent(function.arguments)
+        let args = try toolArguments(json: function.arguments, toolName: function.name)
         let callID = call.id ?? UUID().uuidString
         transcriptCalls.append(
             Transcript.ToolCall(
@@ -2393,9 +2413,10 @@ private func convertToolToOpenAIFormat(_ tool: any Tool) -> OpenAITool {
     return OpenAITool(type: "function", function: fn)
 }
 
-private func toGeneratedContent(_ jsonString: String?) throws -> GeneratedContent {
-    guard let jsonString, !jsonString.isEmpty else { return GeneratedContent(properties: [:]) }
-    return try GeneratedContent(json: jsonString)
+/// The error for a Chat Completions reply with tool calls, if its finish reason says it was cut off.
+private func unfinishedToolCallsError(finishReason: String?) -> (any Error)? {
+    guard let finishReason, ["length", "content_filter"].contains(finishReason) else { return nil }
+    return toolCallsCutOffError(provider: "OpenAI", reason: finishReason)
 }
 
 private func extractTextFromOutput(_ output: [JSONValue]?) -> String? {

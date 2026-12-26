@@ -802,6 +802,9 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
             lastResponse = resp
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
             if !toolCalls.isEmpty {
+                if resp.status == "incomplete" {
+                    throw toolCallsCutOffError(provider: "Open Responses", reason: resp.incompleteReason)
+                }
                 if let output = resp.output {
                     for item in output {
                         inFlightMessages.append(
@@ -1035,6 +1038,11 @@ private enum OpenResponsesAPI {
         let usage: ResponsesUsage?
         let outputText: String?
         let error: OpenResponsesError?
+        let status: String?
+        let incompleteDetails: ResponsesIncompleteDetails?
+
+        /// Why the response is incomplete, for an error.
+        var incompleteReason: String { incompleteDetails?.reason ?? "unknown reason" }
 
         private enum CodingKeys: String, CodingKey {
             case id
@@ -1042,6 +1050,8 @@ private enum OpenResponsesAPI {
             case usage
             case outputText = "output_text"
             case error
+            case status
+            case incompleteDetails = "incomplete_details"
         }
     }
 
@@ -1412,7 +1422,7 @@ private func resolveToolCalls(
 ) async throws -> (calls: Transcript.ToolCalls, outcome: OpenResponsesToolResolutionOutcome) {
     var transcriptCalls: [Transcript.ToolCall] = []
     for c in toolCalls {
-        let args = (c.arguments.flatMap { try? GeneratedContent(json: $0) } ?? GeneratedContent(properties: [:]))
+        let args = try toolArguments(json: c.arguments, toolName: c.name)
         transcriptCalls.append(Transcript.ToolCall(id: c.id, toolName: c.name, arguments: args))
     }
     let callsEntry = Transcript.ToolCalls(transcriptCalls, providerMetadata: providerMetadata)

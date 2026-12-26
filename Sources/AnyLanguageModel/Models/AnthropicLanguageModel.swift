@@ -560,6 +560,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                 return nil
             }
             if !toolUses.isEmpty {
+                if let error = unfinishedToolUsesError(stopReason: message.stopReason) { throw error }
                 try session.recordToolRound(toolRounds, completed: completedEntries)
                 try await session.profileDidProduceEntries(
                     reasoningEntries,
@@ -841,6 +842,10 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                         // Only a round with a client tool call sends its server-tool blocks back,
                         // so without one, a cut-off server-tool input doesn't fail the round.
                         let hasToolUse = blocks.values.contains { $0.start.type == "tool_use" }
+                        if hasToolUse, let error = unfinishedToolUsesError(stopReason: stopReason) {
+                            RequestUsageChannel.countBeforeThrowing(state.requests)
+                            throw error
+                        }
                         let content = try blocks.sorted { $0.key < $1.key }.compactMap { _, block in
                             hasToolUse || block.start.raw == nil ? try block.content() : nil
                         }
@@ -1554,10 +1559,7 @@ private func requireAnswer(in roundText: String, stopReason: String?) throws {
     case "end_turn", "stop_sequence":
         return
     case "refusal":
-        throw LanguageModelSession.GenerationError.refusal(
-            .init(transcriptEntries: []),
-            .init(debugDescription: "Anthropic model refused to respond, with stop reason \(stopReason)")
-        )
+        throw anthropicRefusalError(stopReason: stopReason)
     case "model_context_window_exceeded":
         throw LanguageModelSession.GenerationError.exceededContextWindowSize(
             .init(debugDescription: "No answer in response, which ended with stop reason \(stopReason)")
@@ -1565,6 +1567,26 @@ private func requireAnswer(in roundText: String, stopReason: String?) throws {
     default:
         throw AnthropicError.noAnswer(stopReason: stopReason)
     }
+}
+
+/// The error for a round with client tool calls, if its stop reason says it was cut off.
+private func unfinishedToolUsesError(stopReason: String?) -> (any Error)? {
+    guard let stopReason else { return nil }
+    switch stopReason {
+    case "max_tokens", "model_context_window_exceeded":
+        return toolCallsCutOffError(provider: "Anthropic", reason: stopReason)
+    case "refusal":
+        return anthropicRefusalError(stopReason: stopReason)
+    default:
+        return nil
+    }
+}
+
+private func anthropicRefusalError(stopReason: String) -> LanguageModelSession.GenerationError {
+    .refusal(
+        .init(transcriptEntries: []),
+        .init(debugDescription: "Anthropic model refused to respond, with stop reason \(stopReason)")
+    )
 }
 
 enum AnthropicError: Error, CustomStringConvertible {
