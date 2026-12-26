@@ -72,6 +72,16 @@ import Testing
             #expect(generatedCount.withLock { $0 } == 1)
         }
 
+        @Test("A chat model's turn token ends a response")
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func turnTokensEndResponse() {
+            let phi3 = ["<|endoftext|>": 1, "<|end|>": 2]
+            #expect(CoreMLLanguageModel.endTokens(eosTokenId: 1) { phi3[$0] } == [1, 2])
+            let gptOSS = ["<|return|>": 1, "<|end|>": 2]
+            #expect(CoreMLLanguageModel.endTokens(eosTokenId: 1) { gptOSS[$0] } == [1])
+            #expect(CoreMLLanguageModel.endTokens(eosTokenId: nil) { _ in nil } == [])
+        }
+
         @Test("The prompt and the response stay within the context", arguments: [100, Int.max])
         @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
         func limitsStayWithinContext(maxNewTokens: Int) throws {
