@@ -766,13 +766,16 @@ private func resolveFunctionCalls(
     transcriptCalls.reserveCapacity(functionCalls.count)
     for call in functionCalls {
         let args = GeneratedContent(.object(call.args ?? [:]))
-        let callID = UUID().uuidString
+        let callID = call.id.flatMap { $0.isEmpty ? nil : $0 }
+        var metadata: [String: String] = [:]
+        metadata[functionCallIDMetadataKey] = callID
+        metadata[thoughtSignatureMetadataKey] = call.thoughtSignature
         transcriptCalls.append(
             Transcript.ToolCall(
-                id: callID,
+                id: callID ?? UUID().uuidString,
                 toolName: call.name,
                 arguments: args,
-                providerMetadata: call.thoughtSignature.map { [thoughtSignatureMetadataKey: $0] }
+                providerMetadata: metadata.isEmpty ? nil : metadata
             )
         )
     }
@@ -833,7 +836,8 @@ private func requireAnswer(in parts: [GeminiPart], finishReason: String?) throws
 }
 
 private func toGeminiFunctionResponse(
-    _ toolOutput: Transcript.ToolOutput
+    _ toolOutput: Transcript.ToolOutput,
+    id: String?
 ) throws -> GeminiFunctionResponse {
     var resultValues: [String] = []
     var structuredValue: JSONValue?
@@ -888,6 +892,7 @@ private func toGeminiFunctionResponse(
         response["result"] = .string(resultValues.joined(separator: "\n"))
     }
     return GeminiFunctionResponse(
+        id: id,
         name: toolOutput.toolName,
         response: response,
         parts: parts.isEmpty ? nil : parts
@@ -935,6 +940,7 @@ extension Transcript {
     fileprivate func toGeminiContent() throws -> [GeminiContent] {
         var messages = [GeminiContent]()
         var pendingFunctionResponses = [GeminiPart]()
+        var pendingCallIDs = [String: String]()
 
         func flushFunctionResponses() {
             guard !pendingFunctionResponses.isEmpty else { return }
@@ -972,8 +978,11 @@ extension Transcript {
                 // Add model's response with function calls
                 let functionCallParts: [GeminiPart] = toolCalls.map { call in
                     let args = call.arguments.jsonValue.objectValue ?? [:]
+                    let id = call.providerMetadata?[functionCallIDMetadataKey]
+                    pendingCallIDs[call.id] = id
                     return .functionCall(
                         GeminiFunctionCall(
+                            id: id,
                             name: call.toolName,
                             args: args,
                             thoughtSignature: call.providerMetadata?[thoughtSignatureMetadataKey]
@@ -990,7 +999,8 @@ extension Transcript {
             case .toolOutput(let toolOutput):
                 // Coalesce consecutive function responses into one user message (Gemini requires
                 // one turn carrying a functionResponse part for each parallel functionCall).
-                let functionResponse = try toGeminiFunctionResponse(toolOutput)
+                let id = pendingCallIDs.removeValue(forKey: toolOutput.id)
+                let functionResponse = try toGeminiFunctionResponse(toolOutput, id: id)
                 pendingFunctionResponses.append(.functionResponse(functionResponse))
             }
         }
@@ -1387,7 +1397,11 @@ private func convertSegmentsToGeminiParts(_ segments: [Transcript.Segment]) -> [
 /// Key under which a thought signature is kept in ``Transcript/ToolCall/providerMetadata``.
 private let thoughtSignatureMetadataKey = "thoughtSignature"
 
+/// Only IDs supplied by Gemini go back on the wire. A locally generated ID stays in the transcript.
+private let functionCallIDMetadataKey = "gemini.functionCallID"
+
 private struct GeminiFunctionCall: Codable, Sendable {
+    let id: String?
     let name: String
     let args: [String: JSONValue]?
 
@@ -1397,19 +1411,22 @@ private struct GeminiFunctionCall: Codable, Sendable {
     /// part, so ``GeminiPart`` is what reads and writes it.
     var thoughtSignature: String?
 
-    init(name: String, args: [String: JSONValue]?, thoughtSignature: String? = nil) {
+    init(id: String?, name: String, args: [String: JSONValue]?, thoughtSignature: String? = nil) {
+        self.id = id
         self.name = name
         self.args = args
         self.thoughtSignature = thoughtSignature
     }
 
     enum CodingKeys: String, CodingKey {
+        case id
         case name
         case args
     }
 }
 
 private struct GeminiFunctionResponse: Codable, Sendable {
+    let id: String?
     let name: String
     let response: [String: JSONValue]
     let parts: [GeminiPart]?
