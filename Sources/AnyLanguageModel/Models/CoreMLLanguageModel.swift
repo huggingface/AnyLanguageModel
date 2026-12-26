@@ -452,9 +452,6 @@
             options: GenerationOptions,
             includeSchemaInPrompt: Bool
         ) async throws -> (String, LanguageModelSession.Usage) {
-            let maxTokens = options.maximumResponseTokens ?? 512
-            var generationConfig = toStructuredGenerationConfig(options)
-
             let promptTokens = try structuredPromptTokens(
                 requestContext: requestContext,
                 tools: options.toolsOffered(from: requestContext.tools),
@@ -463,9 +460,10 @@
                 includeSchemaInPrompt: includeSchemaInPrompt
             )
 
-            generationConfig.maxLength = generationConfig.maxNewTokens + promptTokens.count
-            generationConfig.eosTokenId = tokenizer.eosTokenId
-            generationConfig.bosTokenId = tokenizer.bosTokenId
+            let generationConfig = try limited(
+                toStructuredGenerationConfig(options),
+                promptTokenCount: promptTokens.count
+            )
 
             await model.resetState()
 
@@ -479,7 +477,7 @@
                 config: generationConfig,
                 tokens: promptTokens,
                 initialLogits: initialLogits,
-                maximumTokens: maxTokens,
+                maximumTokens: generationConfig.maxNewTokens,
                 endTokens: endTokens
             )
             var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema, tokenCache: tokenCache)
@@ -576,6 +574,8 @@
             mutating func decode(_ token: Int) async throws {
                 tokens.append(token)
                 remainingTokens -= 1
+                // The last token can fill the context, which leaves no room to predict another.
+                guard remainingTokens > 0 else { return }
                 let tokenTensor = MLTensor(tokens.map(Int32.init)).expandingShape(at: 0)
                 currentLogits = await model.predictNextTokenScores(tokenTensor, config: config)
             }
