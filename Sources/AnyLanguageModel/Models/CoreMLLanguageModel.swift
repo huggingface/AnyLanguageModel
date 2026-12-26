@@ -27,6 +27,8 @@
         private let model: Models.LanguageModel
         private let tokenizer: any Tokenizer
         private let tokenCache: StructuredGenerationTokenCache
+        /// Lets one request at a time use the model, which can keep its state between tokens.
+        private let generationSerializer = ProfileActionSerializer()
         private let chatTemplateHandler: (@Sendable (Instructions?, Prompt) -> [Message])?
         private let toolsHandler: (@Sendable ([any Tool]) -> [ToolSpec])?
 
@@ -148,14 +150,7 @@
             // Convert AnyLanguageModel GenerationOptions to swift-transformers GenerationConfig
             let generationConfig = try limited(toGenerationConfig(options), promptTokenCount: tokens.count)
 
-            // Reset model state for new generation
-            await model.resetState()
-
-            let outputTokens = await model.generate(
-                config: generationConfig,
-                tokens: tokens,
-                model: model.callAsFunction
-            )
+            let outputTokens = try await generateTokens(after: tokens, config: generationConfig)
 
             // Strip the prompt at the token level to avoid issues with
             // normalization or whitespace differences in decoded strings
@@ -254,13 +249,13 @@
                             promptTokenCount: tokens.count
                         )
 
-                        await model.resetState()
+                        let tokenStream = Locked(LocalGenerationTokenStream(promptTokenCount: tokens.count))
 
-                        var tokenStream = LocalGenerationTokenStream(promptTokenCount: tokens.count)
-
-                        func yieldTokens(_ tokenIDs: [Int]) {
-                            guard let update = tokenStream.update(tokenIDs, decode: { tokenizer.decode(tokens: $0) })
-                            else { return }
+                        @Sendable func yieldTokens(_ tokenIDs: [Int]) {
+                            let update = tokenStream.withLock { stream in
+                                stream.update(tokenIDs, decode: { tokenizer.decode(tokens: $0) })
+                            }
+                            guard let update else { return }
                             continuation.yield(
                                 .init(
                                     content: (update.text as! Content).asPartiallyGenerated(),
@@ -270,11 +265,10 @@
                             )
                         }
 
-                        let outputTokens = await model.generate(
+                        let outputTokens = try await generateTokens(
+                            after: tokens,
                             config: generationConfig,
-                            tokens: tokens,
-                            model: model.callAsFunction,
-                            callback: yieldTokens
+                            onTokens: yieldTokens
                         )
                         // EOS or a zero-token generation may finish without a callback.
                         yieldTokens(outputTokens)
@@ -417,6 +411,57 @@
             return config
         }
 
+        /// Generates text tokens after `prompt`, once no other request uses the model.
+        private func generateTokens(
+            after prompt: [Int],
+            config: GenerationConfig,
+            onTokens: @escaping @Sendable ([Int]) -> Void = { _ in }
+        ) async throws -> [Int] {
+            let endTokens = Set([tokenizer.eosTokenId].compactMap { $0 })
+            return try await generationSerializer.run {
+                await model.resetState()
+                return try await Self.generateTokens(
+                    after: prompt,
+                    config: config,
+                    endTokens: endTokens,
+                    using: model,
+                    model: model.callAsFunction,
+                    onTokens: onTokens
+                )
+            }
+        }
+
+        /// Generates one token at a time, up to the config's `maxNewTokens` or an end token.
+        ///
+        /// swift-transformers doesn't check for cancellation while it generates,
+        /// and it stops at one end token only.
+        ///
+        /// - Returns: The prompt and the generated tokens, without the end token.
+        /// - Throws: `CancellationError` if the task is cancelled between tokens.
+        static func generateTokens(
+            after prompt: [Int],
+            config: GenerationConfig,
+            endTokens: Set<Int>,
+            using generation: some Generation,
+            model: NextTokenModel,
+            onTokens: ([Int]) -> Void = { _ in }
+        ) async throws -> [Int] {
+            var tokens = prompt
+            var config = config
+            let maxNewTokens = config.maxNewTokens
+            config.maxNewTokens = 1
+            config.eosTokenId = nil
+            for _ in 0 ..< max(0, maxNewTokens) {
+                try Task.checkCancellation()
+                config.maxLength = tokens.count + 1
+                let output = await generation.generate(config: config, tokens: tokens, model: model)
+                guard let token = output.last, !endTokens.contains(token) else { break }
+                tokens = output
+                onTokens(tokens)
+            }
+            return tokens
+        }
+
         private func toStructuredGenerationConfig(_ options: GenerationOptions) -> GenerationConfig {
             var config = GenerationConfig(maxNewTokens: options.maximumResponseTokens ?? 512)
 
@@ -465,30 +510,32 @@
                 promptTokenCount: promptTokens.count
             )
 
-            await model.resetState()
+            return try await generationSerializer.run {
+                await model.resetState()
 
-            let tokenTensor = MLTensor(promptTokens.map(Int32.init)).expandingShape(at: 0)
-            let initialLogits = await model.predictNextTokenScores(tokenTensor, config: generationConfig)
-            let endTokens: Set<Int> = []
+                let tokenTensor = MLTensor(promptTokens.map(Int32.init)).expandingShape(at: 0)
+                let initialLogits = await model.predictNextTokenScores(tokenTensor, config: generationConfig)
+                let endTokens: Set<Int> = []
 
-            let backend = try CoreMLTokenBackend(
-                model: model,
-                tokenizer: tokenizer,
-                config: generationConfig,
-                tokens: promptTokens,
-                initialLogits: initialLogits,
-                maximumTokens: generationConfig.maxNewTokens,
-                endTokens: endTokens
-            )
-            var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema, tokenCache: tokenCache)
-            let json = try await generator.generate()
-            return (
-                json,
-                LocalGenerationUsage(
-                    promptTokenCount: promptTokens.count,
-                    generatedTokenCount: generator.generatedTokenCount
-                ).value
-            )
+                let backend = try CoreMLTokenBackend(
+                    model: model,
+                    tokenizer: tokenizer,
+                    config: generationConfig,
+                    tokens: promptTokens,
+                    initialLogits: initialLogits,
+                    maximumTokens: generationConfig.maxNewTokens,
+                    endTokens: endTokens
+                )
+                var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema, tokenCache: tokenCache)
+                let json = try await generator.generate()
+                return (
+                    json,
+                    LocalGenerationUsage(
+                        promptTokenCount: promptTokens.count,
+                        generatedTokenCount: generator.generatedTokenCount
+                    ).value
+                )
+            }
         }
 
         private func structuredPromptTokens(
@@ -572,6 +619,7 @@
             }
 
             mutating func decode(_ token: Int) async throws {
+                try Task.checkCancellation()
                 tokens.append(token)
                 remainingTokens -= 1
                 // The last token can fill the context, which leaves no room to predict another.

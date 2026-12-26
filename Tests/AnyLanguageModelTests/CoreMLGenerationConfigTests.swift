@@ -13,42 +13,63 @@ import Testing
         @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
         private struct ScriptedGeneration: Generation {}
 
-        /// Runs swift-transformers' generation loop with a model that writes `output`, then token 0.
+        /// Runs swift-transformers' generation with a model that writes `output`, then token 0.
         @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
-        private func generate(_ output: [Int], after prompt: [Int], config: GenerationConfig) async -> [Int] {
-            let tokens = await ScriptedGeneration().generate(config: config, tokens: prompt) { tokens, _ in
-                let position = tokens.shape[1] - prompt.count
-                var scores = [Float](repeating: 0, count: 8)
-                scores[position < output.count ? output[position] : 0] = 1
-                return MLTensor(shape: [1, 1, 8], scalars: scores)
-            }
-            return Array(tokens.dropFirst(prompt.count))
-        }
-
-        @Test("A prompt of more than 20 tokens gets a response that stops at the end token")
-        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
-        func longPromptGetsResponse() async throws {
-            let prompt = [Int](repeating: 7, count: 30)
-            var config = GenerationConfig(maxNewTokens: 100)
-            config.eosTokenId = 0
-            config = try CoreMLLanguageModel.limited(
-                config,
+        private func generate(
+            _ output: [Int],
+            after prompt: [Int],
+            maxNewTokens: Int = 100,
+            endTokens: Set<Int> = [0],
+            onTokens: ([Int]) -> Void = { _ in }
+        ) async throws -> [Int] {
+            let config = try CoreMLLanguageModel.limited(
+                GenerationConfig(maxNewTokens: maxNewTokens),
                 promptTokenCount: prompt.count,
                 maxContextLength: 128
             )
-            #expect(await generate([1, 2, 3], after: prompt, config: config) == [1, 2, 3])
+            let tokens = try await CoreMLLanguageModel.generateTokens(
+                after: prompt,
+                config: config,
+                endTokens: endTokens,
+                using: ScriptedGeneration(),
+                model: { tokens, _ in
+                    let position = tokens.shape[1] - prompt.count
+                    var scores = [Float](repeating: 0, count: 8)
+                    scores[position < output.count ? output[position] : 0] = 1
+                    return MLTensor(shape: [1, 1, 8], scalars: scores)
+                },
+                onTokens: onTokens
+            )
+            return Array(tokens.dropFirst(prompt.count))
+        }
+
+        private let longPrompt = [Int](repeating: 7, count: 30)
+
+        @Test("A prompt of more than 20 tokens gets a response that stops at an end token", arguments: [0, 4])
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func longPromptGetsResponse(endToken: Int) async throws {
+            let response = try await generate([1, 2, 3, endToken, 5], after: longPrompt, endTokens: [0, 4])
+            #expect(response == [1, 2, 3])
         }
 
         @Test("The response stops at the token limit")
         @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
         func responseStopsAtTokenLimit() async throws {
-            let prompt = [Int](repeating: 7, count: 30)
-            let config = try CoreMLLanguageModel.limited(
-                GenerationConfig(maxNewTokens: 2),
-                promptTokenCount: prompt.count,
-                maxContextLength: 128
-            )
-            #expect(await generate([1, 2, 3], after: prompt, config: config) == [1, 2])
+            #expect(try await generate([1, 2, 3], after: longPrompt, maxNewTokens: 2) == [1, 2])
+        }
+
+        @Test("A cancelled response stops before the next token")
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func cancellationStopsGeneration() async throws {
+            let generatedCount = Locked(0)
+            let task = Task {
+                try await generate([1, 2, 3], after: longPrompt) { _ in
+                    generatedCount.withLock { $0 += 1 }
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+            await #expect(throws: CancellationError.self) { try await task.value }
+            #expect(generatedCount.withLock { $0 } == 1)
         }
 
         @Test("The prompt and the response stay within the context", arguments: [100, Int.max])
