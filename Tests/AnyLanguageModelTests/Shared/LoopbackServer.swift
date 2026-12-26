@@ -7,13 +7,24 @@ import Foundation
 #endif
 
 /// A server on the loopback interface that answers every connection the same way, and then says
-/// nothing more: for what a client does while a provider is slow or stops partway.
+/// nothing more: for what a client does while a provider is slow, stops partway,
+/// or redirects a request.
 final class LoopbackServer: @unchecked Sendable {
     enum Answer {
         /// Nothing at all: the response never starts.
         case silence
         /// A response's head, and this much of its body, out of a longer one.
         case partial(contentLength: Int, body: String)
+        /// A redirect to `location` for the first request, and `{}` for each one after it.
+        case redirect(status: Int, location: String)
+    }
+
+    /// A request as the server read it, with its header names in lowercase.
+    struct Request: Sendable {
+        var method: String
+        var path: String
+        var headerFields: [String: String]
+        var body: String
     }
 
     let port: UInt16
@@ -21,22 +32,14 @@ final class LoopbackServer: @unchecked Sendable {
     private let answer: Answer
     private let lock = NSLock()
     private var connections: [Int32] = []
+    private var received: [Request] = []
+    private var isStopped = false
 
     init(_ answer: Answer) throws {
         self.answer = answer
-        #if canImport(Glibc)
-            let fd = Glibc.socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
-        #else
-            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        #endif
+        let fd = Self.makeSocket()
         socket = fd
-        var address = sockaddr_in()
-        #if canImport(Darwin)
-            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        #endif
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        address.sin_port = 0
+        var address = Self.address(port: 0)
         var bound = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -52,28 +55,127 @@ final class LoopbackServer: @unchecked Sendable {
         thread.start()
     }
 
+    private static func makeSocket() -> Int32 {
+        #if canImport(Glibc)
+            Glibc.socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+        #else
+            Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        #endif
+    }
+
+    private static func address(port: UInt16) -> sockaddr_in {
+        var address = sockaddr_in()
+        #if canImport(Darwin)
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        address.sin_port = port.bigEndian
+        return address
+    }
+
     var url: URL { URL(string: "http://127.0.0.1:\(port)/")! }
 
+    /// The requests read so far, in order.
+    var requests: [Request] { lock.withLock { received } }
+
     private func serve() {
+        // Only this thread closes the sockets: once one is closed, another server can get its number.
+        defer {
+            for connection in connections { close(connection) }
+            close(socket)
+        }
         while true {
             let connection = accept(socket, nil, nil)
             guard connection >= 0 else { return }
-            lock.withLock { connections.append(connection) }
-            // Reads the request, as far as it comes in one read.
-            var buffer = [UInt8](repeating: 0, count: 65536)
-            _ = read(connection, &buffer, buffer.count)
-            if case .partial(let contentLength, let body) = answer {
-                let head =
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(contentLength)\r\n\r\n"
-                let bytes = Array((head + body).utf8)
-                _ = bytes.withUnsafeBytes { write(connection, $0.baseAddress, $0.count) }
+            let isStopped = lock.withLock {
+                connections.append(connection)
+                return self.isStopped
+            }
+            guard !isStopped else { return }
+            let request = readRequest(from: connection)
+            let isFirst = lock.withLock {
+                if let request { received.append(request) }
+                return received.count <= 1
+            }
+            switch answer {
+            case .silence:
+                break
+            case .partial(let contentLength, let body):
+                respond(on: connection, "200 OK", contentLength: contentLength, body: body)
+            case .redirect(let status, let location) where isFirst:
+                // Each request is read from a connection of its own.
+                let fields = "Location: \(location)\r\nConnection: close\r\n"
+                respond(on: connection, "\(status) Redirect", fields: fields, contentLength: 0, body: "")
+            case .redirect:
+                respond(on: connection, "200 OK", contentLength: 2, body: "{}")
             }
         }
     }
 
+    private func respond(
+        on connection: Int32,
+        _ status: String,
+        fields: String = "",
+        contentLength: Int,
+        body: String
+    ) {
+        let head =
+            "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\n\(fields)Content-Length: \(contentLength)\r\n\r\n"
+        let bytes = Array((head + body).utf8)
+        _ = bytes.withUnsafeBytes { write(connection, $0.baseAddress, $0.count) }
+    }
+
+    /// Reads a request's head, and as much body as its `Content-Length` says,
+    /// or returns `nil` when the connection ends before the head does.
+    private func readRequest(from connection: Int32) -> Request? {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        func readMore() -> Bool {
+            let count = read(connection, &buffer, buffer.count)
+            guard count > 0 else { return false }
+            data.append(contentsOf: buffer[..<count])
+            return true
+        }
+
+        let separator = Data("\r\n\r\n".utf8)
+        while data.range(of: separator) == nil {
+            guard readMore() else { return nil }
+        }
+        guard let end = data.range(of: separator) else { return nil }
+        let lines = String(decoding: data[..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
+        let requestLine = lines[0].split(separator: " ")
+        guard requestLine.count >= 2 else { return nil }
+        var headerFields: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            headerFields[line[..<colon].lowercased()] =
+                line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        let length = headerFields["content-length"].flatMap(Int.init) ?? 0
+        while data.count - end.upperBound < length, readMore() {}
+        return Request(
+            method: String(requestLine[0]),
+            path: String(requestLine[1]),
+            headerFields: headerFields,
+            body: String(decoding: data[end.upperBound...], as: UTF8.self)
+        )
+    }
+
     func stop() {
-        shutdown(socket, Int32(SHUT_RDWR))
-        close(socket)
-        for connection in lock.withLock({ connections }) { close(connection) }
+        lock.withLock {
+            isStopped = true
+            // Ends a read that the server's thread waits in, without a signal if it writes instead.
+            for connection in connections { shutdown(connection, Int32(SHUT_RD)) }
+        }
+        // Ends an `accept` that it waits in.
+        let connection = Self.makeSocket()
+        var address = Self.address(port: port)
+        _ = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(connection, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        close(connection)
     }
 }
