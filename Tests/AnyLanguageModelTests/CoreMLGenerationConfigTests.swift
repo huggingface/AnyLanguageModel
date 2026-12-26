@@ -104,6 +104,8 @@ import Testing
                 )
                 #expect(tokens.count == 31)
                 #expect(!tokens.contains(0))
+                // A Float16 sum stops growing early, and then no later token can be sampled.
+                #expect(tokens.contains { $0 > 15_000 })
             }
         #endif
 

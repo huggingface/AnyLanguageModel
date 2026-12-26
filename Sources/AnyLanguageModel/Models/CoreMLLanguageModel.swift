@@ -458,7 +458,11 @@
             for _ in 0 ..< max(0, maxNewTokens) {
                 try Task.checkCancellation()
                 config.maxLength = tokens.count + 1
-                let output = await generation.generate(config: config, tokens: tokens, model: model)
+                let output = await generation.generate(config: config, tokens: tokens) { tokens, config in
+                    // A Float16 sum of many small probabilities stops growing,
+                    // so swift-transformers could never sample the tokens after that point.
+                    await model(tokens, config).cast(to: Float.self)
+                }
                 guard let token = output.last, !endTokens.contains(token) else { break }
                 tokens = output
                 onTokens(tokens)
