@@ -136,10 +136,11 @@
     /// One token for each UTF-8 byte.
     private struct ScriptedTokenizer: MLXLMCommon.Tokenizer {
         static let endOfTurn = 256
+        static let endOfTurnText = "<end>"
         static let vocabularySize = 258
 
         var bosToken: String? { nil }
-        var eosToken: String? { nil }
+        var eosToken: String? { Self.endOfTurnText }
         var unknownToken: String? { nil }
         var eosTokenId: Int? { Self.endOfTurn }
 
@@ -147,7 +148,8 @@
         func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { scriptedText(tokenIds) }
 
         func convertTokenToId(_ token: String) -> Int? {
-            token.utf8.count == 1 ? token.utf8.first.map(Int.init) : nil
+            if token == Self.endOfTurnText { return Self.endOfTurn }
+            return token.utf8.count == 1 ? token.utf8.first.map(Int.init) : nil
         }
 
         func convertIdToToken(_ id: Int) -> String? {
