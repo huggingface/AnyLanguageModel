@@ -321,9 +321,12 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
             usage.add(response.usageMetadata?.reportedUsage)
 
-            if let error = response.blockedPromptError { throw error }
-            guard let firstCandidate = response.candidates.first else {
-                throw GeminiError.noCandidate
+            guard response.blockReason == nil, let firstCandidate = response.candidates.first else {
+                throw noCandidateError(
+                    blockReason: response.blockReason,
+                    partialText: earlierText,
+                    completed: entries
+                )
             }
 
             let parts = partsWithoutThoughts(firstCandidate.content?.parts)
@@ -536,9 +539,13 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             hasCandidate = hasCandidate || !chunk.candidates.isEmpty
                             finishReason = chunk.candidates.first?.finishReason ?? finishReason
                             state.usage.merge(chunk.usageMetadata?.reportedUsage)
-                            if let error = chunk.blockedPromptError {
+                            if let blockReason = chunk.blockReason {
                                 RequestUsageChannel.countBeforeThrowing(state.requests)
-                                throw error
+                                throw noCandidateError(
+                                    blockReason: blockReason,
+                                    partialText: state.responseText,
+                                    completed: state.entries
+                                )
                             }
                             var yieldedText = false
                             for part in partsWithoutThoughts(chunk.candidates.first?.content?.parts) {
@@ -564,7 +571,11 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         }
                         guard hasCandidate else {
                             RequestUsageChannel.countBeforeThrowing(state.requests)
-                            throw GeminiError.noCandidate
+                            throw noCandidateError(
+                                blockReason: nil,
+                                partialText: state.responseText,
+                                completed: state.entries
+                            )
                         }
                         if let error = incompleteResponse(
                             generating: type,
@@ -1466,11 +1477,8 @@ private struct GeminiGenerateContentResponse: Codable, Sendable {
     let promptFeedback: GeminiPromptFeedback?
     let usageMetadata: GeminiUsageMetadata?
 
-    /// The error for a prompt that Gemini blocked, in which case there are no candidates.
-    var blockedPromptError: LanguageModelSession.GenerationError? {
-        guard let reason = promptFeedback?.blockReason else { return nil }
-        return .guardrailViolation(.init(debugDescription: "Gemini blocked the prompt with block reason \(reason)"))
-    }
+    /// Why Gemini blocked the prompt, in which case there are no candidates.
+    var blockReason: String? { promptFeedback?.blockReason }
 
     enum CodingKeys: String, CodingKey {
         case decodedCandidates = "candidates"
@@ -1527,6 +1535,29 @@ private struct GeminiUsageMetadata: Codable, Sendable {
         case totalTokenCount
         case thoughtsTokenCount
     }
+}
+
+/// The error for a reply without a candidate, because Gemini blocked the prompt or for an unknown reason.
+///
+/// If tools ran before, the error has their rounds in `completed`,
+/// so that a retry doesn't run the tools again.
+private func noCandidateError(
+    blockReason: String?,
+    partialText: String,
+    completed: [Transcript.Entry]
+) -> any Error {
+    let blocked = blockReason.map { "Gemini blocked the prompt with block reason \($0)" }
+    guard completed.isEmpty else {
+        return LanguageModelSession.IncompleteResponse(
+            provider: "Gemini",
+            reason: blocked ?? GeminiError.noCandidate.description,
+            partialText: partialText,
+            transcriptEntries: ArraySlice(completed),
+            defaultTokenLimit: nil
+        )
+    }
+    guard let blocked else { return GeminiError.noCandidate }
+    return LanguageModelSession.GenerationError.guardrailViolation(.init(debugDescription: blocked))
 }
 
 enum GeminiError: Error, CustomStringConvertible {

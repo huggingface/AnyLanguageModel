@@ -490,6 +490,29 @@ struct GeminiResponseDecodingTests {
         #expect(session.usage.input.totalTokenCount == 5)
     }
 
+    /// The tool ran, so the error must have its round, or a retry can run it again.
+    @Test(arguments: [false, true], ["SAFETY", nil])
+    func aFailureAfterAToolRoundKeepsTheRound(streaming: Bool, blockReason: String?) async throws {
+        let call: [String: Any] = ["functionCall": ["name": "getWeather", "args": ["city": "Paris"]]]
+        var failure: [String: Any] = ["usageMetadata": ["promptTokenCount": 5, "totalTokenCount": 5]]
+        if let blockReason { failure["promptFeedback"] = ["blockReason": blockReason] }
+        let transport = FakeTransport(replies: [
+            try Self.reply([Self.payload(parts: [["text": "Checking. "], call])], streaming: streaming),
+            try Self.reply([failure], streaming: streaming),
+        ])
+        let tool = spy(on: WeatherTool())
+        let session = LanguageModelSession(model: Self.model(transport), tools: [tool])
+
+        let error = try await #require(throws: LanguageModelSession.IncompleteResponse.self) {
+            try await Self.answer(from: session, streaming: streaming)
+        }
+        #expect(await tool.calls.count == 1)
+        #expect(error.reason.contains(blockReason ?? "No candidate"))
+        #expect(error.partialText == "Checking. ")
+        #expect(error.transcriptEntries.count == 2)
+        #expect(session.usage.input.totalTokenCount == 5)
+    }
+
     /// Feedback without a block reason, such as safety ratings, doesn't stop the answer.
     @Test(arguments: [false, true])
     func acceptsPromptFeedbackWithoutABlockReason(streaming: Bool) async throws {
