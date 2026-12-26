@@ -143,10 +143,18 @@ public final class LanguageModelSession: @unchecked Sendable {
     /// Set this property to intercept tool calls, provide custom output,
     /// or stop after tool calls are generated.
     ///
+    /// If you set it during a response,
+    /// a round of tool calls that has started keeps the delegate that it started with.
+    ///
     /// - Note: This property is exclusive to AnyLanguageModel
     ///   and using it means your code is no longer drop-in compatible
     ///   with the Foundation Models framework.
-    @ObservationIgnored public var toolExecutionDelegate: (any ToolExecutionDelegate)?
+    public var toolExecutionDelegate: (any ToolExecutionDelegate)? {
+        get { currentToolExecutionDelegate.withLock { $0 } }
+        set { currentToolExecutionDelegate.withLock { $0 = newValue } }
+    }
+
+    private let currentToolExecutionDelegate = Locked<(any ToolExecutionDelegate)?>(nil)
 
     /// The transcript, instructions, and tools for one model request.
     ///

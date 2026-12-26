@@ -222,7 +222,8 @@ extension LanguageModelSession {
     ) async throws -> ProfileToolResolution {
         guard !calls.isEmpty else { return .invocations([]) }
 
-        if let delegate = toolExecutionDelegate {
+        let delegate = toolExecutionDelegate
+        if let delegate {
             await delegate.didGenerateToolCalls(calls, in: self)
         }
 
@@ -235,7 +236,7 @@ extension LanguageModelSession {
                 currentRoundEntries: currentRoundEntries
             )
             let decision =
-                await toolExecutionDelegate?.toolCallDecision(for: call, in: self) ?? .execute
+                await delegate?.toolCallDecision(for: call, in: self) ?? .execute
             if case .stop = decision {
                 return .stop(calls: calls)
             }
@@ -274,7 +275,7 @@ extension LanguageModelSession {
             }
         } catch let failure as ToolCallFailure {
             // The group has cancelled and waited for the other calls by now.
-            if let delegate = toolExecutionDelegate {
+            if let delegate {
                 await delegate.didFailToolCall(failure.call, error: failure.underlyingError, in: self)
             }
             throw ToolCallError(tool: failure.tool, underlyingError: failure.underlyingError)
@@ -292,7 +293,7 @@ extension LanguageModelSession {
                 requestContext: requestContext,
                 currentRoundEntries: currentRoundEntries + completedEntries
             )
-            if let delegate = toolExecutionDelegate {
+            if let delegate {
                 await delegate.didExecuteToolCall(call, output: output, in: self)
             }
         }
