@@ -153,6 +153,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
     /// How long to wait for a streamed response to start. With URLSession, it's how long to
     /// wait for each part of the response, so it applies while the response streams too.
+    /// With AsyncHTTPClient's shared client, that wait is 180 seconds, or this long if it's longer.
     public let responseStartTimeout: Duration?
 
     private let transport: any HTTPTransport
