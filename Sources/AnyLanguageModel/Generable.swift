@@ -176,12 +176,15 @@ extension Int: Generable {
     public init(_ content: GeneratedContent) throws {
         switch content.kind {
         case .number(let value):
-            self = Int(value)
-        case .string(let text):
-            guard let value = Double(coercing: text), value == value.rounded() else {
+            guard let integer = Int(exactly: value) else {
                 throw GeneratedContentError.typeMismatch
             }
-            self = Int(value)
+            self = integer
+        case .string(let text):
+            guard let value = Double(coercing: text), let integer = Int(exactly: value) else {
+                throw GeneratedContentError.typeMismatch
+            }
+            self = integer
         default:
             throw GeneratedContentError.typeMismatch
         }
