@@ -1061,11 +1061,15 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     body: body,
                                     timeout: responseStartTimeout
                                 )
+                            // With several completions, each chunk has a delta of one of them.
+                            // Otherwise the index means nothing, and some servers send one besides 0.
+                            let hasSeveralCompletions = (params.objectValue?["n"]?.doubleValue ?? 1) > 1
                             var calls = OpenAIStreamedToolCalls()
                             var roundRefusal = ""
                             for try await chunk in events {
                                 state.usage.merge(chunk.usage?.reportedUsage)
-                                let delta = chunk.choices.first?.delta
+                                let choice = chunk.choices.first { !hasSeveralCompletions || ($0.index ?? 0) == 0 }
+                                let delta = choice?.delta
                                 if let piece = delta?.content { state.text += piece }
                                 if let piece = delta?.refusal { roundRefusal += piece }
                                 roundReasoning.add(delta)
@@ -2166,10 +2170,13 @@ private struct OpenAIChatCompletionsChunk: Decodable, Sendable {
                 case reasoningDetails = "reasoning_details"
             }
         }
+        /// Which completion the delta belongs to. Some compatible servers leave it out.
+        let index: Int?
         let delta: Delta
         let finishReason: String?
 
         private enum CodingKeys: String, CodingKey {
+            case index
             case delta
             case finishReason = "finish_reason"
         }
