@@ -524,6 +524,10 @@
                 return decoded.isEmpty ? nil : decoded
             }
 
+            func text(of tokens: [Int], after previous: Int) -> String {
+                text(of: tokens, after: previous) { tokenizer.decode(tokens: $0, skipSpecialTokens: false) }
+            }
+
             func isSpecialToken(_ token: Int) -> Bool {
                 let raw = tokenizer.decode(tokens: [token], skipSpecialTokens: false)
                 guard !raw.isEmpty else { return false }

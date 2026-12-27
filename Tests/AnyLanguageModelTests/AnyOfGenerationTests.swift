@@ -157,11 +157,11 @@ struct AnyOfGenerationTests {
     }
 
     @Test func choiceThatDecodesDifferentlyKeepsTheRemainingKeys() async throws {
-        // The token for "b" decodes as " b", so the value matches no choice exactly. The
+        // The token for "b" decodes as " b", and the value is still the choice "b". The
         // object must not close before `y`, which the case named "b" requires.
         let queue = [quote, x, quote, colon, b, comma, quote, y, quote, colon, a]
         let output = try await generate(discriminatedUnion(), sampling: queue, decodedText: [b: " b"])
-        #expect(output == #"{"x":" b","y":"a"}"#)
+        #expect(output == #"{"x":"b","y":"a"}"#)
     }
 
     @Test func choiceThatDecodesDifferentlyCannotCloseBeforeTheRemainingKeys() async throws {
