@@ -103,9 +103,7 @@ import AnyLanguageModel
                 }
                 #expect(code == "server_error")
                 #expect(message == "The model failed.")
-                #expect(
-                    error.errorDescription == "The response failed while streaming (server_error): The model failed."
-                )
+                #expect(error.errorDescription == "The response failed (server_error): The model failed.")
             }
         }
 

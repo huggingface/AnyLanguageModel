@@ -1,29 +1,36 @@
 import Foundation
 
-/// The error details of a `response.failed` streaming event.
+/// The `error` object of a failed response,
+/// which the OpenAI Responses API and Open Responses send with a `code` and a `message`.
 ///
-/// The OpenAI Responses API and Open Responses send the failed response
-/// with an `error` object that has a `code` and a `message`.
-struct ResponseStreamFailure: Sendable, Equatable {
+/// A missing or malformed `code` or `message` becomes `nil`
+/// so the failure is still reported.
+struct ResponseStreamFailure: Decodable, Sendable, Equatable {
     var code: String?
     var message: String?
 
-    private enum ResponseKeys: String, CodingKey { case error }
-    private enum ErrorKeys: String, CodingKey { case code, message }
+    private enum CodingKeys: String, CodingKey { case code, message }
 
-    /// Reads the error details from the response under `key`.
-    ///
-    /// Returns `nil` when the event has no response or the response has no error object.
-    /// A missing or malformed `code` or `message` becomes `nil`
-    /// so the failure is still reported.
-    init?<Key: CodingKey>(from container: KeyedDecodingContainer<Key>, forKey key: Key) {
-        guard let response = try? container.nestedContainer(keyedBy: ResponseKeys.self, forKey: key),
-            let error = try? response.nestedContainer(keyedBy: ErrorKeys.self, forKey: .error)
-        else {
-            return nil
-        }
-        self.code = try? error.decodeIfPresent(String.self, forKey: .code)
-        self.message = try? error.decodeIfPresent(String.self, forKey: .message)
+    init(from decoder: any Decoder) throws {
+        let container = try? decoder.container(keyedBy: CodingKeys.self)
+        self.code = try? container?.decodeIfPresent(String.self, forKey: .code)
+        self.message = try? container?.decodeIfPresent(String.self, forKey: .message)
+    }
+}
+
+/// The response in a `response.failed` streaming event.
+///
+/// A malformed part becomes `nil` so the failure is still reported.
+struct FailedResponse: Decodable, Sendable {
+    let error: ResponseStreamFailure?
+    let usage: ResponsesUsage?
+
+    private enum CodingKeys: String, CodingKey { case error, usage }
+
+    init(from decoder: any Decoder) throws {
+        let container = try? decoder.container(keyedBy: CodingKeys.self)
+        self.error = try? container?.decodeIfPresent(ResponseStreamFailure.self, forKey: .error)
+        self.usage = try? container?.decodeIfPresent(ResponsesUsage.self, forKey: .usage)
     }
 }
 
@@ -38,12 +45,12 @@ func responsesCutOffReason(status: String?, details: ResponsesIncompleteDetails?
     details?.reason ?? (status == "incomplete" ? status : nil)
 }
 
-/// Describes a `response.failed` event for an error description.
+/// Describes a failed Responses API response for an error description.
 func streamFailureDescription(code: String?, message: String?) -> String {
     switch (code, message) {
-    case let (code?, message?): return "The response failed while streaming (\(code)): \(message)"
-    case let (code?, nil): return "The response failed while streaming (\(code))"
-    case let (nil, message?): return "The response failed while streaming: \(message)"
-    case (nil, nil): return "The response failed while streaming"
+    case let (code?, message?): return "The response failed (\(code)): \(message)"
+    case let (code?, nil): return "The response failed (\(code))"
+    case let (nil, message?): return "The response failed: \(message)"
+    case (nil, nil): return "The response failed"
     }
 }

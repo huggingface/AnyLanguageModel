@@ -488,6 +488,35 @@ struct IncompleteReplyTests {
         #expect(session.usage.output.totalTokenCount == 5)
     }
 
+    /// The Responses API sends the status in a response with the HTTP status 200.
+    @Test(arguments: [Provider.responses, .openResponses], [false, true])
+    func throwsForAFailedResponse(provider: Provider, streaming: Bool) async throws {
+        // A compatible server may send a number as the code.
+        for expectedCode in ["server_error", nil] {
+            let reply = try Self.responsesReply(
+                status: "failed",
+                text: "Once upon",
+                error: ["code": expectedCode ?? 503, "message": "Out of capacity"],
+                streaming: streaming
+            )
+            let session = LanguageModelSession(model: provider.model(FakeTransport(replies: [reply])))
+
+            do {
+                _ = try await Self.answer(from: session, streaming: streaming)
+                Issue.record("Expected an error")
+            } catch OpenAILanguageModelError.streamFailed(let code, let message) where provider == .responses {
+                #expect(code == expectedCode)
+                #expect(message == "Out of capacity")
+            } catch OpenResponsesLanguageModelError.streamFailed(let code, let message) where provider == .openResponses
+            {
+                #expect(code == expectedCode)
+                #expect(message == "Out of capacity")
+            }
+            #expect(session.usage.input.totalTokenCount == 9)
+            #expect(session.usage.output.totalTokenCount == 5)
+        }
+    }
+
     // MARK: - Every provider
 
     @Generable

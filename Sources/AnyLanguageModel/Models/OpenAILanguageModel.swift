@@ -785,6 +785,9 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
             let toolCalls = extractToolCallsFromOutput(resp.output)
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
+            if resp.status == "failed" {
+                throw OpenAILanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
+            }
             if type != String.self {
                 structuredText = structuredResponseText(outputText: resp.outputText, output: resp.output)
             }
@@ -1056,10 +1059,11 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                         continuation.yield(snapshot)
                                     }
                                     break responseEvents
-                                case .failed(let failure):
+                                case .failed(let response):
+                                    state.usage.merge(response?.usage?.reportedUsage)
                                     throw OpenAILanguageModelError.streamFailed(
-                                        code: failure?.code,
-                                        message: failure?.message
+                                        code: response?.error?.code,
+                                        message: response?.error?.message
                                     )
                                 case .ignored:
                                     break
@@ -1628,7 +1632,7 @@ private enum Responses {
         let id: String
         let output: [JSONValue]?
         let usage: ResponsesUsage?
-        let error: ResponseError?
+        let error: ResponseStreamFailure?
         let outputText: String?
         let finishReason: String?
         let status: String?
@@ -1646,12 +1650,6 @@ private enum Responses {
             case status
             case incompleteDetails = "incomplete_details"
         }
-    }
-
-    /// The `error` object of a response, which is `null` unless the response failed.
-    struct ResponseError: Decodable, Sendable {
-        let code: String?
-        let message: String?
     }
 }
 
@@ -2152,7 +2150,7 @@ private enum OpenAIResponsesServerEvent: Decodable, Sendable {
     case refusalDelta(String)
     case refusalDone(String)
     case completed(Responses.Response?, isIncomplete: Bool)
-    case failed(ResponseStreamFailure?)
+    case failed(FailedResponse?)
     case ignored
 
     init(from decoder: any Decoder) throws {
@@ -2175,7 +2173,7 @@ private enum OpenAIResponsesServerEvent: Decodable, Sendable {
                 isIncomplete: type == "response.incomplete"
             )
         case "response.failed":
-            self = .failed(ResponseStreamFailure(from: container, forKey: .response))
+            self = .failed(try container.decodeIfPresent(FailedResponse.self, forKey: .response))
         default:
             self = .ignored
         }
@@ -2598,8 +2596,8 @@ public enum OpenAILanguageModelError: LocalizedError {
     /// or the Responses API returned no JSON for structured output.
     case noResponseGenerated
 
-    /// The server sent a `response.failed` event
-    /// while streaming from the Responses API.
+    /// The Responses API sent a `response.failed` event while streaming,
+    /// or a response with the status `failed`.
     ///
     /// - Parameters:
     ///   - code: The error code from the failed response, if the server sent one.

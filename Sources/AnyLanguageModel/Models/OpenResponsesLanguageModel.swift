@@ -655,10 +655,11 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                     continuation.yield(snapshot)
                                 }
                                 break responseEvents
-                            case .failed(let failure):
+                            case .failed(let response):
+                                state.usage.merge(response?.usage?.reportedUsage)
                                 throw OpenResponsesLanguageModelError.streamFailed(
-                                    code: failure?.code,
-                                    message: failure?.message
+                                    code: response?.error?.code,
+                                    message: response?.error?.message
                                 )
                             case .ignored:
                                 break
@@ -809,6 +810,9 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
 
             let toolCalls = extractToolCallsFromOutput(resp.output)
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
+            if resp.status == "failed" {
+                throw OpenResponsesLanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
+            }
             if type != String.self {
                 structuredText = structuredResponseText(outputText: resp.outputText, output: resp.output)
             }
@@ -1050,7 +1054,7 @@ private enum OpenResponsesAPI {
         let output: [JSONValue]?
         let usage: ResponsesUsage?
         let outputText: String?
-        let error: OpenResponsesError?
+        let error: ResponseStreamFailure?
         let status: String?
         let incompleteDetails: ResponsesIncompleteDetails?
 
@@ -1065,12 +1069,6 @@ private enum OpenResponsesAPI {
             case status
             case incompleteDetails = "incomplete_details"
         }
-    }
-
-    struct OpenResponsesError: Decodable, Sendable {
-        let message: String?
-        let type: String?
-        let code: String?
     }
 }
 
@@ -1461,7 +1459,7 @@ private enum OpenResponsesStreamEvent: Decodable, Sendable {
     case refusalDelta(String)
     case refusalDone(String)
     case completed(OpenResponsesAPI.Response?, isIncomplete: Bool)
-    case failed(ResponseStreamFailure?)
+    case failed(FailedResponse?)
     case ignored
 
     init(from decoder: Decoder) throws {
@@ -1484,7 +1482,7 @@ private enum OpenResponsesStreamEvent: Decodable, Sendable {
                 isIncomplete: type == "response.incomplete"
             )
         case "response.failed":
-            self = .failed(ResponseStreamFailure(from: c, forKey: .response))
+            self = .failed(try c.decodeIfPresent(FailedResponse.self, forKey: .response))
         default:
             self = .ignored
         }
@@ -1505,7 +1503,8 @@ public enum OpenResponsesLanguageModelError: LocalizedError, Sendable {
     /// The API returned no JSON for structured output.
     case noResponseGenerated
 
-    /// The server sent a `response.failed` event while streaming.
+    /// The server sent a `response.failed` event while streaming,
+    /// or a response with the status `failed`.
     ///
     /// - Parameters:
     ///   - code: The error code from the failed response, if the server sent one.
