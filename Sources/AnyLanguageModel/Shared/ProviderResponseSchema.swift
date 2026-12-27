@@ -152,8 +152,11 @@ func completeJSON(_ text: String) -> JSONValue? {
 
 /// Whether text is JSON that lost its end, which `GeneratedContent(json:)` repairs.
 ///
-/// Text that isn't JSON, such as the bare name of an enumeration's case, isn't cut-off JSON.
+/// Only an object, an array, or a string shows that its end is missing.
+/// Other text, such as `42.` or the bare name of an enumeration's case, isn't cut-off JSON.
 func isCutOffJSON(_ text: String) -> Bool {
-    guard completeJSON(text) == nil, let repaired = try? JSONCompleter().complete(text) else { return false }
+    guard let first = text.first(where: { !$0.isWhitespace }), "{[\"".contains(first),
+        completeJSON(text) == nil, let repaired = try? JSONCompleter().complete(text)
+    else { return false }
     return completeJSON(repaired) != nil
 }

@@ -386,12 +386,23 @@ struct IncompleteReplyTests {
         #expect(tool.callCount.withLock { $0 } == 1)
     }
 
-    @Test(
-        arguments: [
-            "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL",
-        ],
-        [false, true]
-    )
+    /// Reasons that Google's reference describes as a block for policy or safety.
+    private static let geminiBlockReasons = [
+        "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MODEL_ARMOR", "PUP_LIMITED_DISABLED",
+        "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT",
+    ]
+
+    /// Reasons that say that the reply lost a call.
+    private static let geminiLostCallReasons = [
+        "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS",
+    ]
+
+    private static let otherGeminiReasons = [
+        "RECITATION", "LANGUAGE", "OTHER", "ESCALATION", "MALFORMED_RESPONSE", "MISSING_THOUGHT_SIGNATURE",
+        "CONTINUATION", "unknown",
+    ]
+
+    @Test(arguments: geminiBlockReasons + geminiLostCallReasons + otherGeminiReasons, [false, true])
     func doesNotRunFunctionCallsThatGeminiStopped(reason: String, streaming: Bool) async throws {
         let tool = SaveTool()
         let transport = FakeTransport(replies: [
@@ -403,14 +414,32 @@ struct IncompleteReplyTests {
         let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
             try await Self.answer(from: session, streaming: streaming)
         }
+        let isBlock = Self.geminiBlockReasons.contains(reason)
         switch error {
-        case .guardrailViolation(let context) where !reason.contains("CALL"),
-            .decodingFailure(let context) where reason.contains("CALL"):
+        case .guardrailViolation(let context) where isBlock, .decodingFailure(let context) where !isBlock:
             #expect(context.debugDescription.contains(reason))
         default:
             Issue.record("Unexpected error for \(reason): \(error)")
         }
         #expect(tool.callCount.withLock { $0 } == 0)
+    }
+
+    @Test(arguments: geminiLostCallReasons, [false, true])
+    func throwsForTextBeforeAFunctionCallThatGeminiLost(reason: String, streaming: Bool) async throws {
+        let reply = try Self.textReply(.gemini, "Let me save that.", cutOffFor: reason, streaming: streaming)
+        let session = LanguageModelSession(model: Provider.gemini.model(FakeTransport(replies: [reply])))
+
+        let description = try await Self.decodingFailure(from: session, streaming: streaming)
+        #expect(description.contains("(\(reason))"))
+        #expect(session.usage.input.totalTokenCount == 9)
+    }
+
+    @Test(arguments: geminiBlockReasons + otherGeminiReasons, [false, true])
+    func keepsTheTextBeforeAnotherGeminiReason(reason: String, streaming: Bool) async throws {
+        let reply = try Self.textReply(.gemini, "Once upon", cutOffFor: reason, streaming: streaming)
+        let session = LanguageModelSession(model: Provider.gemini.model(FakeTransport(replies: [reply])))
+
+        #expect(try await Self.answer(from: session, streaming: streaming) == "Once upon")
     }
 
     /// Gemini sends a function call whole, so the token limit doesn't cut it off.
@@ -687,6 +716,65 @@ struct IncompleteReplyTests {
 
                 #expect(try await Self.note(from: session, streaming: streaming) == Note(title: "Once"))
             }
+        }
+    }
+
+    private static func value<Content: Generable>(
+        _ type: Content.Type,
+        from reply: FakeTransport.Reply,
+        _ provider: Provider,
+        streaming: Bool
+    ) async throws -> Content {
+        let session = LanguageModelSession(model: provider.model(FakeTransport(replies: [reply])))
+        return if streaming {
+            try await session.streamResponse(to: "Hi", generating: type).collect().content
+        } else {
+            try await session.respond(to: "Hi", generating: type).content
+        }
+    }
+
+    @Test(arguments: Provider.allCases, [false, true])
+    func returnsBareValuesThatLackTheirLastCharacters(provider: Provider, streaming: Bool) async throws {
+        func reply(_ text: String) throws -> FakeTransport.Reply {
+            try Self.textReply(provider, text, streaming: streaming)
+        }
+        #expect(try await Self.value(Int.self, from: reply("42."), provider, streaming: streaming) == 42)
+        #expect(try await Self.value(Double.self, from: reply(" 3."), provider, streaming: streaming) == 3)
+        #expect(try await Self.value(Bool.self, from: reply("t"), provider, streaming: streaming) == true)
+    }
+
+    /// `12` can be the start of `1234`.
+    @Test(arguments: Provider.allCases, [false, true])
+    func throwsForABareNumberAtATokenLimit(provider: Provider, streaming: Bool) async throws {
+        var reasons = [provider.limitReason]
+        if provider == .chatCompletions { reasons.append("model_length") }
+        if provider == .gemini { reasons.append("CONTINUATION") }
+        for reason in reasons {
+            for text in ["12", "1.5\n"] {
+                let reply = try Self.textReply(provider, text, cutOffFor: reason, streaming: streaming)
+                let description = try await Self.decodingFailure {
+                    _ = try await Self.value(Double.self, from: reply, provider, streaming: streaming)
+                }
+                #expect(description.contains("(\(reason))"))
+            }
+        }
+        // An unknown reason isn't a limit, and the end of an array shows that its numbers are whole.
+        let unknown = try Self.textReply(provider, "12", cutOffFor: "unknown", streaming: streaming)
+        #expect(try await Self.value(Int.self, from: unknown, provider, streaming: streaming) == 12)
+        let array = try Self.textReply(provider, "[1,12]", cutOffFor: provider.limitReason, streaming: streaming)
+        #expect(try await Self.value([Int].self, from: array, provider, streaming: streaming) == [1, 12])
+    }
+
+    @Test(arguments: [false, true])
+    func throwsForABareNumberAtAnthropicsContextLimit(streaming: Bool) async throws {
+        let reason = "model_context_window_exceeded"
+        let reply = try Self.textReply(.anthropic, "12", cutOffFor: reason, streaming: streaming)
+        let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
+            try await Self.value(Int.self, from: reply, .anthropic, streaming: streaming)
+        }
+        guard case .exceededContextWindowSize = error else {
+            Issue.record("Unexpected error: \(error)")
+            return
         }
     }
 

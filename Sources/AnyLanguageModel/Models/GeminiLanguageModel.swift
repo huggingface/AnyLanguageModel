@@ -834,8 +834,7 @@ private func partsWithoutThoughts(_ parts: [GeminiPart]?) -> [GeminiPart] {
 /// Throws an error that names the finish reason
 /// if Gemini blocked or cut off a round and the part that arrived isn't usable.
 ///
-/// Function calls arrive whole, so a token limit doesn't cut them off,
-/// but a call that Gemini blocked or rejected must not run.
+/// Function calls arrive whole, so a token limit doesn't cut them off, but any other failure stops them.
 /// An empty round that finished with `STOP`, or without a reason, is a valid empty reply.
 private func requireAnswer<Content>(
     generating type: Content.Type,
@@ -844,22 +843,25 @@ private func requireAnswer<Content>(
     finishReason: String?
 ) throws {
     let text = textPartsText(parts)
-    var cutOffReason = finishReason == "STOP" ? nil : finishReason
     switch finishReason {
-    case "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII":
+    // Google describes these as content or an account that a safety or use policy blocked.
+    case "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MODEL_ARMOR", "PUP_LIMITED_DISABLED",
+        "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT":
         guard hasFunctionCalls || type != String.self || text.isEmpty else { return }
         throw LanguageModelSession.GenerationError.guardrailViolation(
             .init(debugDescription: "Gemini blocked the response with finish reason \(finishReason ?? "")")
         )
-    case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL":
-        break
+    // The model tried to call a tool, so the text before the call isn't the answer.
+    case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS":
+        throw incompleteReplyError(provider: "Gemini", reason: finishReason ?? "")
     default:
-        if hasFunctionCalls { cutOffReason = nil }
+        break
     }
+    let isWhole = finishReason == nil || finishReason == "STOP" || (hasFunctionCalls && finishReason == "MAX_TOKENS")
     try requireUsableReply(
         generating: type,
         provider: "Gemini",
-        cutOffReason: cutOffReason,
+        cutOffReason: isWhole ? nil : finishReason,
         text: text,
         hasToolCalls: hasFunctionCalls
     )

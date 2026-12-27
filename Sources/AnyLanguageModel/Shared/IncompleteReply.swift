@@ -5,8 +5,10 @@ import Foundation
 /// The first part of a text answer is still an answer, but a reply without text has none.
 /// A tool call may have lost its end, so only the provider's reason decides whether it can run.
 /// A structured reply shows by itself whether it's whole:
-/// complete JSON is usable at any limit, unless a filter removed part of the content,
+/// complete JSON is usable, unless a filter removed part of the content,
 /// and JSON that lost its end isn't usable, even if the provider gives no reason.
+/// But a number that lost its last digits is still a number,
+/// so one that isn't inside an object or an array isn't usable at a token limit.
 ///
 /// - Parameter cutOffReason: The provider's reason for a reply that it cut off, or `nil` for a whole reply.
 func requireUsableReply<Content>(
@@ -20,8 +22,9 @@ func requireUsableReply<Content>(
     if !hasToolCalls {
         if type == String.self {
             guard text.isEmpty else { return }
-        } else if completeJSON(text) != nil {
-            guard reason == "content_filter" else { return }
+        } else if let value = completeJSON(text) {
+            let mayHaveLostDigits = value.doubleValue != nil && reason.map(isTokenLimit) == true
+            guard mayHaveLostDigits || reason == "content_filter" else { return }
         } else if isCutOffJSON(text) {
             reason = reason ?? "the JSON ends early"
         }
@@ -29,11 +32,20 @@ func requireUsableReply<Content>(
     if let reason { throw incompleteReplyError(provider: provider, reason: reason) }
 }
 
+/// The reasons for a reply that reached the token limit of its request, which the caller can raise.
+private let requestLimitReasons: Set = ["length", "max_output_tokens", "max_tokens", "MAX_TOKENS"]
+
+/// Whether a reason says that a reply reached a token limit:
+/// that of its request, that of the model's context, or Gemini's own.
+private func isTokenLimit(_ reason: String) -> Bool {
+    requestLimitReasons.contains(reason)
+        || ["model_length", "model_context_window_exceeded", "CONTINUATION"].contains(reason)
+}
+
 /// The error for a reply that isn't complete, with the provider's reason and what the caller can do.
 func incompleteReplyError(provider: String, reason: String) -> LanguageModelSession.GenerationError {
-    let isTokenLimit = ["length", "max_output_tokens", "max_tokens", "MAX_TOKENS"].contains(reason)
     let suggestion =
-        isTokenLimit
+        requestLimitReasons.contains(reason)
         ? "Raise the token limit, such as maximumResponseTokens in the generation options."
         : "Try again, or change the prompt."
     return .decodingFailure(
