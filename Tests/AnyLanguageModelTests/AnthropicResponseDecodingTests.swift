@@ -428,7 +428,10 @@ struct AnthropicResponseDecodingTests {
                 return
             }
         } else {
-            #expect(error is AnthropicError, sourceLocation: sourceLocation)
+            guard case LanguageModelSession.GenerationError.decodingFailure = error else {
+                Issue.record("Expected a decoding failure, got \(error)", sourceLocation: sourceLocation)
+                return
+            }
         }
         expectNoSavedResponse(in: session, sourceLocation: sourceLocation)
     }

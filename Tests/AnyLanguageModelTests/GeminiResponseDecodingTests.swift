@@ -354,7 +354,10 @@ struct GeminiResponseDecodingTests {
                 return
             }
         } else {
-            #expect(error is GeminiError, sourceLocation: sourceLocation)
+            guard case LanguageModelSession.GenerationError.decodingFailure = error else {
+                Issue.record("Expected a decoding failure, got \(error)", sourceLocation: sourceLocation)
+                return
+            }
         }
         let savedResponse = session.transcript.contains { entry in
             if case .response = entry { true } else { false }

@@ -27,6 +27,17 @@ struct ResponseStreamFailure: Sendable, Equatable {
     }
 }
 
+/// The `incomplete_details` object of a Responses API response,
+/// which is `null` unless the response is incomplete.
+struct ResponsesIncompleteDetails: Decodable, Sendable {
+    let reason: String?
+}
+
+/// Why a Responses API response is incomplete, or `nil` if it doesn't say that it is.
+func responsesCutOffReason(status: String?, details: ResponsesIncompleteDetails?) -> String? {
+    details?.reason ?? (status == "incomplete" ? status : nil)
+}
+
 /// Describes a `response.failed` event for an error description.
 func streamFailureDescription(code: String?, message: String?) -> String {
     switch (code, message) {

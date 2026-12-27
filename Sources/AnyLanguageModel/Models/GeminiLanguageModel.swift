@@ -335,6 +335,12 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 includeUnsignedText: !functionCalls.isEmpty
             )
 
+            try requireAnswer(
+                generating: type,
+                in: parts,
+                hasFunctionCalls: !functionCalls.isEmpty,
+                finishReason: firstCandidate.finishReason
+            )
             if !functionCalls.isEmpty {
                 // Resolve function calls
                 try session.recordToolRound(toolRounds, completed: entries)
@@ -372,7 +378,6 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 }
             } else {
                 // No function calls, extract final text and return
-                try requireAnswer(in: parts, finishReason: firstCandidate.finishReason)
                 let text = earlierText + textPartsText(parts)
 
                 if type == String.self {
@@ -453,9 +458,9 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         let stream: AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> = .init {
             continuation in
             let task = Task { @Sendable in
+                var state = StreamingResponseState<Content>(wrapperProperty: responseSchema.wrapperProperty)
                 do {
                     let headers = buildHeaders()
-                    var state = StreamingResponseState<Content>(wrapperProperty: responseSchema.wrapperProperty)
                     let toolRounds = session.toolRoundLimit(for: "Gemini", options: options)
                     while true {
                         try Task.checkCancellation()
@@ -541,10 +546,13 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 continuation.yield(snapshot)
                             }
                         }
-                        guard !functionCalls.isEmpty else {
-                            try requireAnswer(in: parts, finishReason: finishReason)
-                            break
-                        }
+                        try requireAnswer(
+                            generating: type,
+                            in: parts,
+                            hasFunctionCalls: !functionCalls.isEmpty,
+                            finishReason: finishReason
+                        )
+                        guard !functionCalls.isEmpty else { break }
                         try Task.checkCancellation()
                         let metadata = try textPartMetadata(parts, includeUnsignedText: true)
                         try session.recordToolRound(toolRounds, completed: state.entries)
@@ -583,6 +591,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
                     continuation.finish()
                 } catch {
+                    RequestUsageChannel.countBeforeThrowing(state.requests)
                     continuation.finish(throwing: error)
                 }
             }
@@ -816,20 +825,37 @@ private func partsWithoutThoughts(_ parts: [GeminiPart]?) -> [GeminiPart] {
 }
 
 /// Throws an error that names the finish reason
-/// if Gemini blocked or cut off a round without function calls before it wrote any text.
+/// if Gemini blocked or cut off a round and the part that arrived isn't usable.
 ///
+/// Function calls arrive whole, so a token limit doesn't cut them off,
+/// but a call that Gemini blocked or rejected must not run.
 /// An empty round that finished with `STOP`, or without a reason, is a valid empty reply.
-/// Text that was cut off is still a reply.
-private func requireAnswer(in parts: [GeminiPart], finishReason: String?) throws {
-    guard let finishReason, finishReason != "STOP", textPartsText(parts).isEmpty else { return }
+private func requireAnswer<Content>(
+    generating type: Content.Type,
+    in parts: [GeminiPart],
+    hasFunctionCalls: Bool,
+    finishReason: String?
+) throws {
+    let text = textPartsText(parts)
+    var cutOffReason = finishReason == "STOP" ? nil : finishReason
     switch finishReason {
     case "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII":
+        guard hasFunctionCalls || type != String.self || text.isEmpty else { return }
         throw LanguageModelSession.GenerationError.guardrailViolation(
-            .init(debugDescription: "Gemini blocked the response with finish reason \(finishReason)")
+            .init(debugDescription: "Gemini blocked the response with finish reason \(finishReason ?? "")")
         )
+    case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL":
+        break
     default:
-        throw GeminiError.noAnswer(finishReason: finishReason)
+        if hasFunctionCalls { cutOffReason = nil }
     }
+    try requireUsableReply(
+        generating: type,
+        provider: "Gemini",
+        cutOffReason: cutOffReason,
+        text: text,
+        hasToolCalls: hasFunctionCalls
+    )
 }
 
 private func toGeminiFunctionResponse(
@@ -1483,14 +1509,11 @@ private struct GeminiUsageMetadata: Codable, Sendable {
 
 enum GeminiError: Error, CustomStringConvertible {
     case noCandidate
-    case noAnswer(finishReason: String)
 
     var description: String {
         switch self {
         case .noCandidate:
             return "No candidate in response"
-        case .noAnswer(let finishReason):
-            return "No answer in response, which ended with finish reason \(finishReason)"
         }
     }
 }
