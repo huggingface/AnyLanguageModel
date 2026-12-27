@@ -458,6 +458,83 @@ struct GeminiResponseDecodingTests {
         #expect(try await Self.answer(from: session, streaming: streaming) == "Once upon")
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func throwsForABlockedPrompt(streaming: Bool, includesUsage: Bool) async throws {
+        var payload: [String: Any] = ["promptFeedback": ["blockReason": "SAFETY"]]
+        if includesUsage { payload["usageMetadata"] = ["promptTokenCount": 5, "totalTokenCount": 5] }
+        let reply = try Self.reply([payload], streaming: streaming)
+        let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+
+        let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
+            try await Self.answer(from: session, streaming: streaming)
+        }
+        guard case .guardrailViolation(let context) = error else {
+            Issue.record("Unexpected error: \(error)")
+            return
+        }
+        #expect(context.debugDescription.contains("SAFETY"))
+        #expect(session.usage.input.totalTokenCount == (includesUsage ? 5 : 0))
+        #expect(!session.transcript.contains { if case .response = $0 { true } else { false } })
+    }
+
+    @Test(arguments: [false, true])
+    func throwsForAReplyWithoutACandidate(streaming: Bool) async throws {
+        let payload: [String: Any] = ["usageMetadata": ["promptTokenCount": 5, "totalTokenCount": 5]]
+        let reply = try Self.reply([payload], streaming: streaming)
+        let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+
+        let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
+            try await Self.answer(from: session, streaming: streaming)
+        }
+        guard case .decodingFailure(let context) = error else {
+            Issue.record("Unexpected error: \(error)")
+            return
+        }
+        #expect(context.debugDescription.contains("no candidate"))
+        #expect(session.usage.input.totalTokenCount == 5)
+    }
+
+    /// A block after a tool round is the same error, and the tool doesn't run again.
+    @Test(arguments: [false, true], ["SAFETY", nil])
+    func throwsForAFailureAfterAToolRound(streaming: Bool, blockReason: String?) async throws {
+        let call: [String: Any] = ["functionCall": ["name": "getWeather", "args": ["city": "Paris"]]]
+        var failure: [String: Any] = ["usageMetadata": ["promptTokenCount": 5, "totalTokenCount": 5]]
+        if let blockReason { failure["promptFeedback"] = ["blockReason": blockReason] }
+        let transport = FakeTransport(replies: [
+            try Self.reply([Self.payload(parts: [["text": "Checking. "], call])], streaming: streaming),
+            try Self.reply([failure], streaming: streaming),
+        ])
+        let tool = spy(on: WeatherTool())
+        let session = LanguageModelSession(model: Self.model(transport), tools: [tool])
+
+        let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
+            try await Self.answer(from: session, streaming: streaming)
+        }
+        switch (blockReason, error) {
+        case (let reason?, .guardrailViolation(let context)):
+            #expect(context.debugDescription.contains(reason))
+        case (nil, .decodingFailure(let context)):
+            #expect(context.debugDescription.contains("no candidate"))
+        default:
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(await tool.calls.count == 1)
+        #expect(session.usage.input.totalTokenCount == 5)
+    }
+
+    /// Feedback without a block reason, such as safety ratings, doesn't stop the answer.
+    @Test(arguments: [false, true])
+    func acceptsPromptFeedbackWithoutABlockReason(streaming: Bool) async throws {
+        let payload: [String: Any] = [
+            "promptFeedback": ["safetyRatings": []],
+            "candidates": [["content": ["role": "model", "parts": [["text": "Hello"]]], "finishReason": "STOP"]],
+        ]
+        let reply = try Self.reply([payload], streaming: streaming)
+        let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+
+        #expect(try await Self.answer(from: session, streaming: streaming) == "Hello")
+    }
+
     @Test(arguments: [false, true], ["STOP", nil])
     func acceptsEmptyReplyWithoutFailureReason(streaming: Bool, finishReason: String?) async throws {
         for parts in [nil, []] as [[[String: Any]]?] {

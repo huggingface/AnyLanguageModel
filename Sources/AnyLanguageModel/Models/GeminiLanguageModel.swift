@@ -321,8 +321,9 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
             usage.add(response.usageMetadata?.reportedUsage)
 
+            if let error = response.blockedPromptError { throw error }
             guard let firstCandidate = response.candidates.first else {
-                throw GeminiError.noCandidate
+                throw incompleteReplyError(provider: "Gemini", reason: "no candidate")
             }
 
             let parts = partsWithoutThoughts(firstCandidate.content?.parts)
@@ -521,9 +522,12 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         var parts: [GeminiPart] = []
                         var functionCalls: [GeminiFunctionCall] = []
                         var finishReason: String?
+                        var hasCandidate = false
                         for try await chunk in stream {
+                            hasCandidate = hasCandidate || !chunk.candidates.isEmpty
                             finishReason = chunk.candidates.first?.finishReason ?? finishReason
                             state.usage.merge(chunk.usageMetadata?.reportedUsage)
+                            if let error = chunk.blockedPromptError { throw error }
                             var yieldedText = false
                             for part in partsWithoutThoughts(chunk.candidates.first?.content?.parts) {
                                 parts.append(part)
@@ -545,6 +549,9 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             {
                                 continuation.yield(snapshot)
                             }
+                        }
+                        guard hasCandidate else {
+                            throw incompleteReplyError(provider: "Gemini", reason: "no candidate")
                         }
                         try requireAnswer(
                             generating: type,
@@ -1453,12 +1460,24 @@ private struct GeminiFunctionResponse: Codable, Sendable {
 private struct GeminiGenerateContentResponse: Codable, Sendable {
     var candidates: [GeminiCandidate] { decodedCandidates ?? [] }
     private let decodedCandidates: [GeminiCandidate]?
+    let promptFeedback: GeminiPromptFeedback?
     let usageMetadata: GeminiUsageMetadata?
+
+    /// The error for a prompt that Gemini blocked, in which case there are no candidates.
+    var blockedPromptError: LanguageModelSession.GenerationError? {
+        guard let reason = promptFeedback?.blockReason else { return nil }
+        return .guardrailViolation(.init(debugDescription: "Gemini blocked the prompt with block reason \(reason)"))
+    }
 
     enum CodingKeys: String, CodingKey {
         case decodedCandidates = "candidates"
+        case promptFeedback
         case usageMetadata = "usageMetadata"
     }
+}
+
+private struct GeminiPromptFeedback: Codable, Sendable {
+    let blockReason: String?
 }
 
 private struct GeminiCandidate: Codable, Sendable {
@@ -1504,17 +1523,6 @@ private struct GeminiUsageMetadata: Codable, Sendable {
         case candidatesTokenCount
         case totalTokenCount
         case thoughtsTokenCount
-    }
-}
-
-enum GeminiError: Error, CustomStringConvertible {
-    case noCandidate
-
-    var description: String {
-        switch self {
-        case .noCandidate:
-            return "No candidate in response"
-        }
     }
 }
 
