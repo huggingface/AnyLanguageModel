@@ -104,6 +104,12 @@ import HTTPTypes
     /// On Linux, each request is sent by a session of its own, made with this session's
     /// configuration, as FoundationNetworking can't send requests at once through one session:
     /// this session's delegate isn't used there.
+    ///
+    /// It follows a redirect only to the same scheme, host, and port;
+    /// on Linux, FoundationNetworking follows it without the body, even for a 307 or 308.
+    /// For a redirect to another origin,
+    /// it passes the redirect response to the response handler and sends nothing more,
+    /// whatever the session's own delegate would decide.
     extension URLSession: HTTPTransport {
         public func send<Return>(
             request: HTTPRequest,
@@ -269,6 +275,54 @@ import HTTPTypes
         ) {
             state.withLock { Self.take(&$0.responseContinuation) }?.resume(returning: response)
             completionHandler(.allow)
+        }
+
+        /// Follows a redirect only to the origin of the request that the task started with.
+        ///
+        /// The session's delegate decides about such a redirect if it implements this method,
+        /// as this delegate receives the message in its place,
+        /// but it can't send the request to another origin either.
+        /// On Linux, the session is this delegate's own, so there's no other delegate to ask.
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            guard let original = task.originalRequest?.url, let target = request.url,
+                haveSameOrigin(original, target)
+            else {
+                // The redirect response becomes the task's response.
+                completionHandler(nil)
+                return
+            }
+            // A URL session removes this header from a redirected request.
+            var request = request
+            if request.value(forHTTPHeaderField: "Authorization") == nil {
+                request.setValue(
+                    task.originalRequest?.value(forHTTPHeaderField: "Authorization"),
+                    forHTTPHeaderField: "Authorization"
+                )
+            }
+            #if !canImport(FoundationNetworking)
+                if let delegate = session.delegate as? any URLSessionTaskDelegate,
+                    let decide = delegate.urlSession(
+                        _:
+                        task:
+                        willPerformHTTPRedirection:
+                        newRequest:
+                        completionHandler:
+                    )
+                {
+                    decide(session, task, response, request) { request in
+                        let isAllowed = request?.url.map { haveSameOrigin(original, $0) } ?? false
+                        completionHandler(isAllowed ? request : nil)
+                    }
+                    return
+                }
+            #endif
+            completionHandler(request)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
