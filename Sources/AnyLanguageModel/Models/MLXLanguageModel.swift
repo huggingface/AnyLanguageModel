@@ -195,6 +195,15 @@ import Foundation
     /// ```swift
     /// let model = MLXLanguageModel(modelId: "mlx-community/Llama-3.2-3B-Instruct-4bit")
     /// ```
+    ///
+    /// When a session has tools and a response has a schema,
+    /// the model calls tools first, as it does for a text response.
+    /// It then generates the structured content from the tool calls and their outputs,
+    /// and can't call a tool while it does.
+    ///
+    /// The model reads a tool's output as text.
+    /// An image in the output becomes the text `<image>` at its position,
+    /// so the model doesn't see the image; the transcript keeps it.
     public struct MLXLanguageModel: LanguageModel {
         /// The reason the model is unavailable.
         public enum UnavailableReason: Sendable, Equatable, Hashable {

@@ -1038,6 +1038,32 @@ import Testing
             await model.removeFromCache()
         }
 
+        @Test(arguments: [false, true])
+        func structuredResponseCallsToolsFirst(_ streaming: Bool) async throws {
+            let (model, log) = makeScriptedMLXModel(outputs: [
+                #"<tool_call>{"name": "getWeather", "arguments": {"city": "Paris"}}</tool_call>"#,
+                "answer",
+                #"{"city":"Paris","temperatureFahrenheit":72}"#,
+            ])
+            let tool = spy(on: WeatherTool())
+            let session = LanguageModelSession(model: model, tools: [tool])
+            let prompt = "Weather in Paris?"
+            let response =
+                try await streaming
+                ? session.streamResponse(to: prompt, generating: WeatherReport.self, options: options).collect()
+                : session.respond(to: prompt, generating: WeatherReport.self, options: options)
+
+            #expect(await tool.calls.count == 1)
+            #expect(response.content.temperatureFahrenheit == 72)
+            #expect(response.transcriptEntries.contains { if case .toolOutput = $0 { true } else { false } })
+            // The pass that writes the structured content reads the tool's output.
+            let prompts = log.promptTexts
+            try #require(prompts.count == 3)
+            #expect(prompts[2].contains("<tool_call>getWeather</tool_call>"))
+            #expect(prompts[2].contains("72°F"))
+            await model.removeFromCache()
+        }
+
         // Gemma 4's labeled channels need a label, and its template doesn't read a thought from the content.
         // Muse Glimmer's start delimiter belongs to a frame's header.
         @Test(
