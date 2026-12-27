@@ -167,6 +167,57 @@ struct ProfileHistoryConflictTests {
         #expect(texts(session.transcript) == ["Seed", "Direct"])
     }
 
+    // A task that a callback or a Tool starts can write after the callback or the call returns.
+    // It read this round's entries before the session had them.
+    @Test(arguments: [false, true], [false, true])
+    func aLateWriteOfAnEarlierSnapshotKeepsTheResponse(fromTool: Bool, afterCommit: Bool) async throws {
+        let release = ConflictGate()
+        let write = Locked<Task<Void, Never>?>(nil)
+        @Sendable func writeLater() {
+            guard let properties = SessionPropertyBinding.values else {
+                Issue.record("Expected session properties")
+                return
+            }
+            let kept = properties.history
+            #expect(kept.count == (fromTool ? 3 : 4))
+            write.withLock {
+                $0 = Task {
+                    await release.wait()
+                    properties.history = kept.filter { text(of: $0) != "Seed" }
+                }
+            }
+        }
+        let model = LateWriteModel {
+            guard !afterCommit else { return }
+            await release.open()
+            await write.withLock { $0 }?.value
+        }
+        let session = LanguageModelSession(
+            profile: LanguageModelSession.Profile {
+                Instructions("Late writes")
+                LateWriteTool { if fromTool { writeLater() } }
+            }
+            .model(model)
+            .onToolOutput { _, _ in if !fromTool { writeLater() } },
+            history: [seed]
+        )
+        _ = try await session.respond(to: "A")
+        await release.open()
+        await write.withLock { $0 }?.value
+
+        let kinds = session.properties.history.map { entry in
+            switch entry {
+            case .prompt: "prompt"
+            case .toolCalls: "calls"
+            case .toolOutput: "output"
+            case .response: "response"
+            default: "other"
+            }
+        }
+        #expect(kinds == ["prompt", "calls", "output", "response"])
+        #expect(texts(session.transcript) == ["A", "response"])
+    }
+
     // A stale `onResponse` write must not delete an overlapping request's turn.
     // The overlapping request adds its prompt,
     // then waits for the paused callback before its own profile actions run.
@@ -303,6 +354,58 @@ private struct CallbackConflictProfile: LanguageModelSession.DynamicProfile {
             .onToolOutput { await pauseAndEdit(.toolOutput) }
             .onReasoning { await pauseAndEdit(.reasoning) }
             .onResponse { await pauseAndEdit(.response) }
+    }
+}
+
+private struct LateWriteTool: Tool {
+    let name = "late"
+    let description = "Starts a task"
+    let action: @Sendable () -> Void
+
+    func call(arguments: String) async throws -> String {
+        action()
+        return "Started"
+    }
+}
+
+/// Runs one round with one call, then `beforeResponse`, and then answers "response".
+private struct LateWriteModel: LanguageModel {
+    typealias UnavailableReason = Never
+    let beforeResponse: @Sendable () async -> Void
+
+    func respond<Content>(
+        within session: LanguageModelSession,
+        to prompt: Prompt,
+        generating type: Content.Type,
+        includeSchemaInPrompt: Bool,
+        options: GenerationOptions
+    ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
+        let context = try await session.resolvedRequestContext(including: [])
+        let call = Transcript.ToolCall(id: "call", toolName: "late", arguments: GeneratedContent("start"))
+        let calls = Transcript.Entry.toolCalls(.init([call]))
+        let resolution = try await session.resolveProfileToolCalls(
+            [call],
+            requestContext: context,
+            currentRoundEntries: [calls]
+        )
+        guard case .invocations(let invocations) = resolution else { throw CancellationError() }
+        await beforeResponse()
+        let raw = GeneratedContent("response")
+        return .init(
+            content: try Content(raw),
+            rawContent: raw,
+            transcriptEntries: ArraySlice([calls] + invocations.map { .toolOutput($0.output) })
+        )
+    }
+
+    func streamResponse<Content>(
+        within session: LanguageModelSession,
+        to prompt: Prompt,
+        generating type: Content.Type,
+        includeSchemaInPrompt: Bool,
+        options: GenerationOptions
+    ) -> sending LanguageModelSession.ResponseStream<Content> where Content: Generable {
+        fatalError("Not used")
     }
 }
 
