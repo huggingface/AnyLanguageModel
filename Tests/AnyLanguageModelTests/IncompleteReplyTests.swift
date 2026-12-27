@@ -91,6 +91,7 @@ struct IncompleteReplyTests {
             Issue.record("Unexpected error: \(error)", sourceLocation: sourceLocation)
             return ""
         }
+        #expect(error.localizedDescription == context.debugDescription, sourceLocation: sourceLocation)
         return context.debugDescription
     }
 

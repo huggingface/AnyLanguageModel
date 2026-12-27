@@ -1370,6 +1370,9 @@ say which API they follow.
   not as a structured segment.
 - A session created from a transcript restores `instructions`
   only when the first entry is instructions with a single text segment.
+- The `localizedDescription` of a `LanguageModelSession.GenerationError`
+  is its context's `debugDescription`, such as a provider's reason.
+  Foundation Models returns a fixed text for each case.
 - Writing the `history` session property from dynamic instructions or a Tool's `call`
   stops the process with a precondition failure.
   Foundation Models 27 ignores the write.
