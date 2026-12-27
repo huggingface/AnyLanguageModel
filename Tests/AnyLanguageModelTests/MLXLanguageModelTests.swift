@@ -856,6 +856,32 @@ import Testing
             let results = messages.filter { $0["role"] as? String == "tool" }.map { $0["content"] as? String }
             #expect(results == ["before\n<image>\nafter", "<image>"])
         }
+
+        @Test(arguments: [nil, "Schema"])
+        func structuredGenerationKeepsImages(schemaPrompt: String?) throws {
+            let urls = ["first", "second", "third"].map { URL(fileURLWithPath: "/\($0).png") }
+            let chat = normalizeChatForStructuredGeneration(
+                [
+                    .system("Be brief."),
+                    .user("One.", images: [.url(urls[0])]),
+                    .user("Two.", images: [.url(urls[1])]),
+                    .assistant("Yes."),
+                    .user("Three.", images: [.url(urls[2])]),
+                ],
+                schemaPrompt: schemaPrompt
+            )
+
+            var images: [URL] = []
+            for case .url(let url) in chat.flatMap(\.images).map(\.source) {
+                images.append(url)
+            }
+            #expect(images == urls)
+            if schemaPrompt != nil {
+                #expect(chat.map(\.role) == [.user, .assistant, .user])
+                #expect(chat.map(\.content) == ["Schema\n\nBe brief.\n\nOne.\nTwo.", "Yes.", "Three."])
+                #expect(chat.map(\.images.count) == [2, 0, 1])
+            }
+        }
     }
 
     // These tests run a scripted model (`makeScriptedMLXModel`), so they download nothing,
