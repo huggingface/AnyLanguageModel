@@ -31,6 +31,12 @@ import OrderedCollections
 ///     betas: ["beta1", "beta2"]
 /// )
 /// ```
+///
+/// The Messages API requires a token limit in each request.
+/// Without ``GenerationOptions/maximumResponseTokens``, this model asks for at most 1024 tokens,
+/// and a response that is cut off at that limit throws
+/// ``LanguageModelSession/GenerationError/decodingFailure(_:)``.
+/// Set the option for longer answers.
 public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLanguageModel {
     /// Custom generation options specific to Anthropic's Claude API.
     ///
@@ -563,7 +569,8 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                 generating: type,
                 text: roundText,
                 hasToolUse: !toolUses.isEmpty,
-                stopReason: message.stopReason
+                stopReason: message.stopReason,
+                options: requestContext.options
             )
             if !toolUses.isEmpty {
                 try session.recordToolRound(toolRounds, completed: completedEntries)
@@ -852,7 +859,8 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                             generating: type,
                             text: state.text,
                             hasToolUse: hasToolUse,
-                            stopReason: stopReason
+                            stopReason: stopReason,
+                            options: requestContext.options
                         )
                         // Without its end, the stream may have lost a call's arguments, even all of them.
                         if hasToolUse, stopReason == nil, !isStopped {
@@ -1557,6 +1565,12 @@ private struct AnthropicMessageResponse: Codable, Sendable {
     }
 }
 
+/// Whether the caller set the token limit that the API requires in each request.
+private func setsMaxTokens(_ options: GenerationOptions) -> Bool {
+    options.maximumResponseTokens != nil
+        || options[custom: AnthropicLanguageModel.self]?.extraBody?["max_tokens"] != nil
+}
+
 /// Throws an error that names the stop reason
 /// if a round ended abnormally and the part that arrived isn't usable.
 ///
@@ -1568,7 +1582,8 @@ private func requireAnswer<Content>(
     generating type: Content.Type,
     text: String,
     hasToolUse: Bool,
-    stopReason: String?
+    stopReason: String?,
+    options: GenerationOptions
 ) throws {
     let endedNormally =
         switch stopReason {
@@ -1586,6 +1601,10 @@ private func requireAnswer<Content>(
     // Anthropic says to discard the response, even if it's complete.
     case "schema_enforcement_failed":
         throw incompleteReplyError(provider: "Anthropic", reason: "schema_enforcement_failed")
+    // The caller didn't ask for this limit, so the text that it cut off isn't the answer they expect.
+    // Without this case, the text returns as it does at a limit that the caller set.
+    case "max_tokens" where type == String.self && !setsMaxTokens(options):
+        throw incompleteReplyError(provider: "Anthropic", reason: "max_tokens")
     default:
         break
     }
