@@ -930,6 +930,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
 
                     continuation.finish()
                 } catch {
+                    // message_start can report usage before the first snapshot.
                     RequestUsageChannel.countBeforeThrowing(state.requests)
                     continuation.finish(throwing: error)
                 }
