@@ -29,7 +29,7 @@ public struct HTTPTransportError: Error, Sendable, CustomStringConvertible {
 
         /// The request couldn't be sent as given.
         public static let invalidRequest = Kind("Invalid request")
-        /// The answer wasn't an HTTP response.
+        /// The answer wasn't an HTTP response, or came from another origin after a redirect.
         public static let invalidResponse = Kind("Invalid response")
         /// The provider answered with an error status: the error has its response and body.
         public static let httpError = Kind("HTTP error")
