@@ -361,4 +361,40 @@ struct ToolExecutionDelegateTests {
         #expect(failures.count == 1)
         #expect((failures.first as? ThrowingToolError) == .testError)
     }
+
+    /// The delegate that hears about a round's calls also decides about them.
+    @Test func aRoundKeepsItsDelegate() async throws {
+        let call = Transcript.ToolCall(
+            id: "call-1",
+            toolName: "missing",
+            arguments: GeneratedContent(properties: [:])
+        )
+        let delegate = SelfRemovingDelegate()
+        let session = LanguageModelSession(model: ToolCallingTestModel(toolCalls: [call]))
+        session.toolExecutionDelegate = delegate
+
+        let resolution = try await session.resolveProfileToolCalls(
+            [call],
+            requestContext: session.resolvedRequestContext(),
+            currentRoundEntries: []
+        )
+
+        guard case .stop = resolution else {
+            Issue.record("Expected the delegate's decision")
+            return
+        }
+        #expect(session.toolExecutionDelegate == nil)
+    }
+}
+
+/// Removes itself from the session when it hears about a call, and then stops the call.
+private struct SelfRemovingDelegate: ToolExecutionDelegate {
+    func didGenerateToolCalls(_ toolCalls: [Transcript.ToolCall], in session: LanguageModelSession) async {
+        session.toolExecutionDelegate = nil
+    }
+
+    func toolCallDecision(
+        for toolCall: Transcript.ToolCall,
+        in session: LanguageModelSession
+    ) async -> ToolExecutionDecision { .stop }
 }

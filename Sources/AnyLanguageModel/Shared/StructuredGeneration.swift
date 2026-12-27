@@ -18,6 +18,26 @@ protocol TokenBackend {
     var vocabSize: Int { get }
     var remainingTokens: Int { get set }
     var totalTokenBudget: Int { get }
+
+    /// Returns the text that `tokens` add after the token `previous`.
+    func text(of tokens: [Int], after previous: Int) -> String
+}
+
+extension TokenBackend {
+    func text(of tokens: [Int], after previous: Int) -> String {
+        tokens.map { tokenText($0) ?? "" }.joined()
+    }
+
+    /// Returns the text that `tokens` add after the token `previous`, decoding them together.
+    ///
+    /// Some decoders drop the leading space of the first token,
+    /// so decoding each token alone would join words.
+    func text(of tokens: [Int], after previous: Int, decode: ([Int]) -> String) -> String {
+        let prefix = decode([previous])
+        let decoded = decode([previous] + tokens)
+        guard decoded.hasPrefix(prefix) else { return decode(tokens) }
+        return String(decoded.dropFirst(prefix.count))
+    }
 }
 
 /// Last-resort token-budget floor for optional structure (object keys / array items).
@@ -222,24 +242,24 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     }
 
     private mutating func generateFreeString(maxTokens: Int) async throws -> String {
-        var result = ""
-        var generated = 0
+        var tokens: [Int] = []
 
-        while backend.remainingTokens > 0, generated < maxTokens {
-            let allowed = result.isEmpty ? stringInitialAllowedTokens : stringContinuationAllowedTokens
+        while backend.remainingTokens > 0, tokens.count < maxTokens {
+            let allowed = tokens.isEmpty ? stringInitialAllowedTokens : stringContinuationAllowedTokens
             let token = try await backend.sample(from: allowed)
             if backend.endTokens.contains(token) {
-                throw ConstrainedGenerationError.earlyTermination(emittedText)
+                throw ConstrainedGenerationError.earlyTermination(
+                    emittedText + backend.text(of: tokens, after: quoteToken)
+                )
             }
             if token == quoteToken { break }
 
-            let text = backend.tokenText(token) ?? ""
-            result += text
-            emittedText += text
-            generated += 1
+            tokens.append(token)
             try await backend.decode(token)
         }
 
+        let result = backend.text(of: tokens, after: quoteToken)
+        emittedText += result
         return result
     }
 
@@ -249,10 +269,11 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
     /// Generates one of `candidates`.
     ///
-    /// - Returns: The text the sampled tokens decode to, and the position in `candidates` of
-    ///   the choice they spell, or `nil` when the budget runs out before one is complete.
-    ///   The text can differ from the choice when a token's text differs from the text it
-    ///   was tokenized from, like a piece with a leading space; the position doesn't.
+    /// - Returns: The choice the sampled tokens spell, and its position in `candidates`.
+    ///   The tokens can decode to other text, like a piece with a leading space,
+    ///   so the choice comes from the token IDs.
+    ///   When the budget runs out before a choice is complete,
+    ///   the text is what the tokens decode to and the position is `nil`.
     private mutating func generateIndexedChoice(
         _ candidates: [String]
     ) async throws -> (text: String, index: Int?) {
@@ -294,11 +315,9 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
             let token = try await backend.sample(from: allowed)
             if backend.endTokens.contains(token) {
-                throw ConstrainedGenerationError.earlyTermination(emittedText)
+                throw ConstrainedGenerationError.earlyTermination(emittedText + emitted)
             }
-            let text = backend.tokenText(token) ?? ""
-            emitted += text
-            emittedText += text
+            emitted += backend.tokenText(token) ?? ""
             try await backend.decode(token)
 
             prefixes = prefixes.filter { tokenized[$0].count > position && tokenized[$0][position] == token }
@@ -306,7 +325,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             if prefixes.isEmpty { break }
         }
 
-        return (emitted, prefixes.first { tokenized[$0].count == position })
+        let index = prefixes.first { tokenized[$0].count == position }
+        let text = index.map { candidates[$0] } ?? emitted
+        emittedText += text
+        return (text, index)
     }
 
     private func maxNumberTokens(for node: GenerationSchema.NumberNode) -> Int {
@@ -572,17 +594,18 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
             guard !candidates.isEmpty else { break }
 
-            let choice = try await generateChoice(candidates)
+            let (choice, index) = try await generateIndexedChoice(candidates)
+            guard let index else {
+                throw ConstrainedGenerationError.tokenBudgetExceeded
+            }
             output += choice
 
             // Model elected to close; the keys left out are optional for a closable variant.
-            if choice == "}" {
+            guard index < keysToOffer.count else {
                 return (output, closable)
             }
 
-            guard let key = propertyKey(fromPropertyStart: choice) else {
-                throw ConstrainedGenerationError.tokenizationFailed
-            }
+            let key = keysToOffer[index]
             live = live.filter { variants[$0].properties[key] != nil }
             guard !live.isEmpty else {
                 throw ConstrainedGenerationError.tokenizationFailed
@@ -628,10 +651,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             let (value, index) = try await generateIndexedChoice(all)
             output += value
             output += try await emit("\"")
-            // Narrow by the choice the sampled tokens spell, not by the text they decode to:
-            // the two differ when a token's text differs from the text it was tokenized
-            // from, like a piece with a leading space. Without a choice, the budget ran out
-            // and the live variants stay as they were.
+            // Without a choice, the budget ran out and the live variants stay as they were.
             if let index {
                 live = zip(live, choices).filter { $0.1?.contains(all[index]) == true }.map(\.0)
             }
@@ -983,20 +1003,6 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             totalTokenBudget: backend.totalTokenBudget
         )
         return backend.remainingTokens > minimumBudget
-    }
-
-    /// Parses a property-start fragment produced for object key selection.
-    ///
-    /// Expected shapes: `"key":` (first property) or `,"key":` (subsequent).
-    private func propertyKey(fromPropertyStart choice: String) -> String? {
-        var fragment = choice
-        if fragment.first == "," {
-            fragment.removeFirst()
-        }
-        guard fragment.first == "\"", fragment.hasSuffix("\":") else { return nil }
-        fragment.removeFirst()
-        fragment.removeLast(2)
-        return fragment
     }
 
     private func deterministicChoice(from candidates: [String]) -> String {

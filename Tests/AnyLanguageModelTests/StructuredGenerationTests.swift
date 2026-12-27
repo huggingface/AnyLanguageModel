@@ -854,6 +854,79 @@ struct StructuredGenerationTests {
         #expect(generator.generatedTokenCount == 2)
     }
 
+    // MARK: - Tokens that decode with a leading space
+
+    /// Token maps like a SentencePiece vocabulary that adds a leading space:
+    /// the first piece of each text decodes with one.
+    private func spacedTokenMaps() -> (tokenToText: [Int: String], textToTokens: [String: [Int]]) {
+        var maps = objectTokenMaps()
+        maps.tokenToText[0] = " \""
+        maps.tokenToText[1] = " ,"
+        maps.tokenToText[2] = " }"
+        maps.tokenToText[3] = " ]"
+        maps.tokenToText[8] = " a"
+        maps.tokenToText[15] = " {"
+        maps.textToTokens["["] = [17]
+        maps.tokenToText[17] = " ["
+        return maps
+    }
+
+    @Test func objectKeysAndCloseCanDecodeWithLeadingSpaces() async throws {
+        let maps = spacedTokenMaps()
+        let backend = MockTokenBackend(
+            tokenToText: maps.tokenToText,
+            textToTokens: maps.textToTokens,
+            eosToken: 50,
+            endTokens: [50],
+            maximumTokens: 64,
+            samplingQueue: [0, 10, 0, 4, 8, 1, 0, 12, 0, 4, 8, 2]  // "x":"a","z":"a"}
+        )
+        var generator = try ConstrainedJSONGenerator(backend: backend, schema: allOptionalObjectSchema())
+        #expect(try await generator.generate() == #"{"x":"a","z":"a"}"#)
+    }
+
+    @Test func arrayCloseCanDecodeWithLeadingSpace() async throws {
+        let maps = spacedTokenMaps()
+        let array = GenerationSchema.ArrayNode(
+            description: nil,
+            items: .string(.init(enumChoices: ["a"])),
+            minItems: 1,
+            maxItems: 4
+        )
+        let backend = MockTokenBackend(
+            tokenToText: maps.tokenToText,
+            textToTokens: maps.textToTokens,
+            eosToken: 50,
+            endTokens: [50],
+            maximumTokens: 64,
+            samplingQueue: [8, 1, 8, 3]  // "a","a"]
+        )
+        var generator = try ConstrainedJSONGenerator(
+            backend: backend,
+            schema: .primitive([String].self, node: .array(array))
+        )
+        #expect(try await generator.generate() == #"["a","a"]"#)
+    }
+
+    @Test func freeStringDecodesItsTokensTogether() async throws {
+        let maps = baseTokenMaps()
+        var backend = MockTokenBackend(
+            tokenToText: maps.tokenToText,
+            textToTokens: maps.textToTokens,
+            eosToken: 50,
+            endTokens: [50],
+            maximumTokens: 64,
+            samplingQueue: [8, 9, 0]  // ab"
+        )
+        // Like a decoder that strips the leading space of the whole text, not of each token.
+        backend.decodeTogether = { tokens in
+            let pieces = [0: " \"", 8: "a", 9: " b"]
+            return String(tokens.map { pieces[$0]! }.joined().drop { $0 == " " })
+        }
+        var generator = try ConstrainedJSONGenerator(backend: backend, schema: String.generationSchema)
+        #expect(try await generator.generate() == #""a b""#)
+    }
+
     // MARK: - Discriminated unions
 
     /// A union like the schema of an enumeration with associated values:
