@@ -83,6 +83,30 @@ struct ProfileInstructionsTranscriptTests {
         #expect(session.transcript.count == 3)
     }
 
+    @Test func eachRequestUpdatesTheSchemaOfATool() throws {
+        let choices = Locked(["first"])
+        let session = LanguageModelSession(profile: ChangingSchemaProfile(choices: choices))
+        choices.withLock { $0 = ["second"] }
+        _ = session.resolvedRequestContext()
+
+        let definition = try #require(leadingInstructions(session.transcript)?.toolDefinitions.first)
+        #expect(definition.parameters == ChangingSchemaTool(choices: ["second"]).parameters)
+    }
+
+    @Test func aRestoredSessionJoinsTheTextOfItsInstructions() {
+        let base = Transcript.Instructions(
+            segments: [.text(.init(content: "Be brief.")), .text(.init(content: "Be kind."))],
+            toolDefinitions: []
+        )
+        let session = LanguageModelSession(
+            model: MockLanguageModel(),
+            transcript: Transcript(entries: [.instructions(base)])
+        )
+
+        #expect(session.instructions?.description == "Be brief.\nBe kind.")
+        #expect(session.resolvedRequestContext().instructions?.description == "Be brief.\nBe kind.")
+    }
+
     @Test func aMissingModelLeavesTheRecordedEntryUnchanged() async throws {
         let session = LanguageModelSession(
             profile: LanguageModelSession.Profile { Instructions("No model") }
@@ -133,6 +157,28 @@ private struct ChangingInstructionsProfile: LanguageModelSession.DynamicProfile,
         return LanguageModelSession.Profile { Instructions("Detail \(detail)") }
             .model(MockLanguageModel())
     }
+}
+
+private struct ChangingSchemaProfile: LanguageModelSession.DynamicProfile, @unchecked Sendable {
+    let choices: Locked<[String]>
+
+    var body: some LanguageModelSession.DynamicProfile {
+        LanguageModelSession.Profile {
+            Instructions("Choose")
+            ChangingSchemaTool(choices: choices.withLock { $0 })
+        }
+        .model(MockLanguageModel())
+    }
+}
+
+private struct ChangingSchemaTool: Tool {
+    let name = "choose"
+    let description = "Chooses"
+    let choices: [String]
+
+    var parameters: GenerationSchema { GenerationSchema(type: String.self, anyOf: choices) }
+
+    func call(arguments: String) async throws -> String { arguments }
 }
 
 private struct InstructionsFixtureTool: Tool {

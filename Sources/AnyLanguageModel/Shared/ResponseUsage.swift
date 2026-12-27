@@ -113,9 +113,15 @@ struct RequestsUsage: Sendable, Equatable {
     /// Adds the usage of a request sent after the others, and counts it for the response being
     /// made as it completes.
     mutating func add(_ request: LanguageModelSession.Usage) {
+        append(request)
+        RequestUsageChannel.report(request)
+    }
+
+    /// Adds the usage of a request sent after the others without counting it,
+    /// for a stream, which counts its usage as that arrives.
+    mutating func append(_ request: LanguageModelSession.Usage) {
         earlier.add(final)
         final = request
-        RequestUsageChannel.report(request)
     }
 
     /// Adds the usage a request sent after the others reported, if any.

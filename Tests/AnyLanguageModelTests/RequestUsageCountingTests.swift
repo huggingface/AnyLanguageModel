@@ -96,6 +96,86 @@ struct RequestUsageCountingTests {
         _ = try await session.respond(to: "Hi")
         #expect(session.usage == Self.request)
     }
+
+    /// A model of another library can collect a built-in model's stream in its `respond`.
+    /// Each snapshot of the stream has the usage so far, which is still counted once.
+    @Test(arguments: [false, true])
+    func aCollectedStreamsRequestsAreCountedOnce(thenThrows: Bool) async throws {
+        func reply(_ events: [String]) -> FakeTransport.Reply {
+            .init(chunks: events.map { "data: \($0)\n\n" })
+        }
+        let start =
+            #"{"type":"message_start","message":{"id":"1","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":100,"output_tokens":1}}}"#
+        let deltas = (0 ..< 5).map { _ in
+            #"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"tea "}}"#
+        }
+        let toolUse =
+            #"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"getWeather","input":{"city":"Oslo"}}}"#
+        func end(_ stopReason: String) -> String {
+            #"{"type":"message_delta","delta":{"stop_reason":"\#(stopReason)"},"usage":{"output_tokens":20}}"#
+        }
+        let transport = FakeTransport(replies: [
+            reply([start] + deltas + [toolUse, end("tool_use")]),
+            reply([start] + deltas + [end("end_turn")]),
+        ])
+        let inner = AnthropicLanguageModel(apiKey: "test", model: "test", transport: transport)
+        let session = LanguageModelSession(
+            model: Collecting(inner: inner, thenThrows: thenThrows),
+            tools: [WeatherTool()]
+        )
+        if thenThrows {
+            await #expect(throws: Collecting.Failure.self) { try await session.respond(to: "Hi") }
+        } else {
+            _ = try await session.respond(to: "Hi")
+        }
+        #expect(session.usage.input.totalTokenCount == 200)
+        #expect(session.usage.output.totalTokenCount == 40)
+    }
+}
+
+/// A model that collects a built-in model's stream in `respond`,
+/// then, when `thenThrows`, fails after it.
+private struct Collecting: LanguageModel {
+    enum Failure: Error { case afterTheStream }
+
+    let inner: AnthropicLanguageModel
+    let thenThrows: Bool
+
+    var availability: Availability<AnthropicLanguageModel.UnavailableReason> { inner.availability }
+
+    func respond<Content>(
+        within session: LanguageModelSession,
+        to prompt: Prompt,
+        generating type: Content.Type,
+        includeSchemaInPrompt: Bool,
+        options: GenerationOptions
+    ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
+        let response = try await streamResponse(
+            within: session,
+            to: prompt,
+            generating: type,
+            includeSchemaInPrompt: includeSchemaInPrompt,
+            options: options
+        ).collect()
+        if thenThrows { throw Failure.afterTheStream }
+        return response
+    }
+
+    func streamResponse<Content>(
+        within session: LanguageModelSession,
+        to prompt: Prompt,
+        generating type: Content.Type,
+        includeSchemaInPrompt: Bool,
+        options: GenerationOptions
+    ) -> sending LanguageModelSession.ResponseStream<Content> where Content: Generable {
+        inner.streamResponse(
+            within: session,
+            to: prompt,
+            generating: type,
+            includeSchemaInPrompt: includeSchemaInPrompt,
+            options: options
+        )
+    }
 }
 
 /// A tool that reaches a provider itself, reporting what its request used.

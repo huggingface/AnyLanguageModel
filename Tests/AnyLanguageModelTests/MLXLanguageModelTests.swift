@@ -856,6 +856,32 @@ import Testing
             let results = messages.filter { $0["role"] as? String == "tool" }.map { $0["content"] as? String }
             #expect(results == ["before\n<image>\nafter", "<image>"])
         }
+
+        @Test(arguments: [nil, "Schema"])
+        func structuredGenerationKeepsImages(schemaPrompt: String?) throws {
+            let urls = ["first", "second", "third"].map { URL(fileURLWithPath: "/\($0).png") }
+            let chat = normalizeChatForStructuredGeneration(
+                [
+                    .system("Be brief."),
+                    .user("One.", images: [.url(urls[0])]),
+                    .user("Two.", images: [.url(urls[1])]),
+                    .assistant("Yes."),
+                    .user("Three.", images: [.url(urls[2])]),
+                ],
+                schemaPrompt: schemaPrompt
+            )
+
+            var images: [URL] = []
+            for case .url(let url) in chat.flatMap(\.images).map(\.source) {
+                images.append(url)
+            }
+            #expect(images == urls)
+            if schemaPrompt != nil {
+                #expect(chat.map(\.role) == [.user, .assistant, .user])
+                #expect(chat.map(\.content) == ["Schema\n\nBe brief.\n\nOne.\nTwo.", "Yes.", "Three."])
+                #expect(chat.map(\.images.count) == [2, 0, 1])
+            }
+        }
     }
 
     // These tests run a scripted model (`makeScriptedMLXModel`), so they download nothing,
@@ -983,6 +1009,68 @@ import Testing
             await model.removeFromCache()
         }
 
+        @Test(arguments: [false, true])
+        func requestWaitsForPrewarm(_ streaming: Bool) async throws {
+            let pause = ScriptedMLXPause()
+            let model = makeScriptedMLXModel(outputs: ["ok"], prefillPause: pause).model
+            let session = LanguageModelSession(model: model, instructions: "Be brief.")
+            session.prewarm()
+            await pause.waitUntilReached()
+
+            let request = Task {
+                try await streaming
+                    ? session.streamResponse(to: "Hi.", options: options).collect()
+                    : session.respond(to: "Hi.", options: options)
+            }
+            // Give the request time to reach the model while the prewarm holds the session.
+            try await Task.sleep(for: .milliseconds(100))
+            pause.resume()
+
+            let response = try await request.value
+            #expect(response.content == "ok")
+            #expect(response.usage.input.cachedTokenCount > 0)
+            await model.removeFromCache()
+        }
+
+        @Test(arguments: [false, true])
+        func cancelledRequestLeavesThePrewarm(_ streaming: Bool) async throws {
+            let pause = ScriptedMLXPause()
+            let (model, log) = makeScriptedMLXModel(outputs: ["ok"], prefillPause: pause)
+            let session = LanguageModelSession(model: model, instructions: "Be brief.")
+            session.prewarm()
+            await pause.waitUntilReached()
+
+            let cancelled = Task {
+                _ =
+                    try await streaming
+                    ? session.streamResponse(to: "Hi.", options: options).collect()
+                    : session.respond(to: "Hi.", options: options)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            cancelled.cancel()
+            // Ends the prewarm if the cancelled request waits for it, so that the test fails and doesn't hang.
+            let didTimeOut = Locked(false)
+            let timeout = Task {
+                try await Task.sleep(for: .seconds(10))
+                didTimeOut.withLock { $0 = true }
+                pause.resume()
+            }
+            await #expect(throws: CancellationError.self) { try await cancelled.value }
+            await session.waitForResponseCompletion()
+            timeout.cancel()
+            try #require(!didTimeOut.withLock { $0 })
+
+            let request = Task { try await session.respond(to: "Again.", options: options) }
+            try await Task.sleep(for: .milliseconds(100))
+            pause.resume()
+            let response = try await request.value
+            #expect(response.content == "ok")
+            #expect(response.usage.input.cachedTokenCount > 0)
+            // The prewarm and the second request ran the model; the cancelled request didn't.
+            #expect(log.passes.count == 2)
+            await model.removeFromCache()
+        }
+
         /// A tool that ignores cancellation and returns only when the test says so.
         struct HeldTool: Tool {
             let name = "hold"
@@ -1035,6 +1123,32 @@ import Testing
             let prompts = log.promptTexts
             try #require(prompts.count == 2)
             #expect(prompts[1].contains("assistant:\n<think>thought</think><tool_call>getWeather</tool_call>"))
+            await model.removeFromCache()
+        }
+
+        @Test(arguments: [false, true])
+        func structuredResponseCallsToolsFirst(_ streaming: Bool) async throws {
+            let (model, log) = makeScriptedMLXModel(outputs: [
+                #"<tool_call>{"name": "getWeather", "arguments": {"city": "Paris"}}</tool_call>"#,
+                "answer",
+                #"{"city":"Paris","temperatureFahrenheit":72}"#,
+            ])
+            let tool = spy(on: WeatherTool())
+            let session = LanguageModelSession(model: model, tools: [tool])
+            let prompt = "Weather in Paris?"
+            let response =
+                try await streaming
+                ? session.streamResponse(to: prompt, generating: WeatherReport.self, options: options).collect()
+                : session.respond(to: prompt, generating: WeatherReport.self, options: options)
+
+            #expect(await tool.calls.count == 1)
+            #expect(response.content.temperatureFahrenheit == 72)
+            #expect(response.transcriptEntries.contains { if case .toolOutput = $0 { true } else { false } })
+            // The pass that writes the structured content reads the tool's output.
+            let prompts = log.promptTexts
+            try #require(prompts.count == 3)
+            #expect(prompts[2].contains("<tool_call>getWeather</tool_call>"))
+            #expect(prompts[2].contains("72°F"))
             await model.removeFromCache()
         }
 

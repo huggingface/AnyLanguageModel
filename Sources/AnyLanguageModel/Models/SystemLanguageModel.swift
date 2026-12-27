@@ -1036,6 +1036,9 @@
             }
         }
 
+        /// Whether a call started, so that sending the request again could run its tool twice.
+        var hasCalls: Bool { !started.isEmpty }
+
         /// A call started: the round that made it completed, so what it used is counted for the
         /// response now, as each request's usage is, and kept if the response then throws.
         func start(_ call: Transcript.ToolCall) {
@@ -1842,22 +1845,9 @@
             let requests = await record.requests(final: fmResponse.finalRequestUsage)
 
             func finalize(content: Content) -> LanguageModelSession.Response<Content> {
-                let normalizedRaw = content.generatedContent
-                if let jsonValue = try? JSONValue(normalizedRaw),
-                    case .array(let values) = jsonValue,
-                    values.isEmpty,
-                    let placeholder = placeholderContent(for: type, schema: schema)
-                {
-                    return LanguageModelSession.Response(
-                        content: placeholder.content,
-                        rawContent: placeholder.rawContent,
-                        transcriptEntries: [],
-                        requests: requests
-                    )
-                }
                 return LanguageModelSession.Response(
                     content: content,
-                    rawContent: normalizedRaw,
+                    rawContent: content.generatedContent,
                     transcriptEntries: [],
                     requests: requests
                 )
@@ -1874,9 +1864,6 @@
                     let content = try? type.init(partialContent)
                 {
                     return finalize(content: content)
-                }
-                if let placeholder = placeholderContent(for: type, schema: schema) {
-                    return finalize(content: placeholder.content)
                 }
                 throw error
             }
@@ -2038,10 +2025,14 @@
                         options: fmOptions
                     )
 
-                    func processTextFallback() async {
+                    /// Sends the request again as text after `originalError`,
+                    /// which ends the stream if the text has no answer.
+                    func processTextFallback(after originalError: any Error) async {
                         let fmTextStream: FoundationModels.LanguageModelSession.ResponseStream<String> =
                             fmSession.streamResponse(to: fmPrompt, options: fmOptions)
 
+                        // Types such as `Bool` convert from plain text, but `GeneratedContent` keeps it as it is.
+                        let convertsText = type != GeneratedContent.self
                         var accumulatedText = ""
                         var didYield = false
                         var finalUsage = AnyLanguageModel.LanguageModelSession.Usage.zero
@@ -2060,7 +2051,9 @@
                                     lastLength: &lastLength
                                 )
 
-                                if let partialContent = try? GeneratedContent(json: accumulatedText) {
+                                if let partialContent = try? GeneratedContent(json: accumulatedText),
+                                    schema.hasRootKind(of: partialContent, convertingText: convertsText)
+                                {
                                     let partial: Content.PartiallyGenerated? = try? .init(partialContent)
                                     if let partial {
                                         continuation.yield(
@@ -2074,31 +2067,27 @@
                                     }
                                 }
                             }
-                            if !didYield, let placeholder = placeholderPartialContent(for: type, schema: schema) {
-                                continuation.yield(
-                                    .init(
-                                        content: placeholder.content,
-                                        rawContent: placeholder.rawContent,
-                                        requests: await record.requests(final: finalUsage)
-                                    )
-                                )
-                            }
-                            continuation.finish()
+                            // `GeneratedContent` and a type whose properties are all optional
+                            // convert from any text, so check the text against the schema too.
+                            let answer =
+                                convertsText
+                                ? try? GeneratedContent(json: accumulatedText)
+                                : (try? JSONDecoder().decode(JSONValue.self, from: Data(accumulatedText.utf8)))
+                                    .map { GeneratedContent($0) }
+                            let isAnswer =
+                                answer.map { answer in
+                                    schema.hasRootKind(of: answer, convertingText: convertsText)
+                                        && (try? type.init(answer)) != nil
+                                } ?? false
+                            continuation.finish(throwing: isAnswer ? nil : originalError)
                         } catch {
-                            if !didYield, let placeholder = placeholderPartialContent(for: type, schema: schema) {
-                                continuation.yield(
-                                    .init(
-                                        content: placeholder.content,
-                                        rawContent: placeholder.rawContent,
-                                        requests: await record.requests(final: finalUsage)
-                                    )
-                                )
-                            }
-                            continuation.finish(throwing: error)
+                            let isRetryError = await record.hasCalls
+                            continuation.finish(throwing: didYield || isRetryError ? error : originalError)
                         }
                     }
 
                     var didYield = false
+                    var decodingError: (any Error)?
                     var finalUsage = AnyLanguageModel.LanguageModelSession.Usage.zero
                     do {
                         for try await snapshot in fmStream {
@@ -2126,8 +2115,8 @@
                             }
 
                             // Fallback to full conversion when partial decoding isn't possible.
-                            if let value = try? type.init(raw) {
-                                let snapshotContent = value.asPartiallyGenerated()
+                            do {
+                                let snapshotContent = try type.init(raw).asPartiallyGenerated()
                                 continuation.yield(
                                     .init(
                                         content: snapshotContent,
@@ -2136,27 +2125,21 @@
                                     )
                                 )
                                 didYield = true
+                            } catch {
+                                decodingError = error
                             }
                         }
-                        if !didYield, let placeholder = placeholderPartialContent(for: type, schema: schema) {
-                            continuation.yield(
-                                .init(
-                                    content: placeholder.content,
-                                    rawContent: placeholder.rawContent,
-                                    requests: await record.requests(final: finalUsage)
-                                )
-                            )
-                        }
-                        continuation.finish()
+                        continuation.finish(throwing: didYield ? nil : decodingError)
                     } catch {
                         // A profile's continuation failed if it can't make its request,
                         // and a fallback would send the request and run its tools again.
-                        if didYield || stoppedToolCall(in: error) != nil
+                        let hasCalls = await record.hasCalls
+                        if didYield || hasCalls
                             || error is LanguageModelSession.DynamicProfileError || error is PromptBridgeError
                         {
                             continuation.finish(throwing: error)
                         } else {
-                            await processTextFallback()
+                            await processTextFallback(after: error)
                         }
                     }
                 }
@@ -2182,95 +2165,30 @@
         return LanguageModelSession.ResponseStream(stream: stream)
     }
 
-    // MARK: - Placeholder Helpers
-
-    /// Generates minimal partial content when structured output is missing or invalid.
-    private func placeholderPartialContent<Content: Generable>(
-        for type: Content.Type,
-        schema: GenerationSchema
-    ) -> (content: Content.PartiallyGenerated, rawContent: GeneratedContent)? {
-        let resolved = schema.withResolvedRoot() ?? schema
-        let raw = placeholderGeneratedContent(from: resolved.root, defs: resolved.defs)
-
-        if let partial: Content.PartiallyGenerated = try? .init(raw) {
-            return (partial, raw)
-        }
-        if let value = try? Content(raw) {
-            return (value.asPartiallyGenerated(), raw)
-        }
-        return nil
-    }
-
-    /// Generates minimal full content when structured output is missing or invalid.
-    private func placeholderContent<Content: Generable>(
-        for type: Content.Type,
-        schema: GenerationSchema
-    ) -> (content: Content, rawContent: GeneratedContent)? {
-        let resolved = schema.withResolvedRoot() ?? schema
-        let raw = placeholderGeneratedContent(from: resolved.root, defs: resolved.defs)
-
-        if let value = try? Content(raw) {
-            return (value, raw)
-        }
-        return nil
-    }
-
-    /// Builds a minimal generated content tree from a schema node.
-    func placeholderGeneratedContent(
-        from node: GenerationSchema.Node,
-        defs: [String: GenerationSchema.Node]
-    ) -> GeneratedContent {
-        switch node {
-        case .object(let obj):
-            var properties: Array<(String, GeneratedContent)> = []
-            for (key, value) in obj.properties {
-                let generated = placeholderGeneratedContent(from: value, defs: defs)
-                properties.append((key, generated))
+    extension GenerationSchema {
+        /// Whether `content` is the kind of value that the schema's root describes, such as an object.
+        ///
+        /// This doesn't check what's in an object or an array.
+        /// With `convertingText`, a string can also stand for a number or a Boolean value.
+        fileprivate func hasRootKind(of content: GeneratedContent, convertingText: Bool) -> Bool {
+            var resolvedNames: Set<String> = []
+            func matches(_ node: Node) -> Bool {
+                switch (node, content.kind) {
+                case (.object, .structure), (.array, .array), (.string, .string), (.number, .number),
+                    (.boolean, .bool), (.null, .null):
+                    true
+                case (.number, .string), (.boolean, .string):
+                    convertingText
+                case (.anyOf(let nodes), _):
+                    nodes.contains(where: matches)
+                case (.ref(let name), _):
+                    // A name that was already resolved can't match now.
+                    if resolvedNames.insert(name).inserted, let node = defs[name] { matches(node) } else { false }
+                default:
+                    false
+                }
             }
-            let convertible: [(String, any ConvertibleToGeneratedContent)] = properties.map {
-                ($0.0, $0.1 as any ConvertibleToGeneratedContent)
-            }
-            return GeneratedContent(
-                properties: convertible,
-                id: nil,
-                uniquingKeysWith: { first, _ in first }
-            )
-
-        case .array(let arr):
-            let item = placeholderGeneratedContent(from: arr.items, defs: defs)
-            let count = max(arr.minItems ?? 1, 1)
-            let elements = Array(repeating: item, count: count)
-            return GeneratedContent(elements: elements)
-
-        case .string(let str):
-            if let first = str.enumChoices?.first {
-                return GeneratedContent(first)
-            }
-            return GeneratedContent("placeholder")
-
-        case .number(.integer(_, let bounds)):
-            return GeneratedContent(bounds.clamped(0))
-
-        case .number(.floatingPoint(_, let bounds)):
-            return GeneratedContent(bounds.clamped(0))
-
-        case .boolean:
-            return GeneratedContent(true)
-
-        case .null:
-            return GeneratedContent(kind: .null)
-
-        case .anyOf(let nodes):
-            if let first = nodes.first {
-                return placeholderGeneratedContent(from: first, defs: defs)
-            }
-            return GeneratedContent("placeholder")
-
-        case .ref(let name):
-            if let node = defs[name] {
-                return placeholderGeneratedContent(from: node, defs: defs)
-            }
-            return GeneratedContent("placeholder")
+            return matches(root)
         }
     }
 #endif

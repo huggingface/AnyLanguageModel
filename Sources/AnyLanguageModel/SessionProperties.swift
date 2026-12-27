@@ -84,16 +84,18 @@ public final class SessionPropertyValues: @unchecked Sendable {
     @ObservationIgnored private let sessionPropertyRegistrar = ObservationRegistrar()
     @ObservationIgnored private let customValues = Locked<[ObjectIdentifier: Any]>([:])
     @ObservationIgnored private let historyGetter: @Sendable () -> [Transcript.Entry]
-    @ObservationIgnored private let historySetter: @Sendable ([Transcript.Entry]) -> Void
+    @ObservationIgnored private let historySetter:
+        @Sendable (@Sendable ([Transcript.Entry]) -> [Transcript.Entry]) -> Void
     @ObservationIgnored private let historyReplacer: @Sendable ([Transcript.Entry], UInt64) -> UInt64?
 
     /// Creates session properties backed by a session's history.
     ///
+    /// `historySetter` replaces the history with what its argument returns for the current history.
     /// `historyReplacer` replaces the history only if it's still at the given version,
     /// and returns the new version, or `nil` if the history changed.
     init(
         historyGetter: @escaping @Sendable () -> [Transcript.Entry],
-        historySetter: @escaping @Sendable ([Transcript.Entry]) -> Void,
+        historySetter: @escaping @Sendable (@Sendable ([Transcript.Entry]) -> [Transcript.Entry]) -> Void,
         historyReplacer: @escaping @Sendable ([Transcript.Entry], UInt64) -> UInt64?
     ) {
         self.historyGetter = historyGetter
@@ -112,12 +114,17 @@ public final class SessionPropertyValues: @unchecked Sendable {
     ///
     /// - Important: Setting this property from dynamic instructions or a Tool's `call`
     ///   stops the process with a precondition failure.
+    ///   A task that you start there can set it after the instructions or the call returns,
+    ///   but the history can change before then, so read it again in the task before you change it.
+    ///   If the task writes back entries that it read earlier instead,
+    ///   the session keeps the entries that were added since.
     public var history: Transcript.HistoryView {
         get {
             _accessSessionProperty(keyPath: \.history)
             if SessionPropertyBinding.values === self, let history = SessionPropertyBinding.history {
                 return Transcript.HistoryView(history.entries)
             }
+            if SessionPropertyBinding.values === self { SessionPropertyBinding.endedHistory?.markAsReread() }
             return Transcript.HistoryView(historyGetter())
         }
         set {
@@ -134,7 +141,8 @@ public final class SessionPropertyValues: @unchecked Sendable {
                     history.entries = newValue
                     history.persist(history.entries)
                 } else {
-                    historySetter(newValue)
+                    let ended = SessionPropertyBinding.values === self ? SessionPropertyBinding.endedHistory : nil
+                    historySetter { current in ended?.rebasing(newValue, onto: current) ?? newValue }
                 }
             }
         }
@@ -262,16 +270,69 @@ public final class SessionPropertyValues: @unchecked Sendable {
 
 enum SessionPropertyBinding {
     @TaskLocal static var values: SessionPropertyValues?
-    @TaskLocal static var history: SessionHistoryBinding?
+    @TaskLocal private static var historyScope: SessionHistoryScope?
+
+    /// The history bound for the operation that's running, or `nil` once that operation is over.
+    ///
+    /// A task that the operation started inherits the binding, and can outlive the operation.
+    static var history: SessionHistoryBinding? {
+        guard let historyScope, !historyScope.hasEnded else { return nil }
+        return historyScope.binding
+    }
+
+    /// The history that was bound for the operation that started this task, once that operation is over.
+    static var endedHistory: SessionHistoryBinding? {
+        guard let historyScope, historyScope.hasEnded else { return nil }
+        return historyScope.binding
+    }
+
+    /// Binds `history` until `operation` returns.
+    static func withHistory<Result>(
+        _ history: SessionHistoryBinding?,
+        operation: () throws -> Result
+    ) rethrows -> Result {
+        let scope = history.map(SessionHistoryScope.init)
+        defer { scope?.end() }
+        return try $historyScope.withValue(scope, operation: operation)
+    }
+
+    /// Binds `history` until `operation` returns.
+    static func withHistory<Result>(
+        _ history: SessionHistoryBinding,
+        isolation: isolated (any Actor)? = #isolation,
+        operation: () async throws -> Result
+    ) async rethrows -> Result {
+        let scope = SessionHistoryScope(history)
+        defer { scope.end() }
+        return try await $historyScope.withValue(scope, operation: operation, isolation: isolation)
+    }
+}
+
+/// How long a history binding applies.
+private final class SessionHistoryScope: Sendable {
+    let binding: SessionHistoryBinding
+    private let ended = Locked(false)
+
+    init(_ history: SessionHistoryBinding) {
+        binding = history
+    }
+
+    var hasEnded: Bool { ended.withLock { $0 } }
+
+    func end() {
+        ended.withLock { $0 = true }
+    }
 }
 
 final class SessionHistoryBinding: @unchecked Sendable {
     private let storage: Locked<[Transcript.Entry]>
     let isWritable: Bool
-    private let protectedEntryKeys: Set<TranscriptEntryKey>
+    /// The keys of the entries that the session's transcript didn't have yet.
+    let protectedEntryKeys: Set<TranscriptEntryKey>
     private let protectedEntries: [Transcript.Entry]
     private let originalEntries: [Transcript.Entry]
     private let conflict: Locked<Bool>
+    private let isReread = Locked(false)
     private let persistValue: (@Sendable ([Transcript.Entry]) -> Void)?
 
     init(
@@ -318,6 +379,33 @@ final class SessionHistoryBinding: @unchecked Sendable {
 
     func persist(_ entries: [Transcript.Entry]) {
         persistValue?(entries)
+    }
+
+    /// Records that a task read the session's own history after this binding ended.
+    func markAsReread() {
+        isReread.withLock { $0 = true }
+    }
+
+    /// Returns the history to keep when a task writes `updated` after this binding ended.
+    ///
+    /// The task can have read `updated` while the binding applied.
+    /// Then it can have entries that `current`, the session's history, doesn't have yet,
+    /// which the response still adds when it ends, so this removes them.
+    /// It can also lack entries that the session added since, so this adds those,
+    /// unless a task read the history again, or `updated` has none of the binding's entries
+    /// and so replaces the whole history.
+    func rebasing(_ updated: [Transcript.Entry], onto current: [Transcript.Entry]) -> [Transcript.Entry] {
+        let items = keyedTranscriptEntries(current)
+        let durable = removingProtectedTranscriptEntries(
+            from: updated,
+            protecting: protectedEntryKeys.subtracting(items.map(\.key)),
+            in: originalEntries
+        )
+        let knownKeys = Set(keyedTranscriptEntries(originalEntries).map(\.key))
+        guard !isReread.withLock({ $0 }),
+            keyedTranscriptEntries(updated).contains(where: { knownKeys.contains($0.key) })
+        else { return durable }
+        return mergingTranscriptEntries(durable, with: items.filter { !knownKeys.contains($0.key) })
     }
 }
 
@@ -369,8 +457,17 @@ extension DynamicInstructions {
 extension Tool {
     public typealias SessionProperty = LanguageModelSession.SessionProperty
 
-    func bindingSessionProperties(_ properties: SessionPropertyValues, history: [Transcript.Entry]) -> any Tool {
-        SessionPropertyTool(wrapped: self, properties: properties, history: history)
+    func bindingSessionProperties(
+        _ properties: SessionPropertyValues,
+        history: [Transcript.Entry],
+        protecting protectedEntryKeys: Set<TranscriptEntryKey>
+    ) -> any Tool {
+        SessionPropertyTool(
+            wrapped: self,
+            properties: properties,
+            history: history,
+            protectedEntryKeys: protectedEntryKeys
+        )
     }
 }
 
@@ -384,6 +481,7 @@ private struct SessionPropertyTool<Wrapped: Tool>: Tool, SessionPropertyBoundToo
     let wrapped: Wrapped
     let properties: SessionPropertyValues
     let history: [Transcript.Entry]
+    let protectedEntryKeys: Set<TranscriptEntryKey>
 
     var name: String { wrapped.name }
     var description: String { wrapped.description }
@@ -392,12 +490,14 @@ private struct SessionPropertyTool<Wrapped: Tool>: Tool, SessionPropertyBoundToo
     var unboundTool: any Tool { wrapped }
 
     func call(arguments: Wrapped.Arguments) async throws -> Wrapped.Output {
-        let entries =
-            SessionPropertyBinding.values === properties
-            ? SessionPropertyBinding.history?.entries ?? history : history
-        let history = SessionHistoryBinding(entries, isWritable: false)
+        let current = SessionPropertyBinding.values === properties ? SessionPropertyBinding.history : nil
+        let history = SessionHistoryBinding(
+            current?.entries ?? history,
+            isWritable: false,
+            protectedEntryKeys: current?.protectedEntryKeys ?? protectedEntryKeys
+        )
         return try await SessionPropertyBinding.$values.withValue(properties) {
-            try await SessionPropertyBinding.$history.withValue(history) {
+            try await SessionPropertyBinding.withHistory(history) {
                 try await wrapped.call(arguments: arguments)
             }
         }
