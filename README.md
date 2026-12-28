@@ -1047,6 +1047,8 @@ The transport sends the request
 and gives the response to `responseHandler`,
 which reads the body as it arrives.
 The request ends when the handler returns.
+A transport that calls `URLSession` itself must keep requests out of its URL cache,
+for example with a session whose configuration has no `urlCache`.
 This transport prints each request and its response status,
 then passes the request to another transport:
 
