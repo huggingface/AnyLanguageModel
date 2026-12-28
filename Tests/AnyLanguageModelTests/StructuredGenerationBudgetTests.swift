@@ -178,7 +178,8 @@ struct StructuredGenerationBudgetTests {
         let words = Array(repeating: "word", count: 12).joined(separator: " ")
         func list(_ item: String) -> String { Array(repeating: item, count: 60).joined(separator: ",") }
         let cases = [
-            // In the items, more than the margin covers in the items, after a string, after an array, and after two strings that never end
+            // In the items, more in the items than the margin covers, after a string, after an array,
+            // and after two strings that never end
             (
                 #"{"times":[\#(list(#"{"at":1700000000,"to":1700000000}"#))]}"#,
                 object(["times": array(of: object(["at": integer, "to": integer]))])
@@ -255,6 +256,32 @@ struct StructuredGenerationBudgetTests {
         #expect(short.json == #"{"x":"\#(text("a", 20))","y":"\#(text("c", 20))"}"#)
         let long = try await generateWithLowestTokens(root, budget: 50, stringLength: 24)
         #expect(long.json == #"{"x":"\#(text("a", 24))"}"#)
+    }
+
+    /// One long inner array must not end the outer one, because the other inner arrays can be short.
+    @Test func longInnerArrayLeavesRoomForShortOnes() async throws {
+        let integer = GenerationSchema.Node.number(.integer(description: nil, bounds: .unbounded))
+        func row(_ count: Int) -> String {
+            "[" + Array(repeating: "1700000000", count: count).joined(separator: ",") + "]"
+        }
+        let target = "[" + ([row(30)] + Array(repeating: row(2), count: 5)).joined(separator: ",") + "]"
+        #expect(try await generate(target, root: array(of: array(of: integer)), budget: 512).json == target)
+    }
+
+    /// Once the value of `x` chooses the variant without `y`, nothing is reserved for `y`.
+    @Test func valueThatChoosesAVariantUsesTheTokensOfTheOthers() async throws {
+        let words = Array(repeating: "word", count: 30).joined(separator: " ")
+        let texts = object(["x": array(of: freeString), "y": constant(100)])
+        let nested = object(["x": object(["p": freeString]), "y": constant(100)])
+        let cases = [
+            (#"{"x":"\#(words)"}"#, GenerationSchema.Node.anyOf([texts, object(["x": freeString])])),
+            (#"{"x":{"u":"\#(words)"}}"#, .anyOf([nested, object(["x": object(["u": freeString])])])),
+        ]
+        for (target, root) in cases {
+            for budget in stride(from: 150, through: 250, by: 10) {
+                #expect(try await generate(target, root: root, budget: budget).json == target)
+            }
+        }
     }
 
     /// The value of `x` chooses the variant, so it must leave the tokens of `y`, which only the larger one has.
