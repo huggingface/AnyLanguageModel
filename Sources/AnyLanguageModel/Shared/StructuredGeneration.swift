@@ -61,30 +61,64 @@ private enum OptionalStructureBudget {
     }
 }
 
-/// Vocabulary-derived content tokens, independent of generation-specific terminators.
+/// Vocabulary-derived token sets, independent of generation-specific end tokens.
+///
+/// Real vocabularies join the end of a value to the structure after it, as in `",` or `."}`,
+/// and a model prefers those tokens to the bare ones. The sets hold every token that shows
+/// what the model wants, and the generator then writes only the part that the schema needs.
 struct StructuredGenerationTokenSets: Sendable {
+    /// A token that ends a string.
+    struct StringEnd: Sendable {
+        /// The token for the content before the quotation mark, or `nil` when there's none.
+        let content: Int?
+        /// The text from the quotation mark on, without whitespace.
+        let structure: String
+    }
+
     let stringContent: Set<Int>
+    /// Tokens of valid string content, possibly none, then `"`,
+    /// then only JSON structure and whitespace.
+    let stringEnds: [Int: StringEnd]
     let integerContent: Set<Int>
     let decimalContent: Set<Int>
+    /// Tokens that start with a comma, a closing bracket or brace, or whitespace.
+    let numberEnds: Set<Int>
+    /// Decimal content that can start a number, which a decimal point can't.
+    let decimalStarts: Set<Int>
+    /// Tokens that, after leading whitespace, are the start of `true` or `false`.
+    let booleanStarts: Set<Int>
+    /// Tokens that, after leading whitespace, are the start of `null`.
+    let nullStarts: Set<Int>
+    private let structureStarts: [Character: Set<Int>]
 
-    /// Classifies all content types in one synchronous vocabulary pass.
+    /// Classifies all tokens in one synchronous vocabulary pass.
     init<Backend: TokenBackend>(backend: Backend) {
         let allowedWhitespace: Set<Character> = [" ", "\t", "\n"]
         var strings = Set<Int>()
         var integers = Set<Int>()
         var decimals = Set<Int>()
+        var decimalStarts = Set<Int>()
+        var numberEnds = Set<Int>()
+        var booleans = Set<Int>()
+        var nulls = Set<Int>()
+        var structures: [Character: Set<Int>] = ["\"": [], "{": [], "[": [], ",": [], "]": []]
+        var contentTokens: [String: [Int]] = [:]
+        var quoted: [Int] = []
         strings.reserveCapacity(backend.vocabSize / 4)
 
         for token in 0 ..< backend.vocabSize {
             if backend.isSpecialToken(token) { continue }
-            guard let text = backend.tokenText(token), !text.isEmpty else { continue }
+            guard let text = backend.tokenText(token), let first = text.first else { continue }
 
             if text.allSatisfy({ $0.isValidJSONStringCharacter }) {
                 if !text.allSatisfy({ $0.isWhitespace })
-                    || (text.count == 1 && text.first.map { allowedWhitespace.contains($0) } == true)
+                    || (text.count == 1 && allowedWhitespace.contains(first))
                 {
                     strings.insert(token)
+                    contentTokens[text, default: []].append(token)
                 }
+            } else if text.contains("\"") {
+                quoted.append(token)
             }
 
             let hasDigit = text.contains { Self.isASCIIDigit($0) }
@@ -98,12 +132,65 @@ struct StructuredGenerationTokenSets: Sendable {
                 hasDigit || text == "-" || text == "."
             {
                 decimals.insert(token)
+                if first != "." { decimalStarts.insert(token) }
             }
+            if first == "," || first == "}" || first == "]" || first.isWhitespace {
+                numberEnds.insert(token)
+            }
+
+            let trimmed = text.drop(while: { $0.isWhitespace })
+            guard let start = trimmed.first else { continue }
+            structures[start]?.insert(token)
+            if "true".hasPrefix(trimmed) || "false".hasPrefix(trimmed) { booleans.insert(token) }
+            if "null".hasPrefix(trimmed) { nulls.insert(token) }
         }
 
         self.stringContent = strings
+        self.stringEnds = Self.stringEnds(among: quoted, contentTokens: contentTokens, backend: backend)
         self.integerContent = integers
         self.decimalContent = decimals
+        self.numberEnds = numberEnds
+        self.decimalStarts = decimalStarts
+        self.booleanStarts = booleans
+        self.nullStarts = nulls
+        self.structureStarts = structures
+    }
+
+    /// Tokens whose first character after leading whitespace is `character`,
+    /// one of the characters that open a value, separate items, or close an array.
+    func starting(with character: Character) -> Set<Int> {
+        structureStarts[character] ?? []
+    }
+
+    private static func stringEnds<Backend: TokenBackend>(
+        among tokens: [Int],
+        contentTokens: [String: [Int]],
+        backend: Backend
+    ) -> [Int: StringEnd] {
+        guard let quote = try? backend.tokenize("\"").first else { return [:] }
+        var ends = [quote: StringEnd(content: nil, structure: "\"")]
+        for token in tokens where token != quote {
+            // Decoders can drop the leading space of a token that they decode alone.
+            let text = backend.text(of: [token], after: quote)
+            guard let mark = text.firstIndex(of: "\"") else { continue }
+            let content = String(text[..<mark])
+            let rest = text[mark...]
+            guard rest.allSatisfy({ $0.isWhitespace || "\",:{}[]".contains($0) }) else { continue }
+            let structure = rest.filter { !$0.isWhitespace }
+
+            // SentencePiece vocabularies can write every quotation mark with a leading space,
+            // which isn't content.
+            if content.isEmpty || (content == " " && backend.text(of: [quote], after: quote).hasPrefix(" ")) {
+                ends[token] = StringEnd(content: nil, structure: structure)
+                continue
+            }
+            // Without a token that spells the content, the model's context and the JSON would differ.
+            let spellings = [content, String(content.drop(while: { $0 == " " }))].flatMap { contentTokens[$0] ?? [] }
+            if let match = spellings.first(where: { backend.text(of: [$0], after: quote) == content }) {
+                ends[token] = StringEnd(content: match, structure: structure)
+            }
+        }
+        return ends
     }
 
     /// JSON numbers accept ASCII digits only, not other Unicode number characters.
@@ -152,15 +239,16 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     private var backend: Backend
     private let schema: GenerationSchema
     private var emittedText = ""
+    /// Structure that the model sampled at the end of the last value, and that isn't written yet.
+    private var sampledStructure = ""
     private let quoteToken: Int
 
-    private let stringTerminators: Set<Int>
+    private let tokens: StructuredGenerationTokenSets
     private let stringInitialAllowedTokens: Set<Int>
     private let stringContinuationAllowedTokens: Set<Int>
-
-    private let basicTerminators: Set<Int>
-    private let integerTerminators: Set<Int>
-    private let doubleTerminators: Set<Int>
+    /// Tokens that end a string without adding content to it.
+    private let stringTerminators: Set<Int>
+    private let numberTerminators: Set<Int>
 
     /// Creates a constrained JSON generator.
     ///
@@ -180,21 +268,22 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         let quoteToken = try Self.singleToken(for: "\"", backend: backend)
         self.quoteToken = quoteToken
 
-        self.stringTerminators = backend.endTokens.union([quoteToken])
-
-        var structuralTerminators = Set<Int>()
+        var structuralTokens = Set<Int>()
         for structuralText in [",", "}", "]", ":"] {
             let token = try Self.singleToken(for: structuralText, backend: backend)
-            structuralTerminators.insert(token)
+            structuralTokens.insert(token)
         }
         let tokens = tokenCache?.tokens(for: backend) ?? StructuredGenerationTokenSets(backend: backend)
-        self.basicTerminators = structuralTerminators
-        self.integerTerminators = tokens.integerContent.union(structuralTerminators)
-        self.doubleTerminators = tokens.decimalContent.union(structuralTerminators)
+        self.tokens = tokens
+        self.numberTerminators = tokens.numberEnds.union(structuralTokens).subtracting(backend.endTokens)
+        self.stringTerminators = Set(tokens.stringEnds.filter { $0.value.content == nil }.keys)
 
         let stringContentTokens = tokens.stringContent.subtracting(backend.endTokens)
         self.stringInitialAllowedTokens = stringContentTokens
-        self.stringContinuationAllowedTokens = stringContentTokens.union(stringTerminators)
+        self.stringContinuationAllowedTokens =
+            stringContentTokens
+            .union(tokens.stringEnds.keys)
+            .union(backend.endTokens)
     }
 
     /// Generates a JSON string that conforms to the schema.
@@ -228,8 +317,17 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             }
             try await backend.decode(token)
         }
-        emittedText += text
+        record(text)
         return text
+    }
+
+    /// Adds `text`, which the backend decoded, to the output.
+    ///
+    /// Structure that the model sampled earlier stays known only while the output follows it.
+    private mutating func record(_ text: String) {
+        emittedText += text
+        sampledStructure =
+            sampledStructure.hasPrefix(text) ? String(sampledStructure.dropFirst(text.count)) : ""
     }
 
     private func maxFreeStringTokens() -> Int {
@@ -243,6 +341,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
     private mutating func generateFreeString(maxTokens: Int) async throws -> String {
         var tokens: [Int] = []
+        var end: StructuredGenerationTokenSets.StringEnd?
 
         while backend.remainingTokens > 0, tokens.count < maxTokens {
             let allowed = tokens.isEmpty ? stringInitialAllowedTokens : stringContinuationAllowedTokens
@@ -252,14 +351,17 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                     emittedText + backend.text(of: tokens, after: quoteToken)
                 )
             }
-            if token == quoteToken { break }
-
-            tokens.append(token)
-            try await backend.decode(token)
+            // Only the content before the quotation mark is decoded. The caller writes the mark.
+            end = self.tokens.stringEnds[token]
+            guard let content = end == nil ? token : end?.content else { break }
+            tokens.append(content)
+            try await backend.decode(content)
+            if end != nil { break }
         }
 
         let result = backend.text(of: tokens, after: quoteToken)
-        emittedText += result
+        record(result)
+        sampledStructure = end?.structure ?? ""
         return result
     }
 
@@ -271,7 +373,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     ///   or `nil` when the budget runs out before one is complete.
     private mutating func generateStringChoice(_ choices: [String]) async throws -> (json: String, index: Int?) {
         let escapedChoices = try choices.map { try Self.escapedForJSON($0) }
-        let choice = try await generateIndexedChoice(escapedChoices, terminator: quoteToken)
+        let choice = try await generateIndexedChoice(escapedChoices, terminators: stringTerminators)
         return (choice.text, choice.index)
     }
 
@@ -290,9 +392,9 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     /// Generates one of `candidates`.
     ///
     /// When one choice is complete and longer ones continue it,
-    /// the model selects the complete one by sampling `terminator`,
-    /// which the caller must emit, because this doesn't decode it.
-    /// Without a terminator, the complete choice ends the generation.
+    /// the model selects the complete one by sampling one of `terminators`.
+    /// This doesn't decode it, so the caller must emit the quotation mark.
+    /// Without terminators, the complete choice ends the generation.
     ///
     /// - Returns: The choice the sampled tokens spell, and its position in `candidates`.
     ///   The tokens can decode to other text, like a piece with a leading space,
@@ -301,7 +403,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     ///   the text is what the tokens decode to and the position is `nil`.
     private mutating func generateIndexedChoice(
         _ candidates: [String],
-        terminator: Int? = nil
+        terminators: Set<Int> = []
     ) async throws -> (text: String, index: Int?) {
         guard !candidates.isEmpty else {
             throw ConstrainedGenerationError.tokenizationFailed
@@ -317,6 +419,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
         var prefixes = Array(tokenized.indices)
         var emitted = ""
+        var structure = ""
         var position = 0
 
         while backend.remainingTokens > 0 {
@@ -328,15 +431,18 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 }
             )
             if isComplete {
-                guard let terminator, !allowed.isEmpty else { break }
-                allowed.insert(terminator)
+                guard !terminators.isEmpty, !allowed.isEmpty else { break }
+                allowed.formUnion(terminators)
             }
 
             let token = try await backend.sample(from: allowed)
             if backend.endTokens.contains(token) {
                 throw ConstrainedGenerationError.earlyTermination(emittedText + emitted)
             }
-            if isComplete, token == terminator { break }
+            if isComplete, terminators.contains(token) {
+                structure = tokens.stringEnds[token]?.structure ?? ""
+                break
+            }
             emitted += backend.tokenText(token) ?? ""
             try await backend.decode(token)
 
@@ -347,7 +453,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
         let index = prefixes.first { tokenized[$0].count == position }
         let text = index.map { candidates[$0] } ?? emitted
-        emittedText += text
+        record(text)
+        if !structure.isEmpty { sampledStructure = structure }
         return (text, index)
     }
 
@@ -367,11 +474,12 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     }
 
     private mutating func generateNumber(_ node: GenerationSchema.NumberNode) async throws -> String {
-        let allowedTokens = node.isInteger ? integerTerminators : doubleTerminators
-        let numericTokens = allowedTokens.subtracting(basicTerminators)
+        let numericTokens = node.isInteger ? tokens.integerContent : tokens.decimalContent
+        let allowedTokens = numericTokens.union(numberTerminators)
         var result = ""
         let maxTokens = maxNumberTokens(for: node)
         var generatedTokens = 0
+        var structure = ""
 
         while backend.remainingTokens > 0, generatedTokens < maxTokens {
             let candidates = result.isEmpty ? numericTokens : allowedTokens
@@ -382,14 +490,19 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             if backend.endTokens.contains(token) {
                 throw ConstrainedGenerationError.earlyTermination(emittedText)
             }
-            if basicTerminators.contains(token) { break }
-
             guard let text = backend.tokenText(token) else { break }
+            if !numericTokens.contains(token) {
+                structure = text.filter { !$0.isWhitespace }
+                break
+            }
+
             result += text
-            emittedText += text
+            record(text)
             generatedTokens += 1
             try await backend.decode(token)
         }
+
+        sampledStructure = structure
 
         guard !result.isEmpty else {
             throw ConstrainedGenerationError.numberOutOfRange("Missing number value")
@@ -841,12 +954,11 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             if count > 0 {
                 if canClose {
                     // Model chooses continue vs close.
-                    let choice = try await generateChoice([",", "]"])
-                    if choice == "]" {
-                        output += choice
+                    if try await sampleWhetherToCloseArray() {
+                        output += try await emit("]")
                         return output
                     }
-                    output += choice
+                    output += try await emit(",")
                 } else {
                     // Still below minItems — must emit another element.
                     output += try await emit(",")
@@ -870,6 +982,22 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         return output
     }
 
+    /// Lets the model choose whether an array ends after an item, without decoding the sample.
+    ///
+    /// A token that ended the item, like `",` or `"]`, can already show the choice.
+    /// Otherwise this samples among all tokens that start with a comma or a closing bracket,
+    /// because vocabularies join them to the structure around them.
+    private mutating func sampleWhetherToCloseArray() async throws -> Bool {
+        if sampledStructure.hasPrefix(",") { return false }
+        if sampledStructure.hasPrefix("]") { return true }
+        let closeTokens = tokens.starting(with: "]")
+        let token = try await backend.sample(from: closeTokens.union(tokens.starting(with: ",")))
+        if backend.endTokens.contains(token) {
+            throw ConstrainedGenerationError.earlyTermination(emittedText)
+        }
+        return closeTokens.contains(token)
+    }
+
     /// Probe after `[` when `minItems == 0`: model may close immediately or start an item.
     ///
     /// Samples once among closing tokens and tokens that can start the item type. Choosing
@@ -883,7 +1011,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     private mutating func sampleWhetherToCloseEmptyArray(
         items: GenerationSchema.Node
     ) async throws -> Bool {
-        let closeTokens = tokensMatchingTrimmed("]")
+        let closeTokens = tokens.starting(with: "]")
         var allowed = try itemStartTokens(for: items)
         allowed.formUnion(closeTokens)
         guard !allowed.isEmpty, !closeTokens.isEmpty else {
@@ -893,86 +1021,32 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         return closeTokens.contains(token)
     }
 
-    /// Tokens whose text equals `text` after trimming surrounding whitespace.
-    private func tokensMatchingTrimmed(_ text: String) -> Set<Int> {
-        var tokens = Set<Int>()
-        for token in 0 ..< backend.vocabSize {
-            if backend.isSpecialToken(token) { continue }
-            guard let tokenText = backend.tokenText(token) else { continue }
-            if tokenText.trimmingCharacters(in: .whitespacesAndNewlines) == text {
-                tokens.insert(token)
-            }
-        }
-        return tokens
-    }
-
-    /// Tokens whose text, after leading whitespace, is a non-empty prefix of one of `literals`.
-    private func tokensPrefixing(anyOf literals: [String]) -> Set<Int> {
-        var tokens = Set<Int>()
-        for token in 0 ..< backend.vocabSize {
-            if backend.isSpecialToken(token) { continue }
-            guard let text = backend.tokenText(token) else { continue }
-            let trimmed = text.drop(while: { $0.isWhitespace })
-            guard !trimmed.isEmpty else { continue }
-            if literals.contains(where: { $0.hasPrefix(trimmed) }) {
-                tokens.insert(token)
-            }
-        }
-        return tokens
-    }
-
-    /// Tokens whose first non-whitespace character is `prefix`.
-    private func tokensStarting(with prefix: Character) -> Set<Int> {
-        var tokens = Set<Int>()
-        for token in 0 ..< backend.vocabSize {
-            if backend.isSpecialToken(token) { continue }
-            guard let text = backend.tokenText(token) else { continue }
-            guard let first = text.drop(while: { $0.isWhitespace }).first else { continue }
-            if first == prefix {
-                tokens.insert(token)
-            }
-        }
-        return tokens
-    }
-
     /// Tokens that can begin a JSON value for `node` (empty-array probe).
     private func itemStartTokens(for node: GenerationSchema.Node) throws -> Set<Int> {
         switch node {
         case .string:
-            return tokensStarting(with: "\"")
+            return tokens.starting(with: "\"")
         case .object:
-            return tokensStarting(with: "{")
+            return tokens.starting(with: "{")
         case .array:
-            return tokensStarting(with: "[")
+            return tokens.starting(with: "[")
         case .boolean:
-            return tokensPrefixing(anyOf: ["true", "false"])
+            return tokens.booleanStarts
         case .null:
-            return tokensPrefixing(anyOf: ["null"])
+            return tokens.nullStarts
         case .number(let numberNode):
-            let numeric =
-                numberNode.isInteger
-                ? integerTerminators.subtracting(basicTerminators)
-                : doubleTerminators.subtracting(basicTerminators)
-            // Only tokens that can start a number (digit or minus — not a bare `.`).
-            return Set(
-                numeric.filter { token in
-                    guard let text = backend.tokenText(token),
-                        let first = text.drop(while: { $0.isWhitespace }).first
-                    else { return false }
-                    return first.isNumber || first == "-"
-                }
-            )
+            return numberNode.isInteger ? tokens.integerContent : tokens.decimalStarts
         case .ref(let typeName):
             guard let referenced = schema.defs[typeName] else {
                 throw ConstrainedGenerationError.missingReference(typeName)
             }
             return try itemStartTokens(for: referenced)
         case .anyOf(let variants):
-            var tokens = Set<Int>()
+            var starts = Set<Int>()
             for variant in variants {
-                tokens.formUnion(try itemStartTokens(for: variant))
+                starts.formUnion(try itemStartTokens(for: variant))
             }
-            return tokens
+            return starts
         }
     }
 
