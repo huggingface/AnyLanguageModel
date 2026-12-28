@@ -391,11 +391,15 @@ struct AnthropicResponseDecodingTests {
         return try sseReply(events)
     }
 
-    private static func answer(from session: LanguageModelSession, streaming: Bool) async throws -> String {
+    private static func answer(
+        from session: LanguageModelSession,
+        options: GenerationOptions = GenerationOptions(),
+        streaming: Bool
+    ) async throws -> String {
         if streaming {
-            try await session.streamResponse(to: "Hi").collect().content
+            try await session.streamResponse(to: "Hi", options: options).collect().content
         } else {
-            try await session.respond(to: "Hi").content
+            try await session.respond(to: "Hi", options: options).content
         }
     }
 
@@ -428,7 +432,10 @@ struct AnthropicResponseDecodingTests {
                 return
             }
         } else {
-            #expect(error is AnthropicError, sourceLocation: sourceLocation)
+            guard case LanguageModelSession.GenerationError.decodingFailure = error else {
+                Issue.record("Expected a decoding failure, got \(error)", sourceLocation: sourceLocation)
+                return
+            }
         }
         expectNoSavedResponse(in: session, sourceLocation: sourceLocation)
     }
@@ -523,7 +530,36 @@ struct AnthropicResponseDecodingTests {
         let reply = try Self.reply(content: [text], stopReason: stopReason, streaming: streaming)
         let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
 
-        #expect(try await Self.answer(from: session, streaming: streaming) == "Once upon")
+        let options = GenerationOptions(maximumResponseTokens: 2)
+        #expect(try await Self.answer(from: session, options: options, streaming: streaming) == "Once upon")
+    }
+
+    @Test(arguments: [false, true])
+    func throwsForTextThatIsCutOffAtTheDefaultLimit(streaming: Bool) async throws {
+        let text: [String: Any] = ["type": "text", "text": "Once upon"]
+        let reply = try Self.reply(content: [text], stopReason: "max_tokens", streaming: streaming)
+        let transport = FakeTransport(replies: [reply])
+        let session = LanguageModelSession(model: Self.model(transport))
+
+        let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
+            try await Self.answer(from: session, streaming: streaming)
+        }
+        Self.expectNoAnswerError(error, stopReason: "max_tokens", in: session)
+        #expect("\(error)".contains("maximumResponseTokens"))
+        let body = try JSONDecoder().decode(JSONValue.self, from: transport.bodies[0])
+        #expect(body.objectValue?["max_tokens"] == .int(1024))
+    }
+
+    /// The caller can also set the limit in the extra body.
+    @Test(arguments: [false, true])
+    func keepsTextThatIsCutOffAtALimitInTheExtraBody(streaming: Bool) async throws {
+        let text: [String: Any] = ["type": "text", "text": "Once upon"]
+        let reply = try Self.reply(content: [text], stopReason: "max_tokens", streaming: streaming)
+        let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+        var options = GenerationOptions()
+        options[custom: AnthropicLanguageModel.self] = .init(extraBody: ["max_tokens": 2])
+
+        #expect(try await Self.answer(from: session, options: options, streaming: streaming) == "Once upon")
     }
 
     @Test(arguments: [false, true], ["end_turn", "stop_sequence", nil])
@@ -639,6 +675,9 @@ struct AnthropicResponseDecodingTests {
                 ])
             )
         )
-        #expect(try await Self.answer(from: cutOff, streaming: true) == "Once upon")
+        #expect(
+            try await Self.answer(from: cutOff, options: GenerationOptions(maximumResponseTokens: 2), streaming: true)
+                == "Once upon"
+        )
     }
 }

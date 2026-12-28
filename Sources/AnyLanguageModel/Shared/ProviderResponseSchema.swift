@@ -146,6 +146,17 @@ private func outputTextBlocks(in item: JSONValue) -> [String] {
 /// Returns the value of text that is one complete JSON value.
 ///
 /// Unlike `GeneratedContent(json:)`, this doesn't repair partial JSON.
-private func completeJSON(_ text: String) -> JSONValue? {
+func completeJSON(_ text: String) -> JSONValue? {
     try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
+}
+
+/// Whether text is JSON that lost its end, which `GeneratedContent(json:)` repairs.
+///
+/// Only an object, an array, or a string shows that its end is missing.
+/// Other text, such as `42.` or the bare name of an enumeration's case, isn't cut-off JSON.
+func isCutOffJSON(_ text: String) -> Bool {
+    guard let first = text.first(where: { !$0.isWhitespace }), "{[\"".contains(first),
+        completeJSON(text) == nil, let repaired = try? JSONCompleter().complete(text)
+    else { return false }
+    return completeJSON(repaired) != nil
 }

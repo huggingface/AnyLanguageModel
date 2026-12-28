@@ -31,12 +31,41 @@
     ///
     /// `HTTPClient.shared` doesn't have this problem:
     /// its requests go through a client of the package's own
-    /// that has the same configuration, except that it follows no redirects.
+    /// that has the same configuration, except that it follows no redirects
+    /// and has no read timeout.
+    ///
+    /// A client's own read timeout applies to each pause, before and after the response starts,
+    /// and a request can't change it.
+    /// The shared client's is 90 seconds, which is shorter than some models take to answer.
+    /// Instead, this transport limits each wait for more of a response that has started,
+    /// for `HTTPClient.shared` only, to 180 seconds, or to the request's timeout if that's longer.
+    /// A request that waits longer ends, and throws `HTTPClientError.readTimeout`.
+    /// The response as a whole has no limit.
     extension HTTPClient: HTTPTransport {
         public func send<Return>(
             request: HTTPRequest,
             body: Data?,
             timeout: Duration?,
+            responseHandler: (HTTPResponse, HTTPResponseBody) async throws -> Return
+        ) async throws -> Return {
+            try await send(
+                request: request,
+                body: body,
+                timeout: timeout,
+                sharedPauseLimit: .seconds(180),
+                responseHandler: responseHandler
+            )
+        }
+
+        /// Sends `request` with `body`.
+        ///
+        /// If this is the shared client, it waits for each chunk of the response's body
+        /// for `sharedPauseLimit`, or for `timeout` if that's longer.
+        func send<Return>(
+            request: HTTPRequest,
+            body: Data?,
+            timeout: Duration?,
+            sharedPauseLimit: Duration,
             responseHandler: (HTTPResponse, HTTPResponseBody) async throws -> Return
         ) async throws -> Return {
             guard let scheme = request.scheme, let authority = request.authority, let path = request.path,
@@ -52,9 +81,11 @@
                 attoseconds / 1_000_000_000
             )
             let overflowed = multiplicationOverflowed || additionOverflowed
+            let startLimit = overflowed ? .max : nanoseconds
             // The deadline covers every request that a redirect adds.
-            let deadline = NIODeadline.now() + .nanoseconds(overflowed ? .max : nanoseconds)
-            let client = self === HTTPClient.shared ? sharedClientWithoutRedirects : self
+            let deadline = NIODeadline.now() + .nanoseconds(startLimit)
+            let isShared = self === HTTPClient.shared
+            let client = isShared ? sharedModelClient : self
             var redirects = 0
             var reply = try await client.reply(to: request, body: body, at: url, deadline: deadline)
             while case .redirect(let target) = reply {
@@ -81,9 +112,17 @@
                 ),
                 headerFields: fields
             )
+            guard isShared else {
+                return try await responseHandler(
+                    response,
+                    HTTPResponseBody(received.body.map { Data($0.readableBytesView) })
+                )
+            }
+            let pauseLimit = timeout == nil ? sharedPauseLimit : max(sharedPauseLimit, .nanoseconds(startLimit))
+            let chunks = PauseLimitedBody(body: received.body, limit: TimeAmount(pauseLimit))
             return try await responseHandler(
                 response,
-                HTTPResponseBody(received.body.map { Data($0.readableBytesView) })
+                HTTPResponseBody(chunks.map { Data($0.readableBytesView) })
             )
         }
 
@@ -151,15 +190,65 @@
         }
     }
 
-    /// A client with the shared client's configuration, except that it follows no redirects.
+    /// The shared client's configuration, except that it follows no redirects and has no read timeout.
+    let sharedModelClientConfiguration: HTTPClient.Configuration = {
+        var configuration = HTTPClient.Configuration.singletonConfiguration
+        configuration.redirectConfiguration = .disallow
+        configuration.timeout.read = nil
+        return configuration
+    }()
+
+    /// The client that sends the requests of `HTTPClient.shared`.
     ///
     /// It's never shut down, as it lasts as long as the process,
     /// and it stays private, so that a caller can't shut it down either.
-    private let sharedClientWithoutRedirects: HTTPClient = {
-        var configuration = HTTPClient.Configuration.singletonConfiguration
-        configuration.redirectConfiguration = .disallow
-        return HTTPClient(eventLoopGroup: HTTPClient.defaultEventLoopGroup, configuration: configuration)
-    }()
+    private let sharedModelClient = HTTPClient(
+        eventLoopGroup: HTTPClient.defaultEventLoopGroup,
+        configuration: sharedModelClientConfiguration
+    )
+
+    /// A response's body that throws `HTTPClientError.readTimeout`
+    /// when a wait for its next chunk is longer than `limit`.
+    ///
+    /// Only the time that its reader waits counts, not the time that the reader takes between chunks.
+    private struct PauseLimitedBody: AsyncSequence {
+        let body: HTTPClientResponse.Body
+        let limit: TimeAmount
+
+        func makeAsyncIterator() -> AsyncIterator {
+            AsyncIterator(chunks: body.makeAsyncIterator(), limit: limit)
+        }
+
+        struct AsyncIterator: AsyncIteratorProtocol {
+            var chunks: HTTPClientResponse.Body.AsyncIterator
+            let limit: TimeAmount
+
+            mutating func next() async throws -> ByteBuffer? {
+                // The iterator isn't sendable, but only one child task uses it,
+                // and the group waits for that task to end.
+                nonisolated(unsafe) var chunks = chunks
+                defer { self.chunks = chunks }
+                return try await withThrowingTaskGroup(of: ByteBuffer?.self) { group in
+                    // Canceling the task that waits for the chunk ends the request.
+                    defer { group.cancelAll() }
+                    group.addTask { try await chunks.next() }
+                    group.addTask { [limit] in
+                        // A canceled `Task.sleep` leaves its timer behind until the time it was set for.
+                        // An event loop removes the timer of a canceled task.
+                        let timer = HTTPClient.defaultEventLoopGroup.any().scheduleTask(in: limit) {}
+                        await withTaskCancellationHandler {
+                            _ = try? await timer.futureResult.get()
+                        } onCancel: {
+                            timer.cancel()
+                        }
+                        try Task.checkCancellation()
+                        throw HTTPClientError.readTimeout
+                    }
+                    return try await group.next() ?? nil
+                }
+            }
+        }
+    }
 
     /// The client followed a redirect to another origin.
     private struct CrossOriginRedirect: Error, CustomStringConvertible {
