@@ -992,7 +992,8 @@ to log or limit requests,
 or to answer requests in tests without a network connection.
 
 By default, a model uses `makeDefaultTransport()`,
-which returns a `URLSession` with the default configuration.
+which returns a `URLSession` with the default configuration,
+but without a URL cache.
 With the `AsyncHTTPClient` [trait](#package-traits),
 it returns AsyncHTTPClient's shared `HTTPClient` instead.
 On WASI, there's no default transport,
@@ -1010,6 +1011,17 @@ let model = OllamaLanguageModel(
     transport: URLSession(configuration: configuration)
 )
 ```
+
+A `URLSession` that you pass can have a URL cache.
+A model's requests and responses aren't stored in it,
+so your API key and prompts don't reach its file on disk.
+AnyLanguageModel 1.5.2 and earlier could store them, and an update doesn't remove those entries.
+To remove them, call `URLCache.shared.removeAllCachedResponses()` once,
+and do the same with the cache of a session that you passed.
+The call returns before the entries are gone, so the app must keep running for a few seconds after it.
+A command-line tool can instead delete the complete folder
+`~/Library/Caches/<bundle identifier or process name>`,
+as larger answers are in `fsCachedData` and the key is usually in `Cache.db-wal`.
 
 To write your own transport,
 conform a type to `HTTPTransport`
