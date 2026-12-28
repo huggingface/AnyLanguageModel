@@ -322,8 +322,9 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
             usage.add(response.usageMetadata?.reportedUsage)
 
+            if let error = response.blockedPromptError { throw error }
             guard let firstCandidate = response.candidates.first else {
-                throw GeminiError.noCandidate
+                throw incompleteReplyError(provider: "Gemini", reason: "no candidate")
             }
 
             let parts = partsWithoutThoughts(firstCandidate.content?.parts)
@@ -336,6 +337,12 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 includeUnsignedText: !functionCalls.isEmpty
             )
 
+            try requireAnswer(
+                generating: type,
+                in: parts,
+                hasFunctionCalls: !functionCalls.isEmpty,
+                finishReason: firstCandidate.finishReason
+            )
             if !functionCalls.isEmpty {
                 // Resolve function calls
                 try session.recordToolRound(toolRounds, completed: entries)
@@ -373,7 +380,6 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 }
             } else {
                 // No function calls, extract final text and return
-                try requireAnswer(in: parts, finishReason: firstCandidate.finishReason)
                 let text = earlierText + textPartsText(parts)
 
                 if type == String.self {
@@ -454,9 +460,9 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         let stream: AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> = .init {
             continuation in
             let task = Task { @Sendable in
+                var state = StreamingResponseState<Content>(wrapperProperty: responseSchema.wrapperProperty)
                 do {
                     let headers = buildHeaders()
-                    var state = StreamingResponseState<Content>(wrapperProperty: responseSchema.wrapperProperty)
                     let toolRounds = session.toolRoundLimit(for: "Gemini", options: options)
                     while true {
                         try Task.checkCancellation()
@@ -517,9 +523,12 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         var parts: [GeminiPart] = []
                         var functionCalls: [GeminiFunctionCall] = []
                         var finishReason: String?
+                        var hasCandidate = false
                         for try await chunk in stream {
+                            hasCandidate = hasCandidate || !chunk.candidates.isEmpty
                             finishReason = chunk.candidates.first?.finishReason ?? finishReason
                             state.usage.merge(chunk.usageMetadata?.reportedUsage)
+                            if let error = chunk.blockedPromptError { throw error }
                             var yieldedText = false
                             for part in partsWithoutThoughts(chunk.candidates.first?.content?.parts) {
                                 parts.append(part)
@@ -542,10 +551,16 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 continuation.yield(snapshot)
                             }
                         }
-                        guard !functionCalls.isEmpty else {
-                            try requireAnswer(in: parts, finishReason: finishReason)
-                            break
+                        guard hasCandidate else {
+                            throw incompleteReplyError(provider: "Gemini", reason: "no candidate")
                         }
+                        try requireAnswer(
+                            generating: type,
+                            in: parts,
+                            hasFunctionCalls: !functionCalls.isEmpty,
+                            finishReason: finishReason
+                        )
+                        guard !functionCalls.isEmpty else { break }
                         try Task.checkCancellation()
                         let metadata = try textPartMetadata(parts, includeUnsignedText: true)
                         try session.recordToolRound(toolRounds, completed: state.entries)
@@ -584,6 +599,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
                     continuation.finish()
                 } catch {
+                    RequestUsageChannel.countBeforeThrowing(state.requests)
                     continuation.finish(throwing: error)
                 }
             }
@@ -817,20 +833,39 @@ private func partsWithoutThoughts(_ parts: [GeminiPart]?) -> [GeminiPart] {
 }
 
 /// Throws an error that names the finish reason
-/// if Gemini blocked or cut off a round without function calls before it wrote any text.
+/// if Gemini blocked or cut off a round and the part that arrived isn't usable.
 ///
+/// Function calls arrive whole, so a token limit doesn't cut them off, but any other failure stops them.
 /// An empty round that finished with `STOP`, or without a reason, is a valid empty reply.
-/// Text that was cut off is still a reply.
-private func requireAnswer(in parts: [GeminiPart], finishReason: String?) throws {
-    guard let finishReason, finishReason != "STOP", textPartsText(parts).isEmpty else { return }
+private func requireAnswer<Content>(
+    generating type: Content.Type,
+    in parts: [GeminiPart],
+    hasFunctionCalls: Bool,
+    finishReason: String?
+) throws {
+    let text = textPartsText(parts)
     switch finishReason {
-    case "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII":
+    // Google describes these as content or an account that a safety or use policy blocked.
+    case "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MODEL_ARMOR", "PUP_LIMITED_DISABLED",
+        "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT":
+        guard hasFunctionCalls || type != String.self || text.isEmpty else { return }
         throw LanguageModelSession.GenerationError.guardrailViolation(
-            .init(debugDescription: "Gemini blocked the response with finish reason \(finishReason)")
+            .init(debugDescription: "Gemini blocked the response with finish reason \(finishReason ?? "")")
         )
+    // The model tried to call a tool, so the text before the call isn't the answer.
+    case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS":
+        throw incompleteReplyError(provider: "Gemini", reason: finishReason ?? "")
     default:
-        throw GeminiError.noAnswer(finishReason: finishReason)
+        break
     }
+    let isWhole = finishReason == nil || finishReason == "STOP" || (hasFunctionCalls && finishReason == "MAX_TOKENS")
+    try requireUsableReply(
+        generating: type,
+        provider: "Gemini",
+        cutOffReason: isWhole ? nil : finishReason,
+        text: text,
+        hasToolCalls: hasFunctionCalls
+    )
 }
 
 private func toGeminiFunctionResponse(
@@ -1428,12 +1463,24 @@ private struct GeminiFunctionResponse: Codable, Sendable {
 private struct GeminiGenerateContentResponse: Codable, Sendable {
     var candidates: [GeminiCandidate] { decodedCandidates ?? [] }
     private let decodedCandidates: [GeminiCandidate]?
+    let promptFeedback: GeminiPromptFeedback?
     let usageMetadata: GeminiUsageMetadata?
+
+    /// The error for a prompt that Gemini blocked, in which case there are no candidates.
+    var blockedPromptError: LanguageModelSession.GenerationError? {
+        guard let reason = promptFeedback?.blockReason else { return nil }
+        return .guardrailViolation(.init(debugDescription: "Gemini blocked the prompt with block reason \(reason)"))
+    }
 
     enum CodingKeys: String, CodingKey {
         case decodedCandidates = "candidates"
+        case promptFeedback
         case usageMetadata = "usageMetadata"
     }
+}
+
+private struct GeminiPromptFeedback: Codable, Sendable {
+    let blockReason: String?
 }
 
 private struct GeminiCandidate: Codable, Sendable {
@@ -1479,20 +1526,6 @@ private struct GeminiUsageMetadata: Codable, Sendable {
         case candidatesTokenCount
         case totalTokenCount
         case thoughtsTokenCount
-    }
-}
-
-enum GeminiError: Error, CustomStringConvertible {
-    case noCandidate
-    case noAnswer(finishReason: String)
-
-    var description: String {
-        switch self {
-        case .noCandidate:
-            return "No candidate in response"
-        case .noAnswer(let finishReason):
-            return "No answer in response, which ended with finish reason \(finishReason)"
-        }
     }
 }
 

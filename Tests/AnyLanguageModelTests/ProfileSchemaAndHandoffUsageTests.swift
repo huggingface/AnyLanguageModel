@@ -185,7 +185,8 @@ import Testing
         }
 
         /// A tool round without text yields no snapshot of an enumeration, so none reports its usage.
-        /// Unlike Anthropic, Chat Completions doesn't count usage before it throws a stream error.
+        /// Both providers count usage before they throw a stream error,
+        /// which must not count the earlier model's usage again.
         @Test(arguments: [ProviderStreamErrorTests.Provider.anthropic, .chatCompletions], [false, true])
         func handoffThatFailsWithoutUsageKeepsTheEarlierUsage(
             _ provider: ProviderStreamErrorTests.Provider,

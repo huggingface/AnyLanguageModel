@@ -1377,6 +1377,9 @@ say which API they follow.
   not as a structured segment.
 - A session created from a transcript restores `instructions`
   only when the first entry is instructions with a single text segment.
+- The `localizedDescription` of a `LanguageModelSession.GenerationError`
+  is its context's `debugDescription`, such as a provider's reason.
+  Foundation Models returns a fixed text for each case.
 - Writing the `history` session property from dynamic instructions or a Tool's `call`
   stops the process with a precondition failure.
   Foundation Models 27 ignores the write.
@@ -2031,6 +2034,18 @@ let session = LanguageModelSession(model: model, tools: [WeatherTool()])
 let response = try await session.respond {
     Prompt("What's the weather like in San Francisco?")
 }
+```
+
+The Messages API requires a token limit in each request.
+Without `maximumResponseTokens`, the limit is 1024 tokens,
+and a response that is cut off there throws `LanguageModelSession.GenerationError.decodingFailure`.
+Set the option for longer answers:
+
+```swift
+let response = try await session.respond(
+    to: "Write a detailed travel guide to San Francisco",
+    options: GenerationOptions(maximumResponseTokens: 8192)
+)
 ```
 
 You can include images with your prompt.

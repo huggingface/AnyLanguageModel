@@ -171,12 +171,22 @@ public struct GenerationOptions: Sendable, Equatable {
     /// The maximum number of tokens the model is allowed to produce in its response.
     ///
     /// If the model produce `maximumResponseTokens` before it naturally completes its response,
-    /// the response will be terminated early. No error will be thrown. This property
-    /// can be used to protect against unexpectedly verbose responses and runaway generations.
+    /// the response will be terminated early. No error will be thrown for a text response.
+    /// The OpenAI, Open Responses, Anthropic, and Gemini models throw
+    /// ``LanguageModelSession/GenerationError/decodingFailure(_:)``
+    /// if the part that arrived isn't usable:
+    /// a structured response that isn't complete, a reply without text, or a tool call.
+    /// Gemini sends each tool call whole, so its tool calls still run.
+    /// This property can be used to protect against unexpectedly verbose responses and runaway generations.
     ///
     /// If no value is specified, then the model is allowed to produce the longest answer
     /// its context size supports. If the response exceeds that limit without terminating,
     /// an error will be thrown.
+    /// The hosted models differ.
+    /// The OpenAI, Open Responses, and Gemini models leave the limit to the provider,
+    /// and return the text that arrived before it.
+    /// The Anthropic model asks for at most 1024 tokens, and throws
+    /// ``LanguageModelSession/GenerationError/decodingFailure(_:)`` if that cuts off the response.
     public var maximumResponseTokens: Int?
 
     /// The tool calling requirements.

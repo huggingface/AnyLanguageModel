@@ -541,9 +541,9 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
         let stream = AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> {
             continuation in
             let task = Task {
+                var state = StreamingResponseState<Content>(wrapperProperty: responseSchema.wrapperProperty)
                 do {
                     var inFlightMessages: [OpenResponsesMessage] = []
-                    var state = StreamingResponseState<Content>(wrapperProperty: responseSchema.wrapperProperty)
                     let toolRounds = session.toolRoundLimit(for: "Open Responses", options: options)
                     while true {
                         try Task.checkCancellation()
@@ -603,6 +603,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             )
                         var toolCalls: [OpenResponsesToolCall] = []
                         var refusal = ResponsesStreamRefusal()
+                        var cutOffReason: String?
                         responseEvents: for try await event in events {
                             switch event {
                             case .outputTextDelta(let delta):
@@ -615,8 +616,9 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 refusal.appendDelta(delta)
                             case .refusalDone(let message):
                                 refusal.appendDone(message)
-                            case .completed(let response):
+                            case .completed(let response, let isIncomplete):
                                 state.usage.merge(response?.usage?.reportedUsage)
+                                cutOffReason = response?.cutOffReason ?? (isIncomplete ? "incomplete" : nil)
                                 refusal.recordCompletedOutput(response?.output)
                                 if refusal.message != nil {
                                     if !state.usage.isEmpty {
@@ -654,19 +656,26 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                     continuation.yield(snapshot)
                                 }
                                 break responseEvents
-                            case .failed(let failure):
+                            case .failed(let response):
+                                state.usage.merge(response?.usage?.reportedUsage)
                                 throw OpenResponsesLanguageModelError.streamFailed(
-                                    code: failure?.code,
-                                    message: failure?.message
+                                    code: response?.error?.code,
+                                    message: response?.error?.message
                                 )
                             case .ignored:
                                 break
                             }
                         }
                         if let refusalMessage = refusal.message {
-                            RequestUsageChannel.countBeforeThrowing(state.requests)
                             throw providerRefusalError(provider: "Open Responses", message: refusalMessage)
                         }
+                        try requireUsableReply(
+                            generating: type,
+                            provider: "Open Responses",
+                            cutOffReason: cutOffReason,
+                            text: state.text,
+                            hasToolCalls: !toolCalls.isEmpty
+                        )
                         guard !toolCalls.isEmpty else { break }
                         try Task.checkCancellation()
                         try session.recordToolRound(toolRounds, completed: state.entries)
@@ -712,6 +721,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                     }
                     continuation.finish()
                 } catch {
+                    RequestUsageChannel.countBeforeThrowing(state.requests)
                     continuation.finish(throwing: error)
                 }
             }
@@ -738,7 +748,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
         var earlierText = ""
         // The text of the final round, which replay sends as the response.
         var roundText = ""
-        var lastResponse: OpenResponsesAPI.Response?
+        var structuredText: String?
         var inFlightMessages: [OpenResponsesMessage] = []
         let url = baseURL.appendingPathComponent("responses")
 
@@ -800,8 +810,20 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
             }
 
             let toolCalls = extractToolCallsFromOutput(resp.output)
-            lastResponse = resp
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
+            if resp.status == "failed" {
+                throw OpenResponsesLanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
+            }
+            if type != String.self {
+                structuredText = structuredResponseText(outputText: resp.outputText, output: resp.output)
+            }
+            try requireUsableReply(
+                generating: type,
+                provider: "Open Responses",
+                cutOffReason: resp.cutOffReason,
+                text: type == String.self ? roundText : structuredText ?? "",
+                hasToolCalls: !toolCalls.isEmpty
+            )
             if !toolCalls.isEmpty {
                 if let output = resp.output {
                     for item in output {
@@ -865,11 +887,8 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                 providerMetadata: responseContentMetadata(text, roundText: roundText)
             )
         }
-        if let jsonString = structuredResponseText(
-            outputText: lastResponse?.outputText,
-            output: lastResponse?.output
-        ) {
-            let generatedContent = try responseSchema.content(json: jsonString)
+        if let structuredText {
+            let generatedContent = try responseSchema.content(json: structuredText)
             let content = try type.init(generatedContent)
             return LanguageModelSession.Response(
                 content: content,
@@ -1036,7 +1055,11 @@ private enum OpenResponsesAPI {
         let output: [JSONValue]?
         let usage: ResponsesUsage?
         let outputText: String?
-        let error: OpenResponsesError?
+        let error: ResponseStreamFailure?
+        let status: String?
+        let incompleteDetails: ResponsesIncompleteDetails?
+
+        var cutOffReason: String? { responsesCutOffReason(status: status, details: incompleteDetails) }
 
         private enum CodingKeys: String, CodingKey {
             case id
@@ -1044,13 +1067,9 @@ private enum OpenResponsesAPI {
             case usage
             case outputText = "output_text"
             case error
+            case status
+            case incompleteDetails = "incomplete_details"
         }
-    }
-
-    struct OpenResponsesError: Decodable, Sendable {
-        let message: String?
-        let type: String?
-        let code: String?
     }
 }
 
@@ -1414,7 +1433,7 @@ private func resolveToolCalls(
 ) async throws -> (calls: Transcript.ToolCalls, outcome: OpenResponsesToolResolutionOutcome) {
     var transcriptCalls: [Transcript.ToolCall] = []
     for c in toolCalls {
-        let args = (c.arguments.flatMap { try? GeneratedContent(json: $0) } ?? GeneratedContent(properties: [:]))
+        let args = try toolArguments(json: c.arguments, tool: c.name, provider: "Open Responses")
         transcriptCalls.append(Transcript.ToolCall(id: c.id, toolName: c.name, arguments: args))
     }
     let callsEntry = Transcript.ToolCalls(transcriptCalls, providerMetadata: providerMetadata)
@@ -1440,8 +1459,8 @@ private enum OpenResponsesStreamEvent: Decodable, Sendable {
     case outputTextDelta(String)
     case refusalDelta(String)
     case refusalDone(String)
-    case completed(OpenResponsesAPI.Response?)
-    case failed(ResponseStreamFailure?)
+    case completed(OpenResponsesAPI.Response?, isIncomplete: Bool)
+    case failed(FailedResponse?)
     case ignored
 
     init(from decoder: Decoder) throws {
@@ -1458,10 +1477,13 @@ private enum OpenResponsesStreamEvent: Decodable, Sendable {
             }
         case "response.refusal.done":
             self = .refusalDone(try c.decodeIfPresent(String.self, forKey: .refusal) ?? "")
-        case "response.completed":
-            self = .completed(try c.decodeIfPresent(OpenResponsesAPI.Response.self, forKey: .response))
+        case "response.completed", "response.incomplete":
+            self = .completed(
+                try c.decodeIfPresent(OpenResponsesAPI.Response.self, forKey: .response),
+                isIncomplete: type == "response.incomplete"
+            )
         case "response.failed":
-            self = .failed(ResponseStreamFailure(from: c, forKey: .response))
+            self = .failed(try c.decodeIfPresent(FailedResponse.self, forKey: .response))
         default:
             self = .ignored
         }
@@ -1482,7 +1504,8 @@ public enum OpenResponsesLanguageModelError: LocalizedError, Sendable {
     /// The API returned no JSON for structured output.
     case noResponseGenerated
 
-    /// The server sent a `response.failed` event while streaming.
+    /// The server sent a `response.failed` event while streaming,
+    /// or a response with the status `failed`.
     ///
     /// - Parameters:
     ///   - code: The error code from the failed response, if the server sent one.

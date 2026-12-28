@@ -2847,7 +2847,19 @@ extension LanguageModelSession {
         case concurrentRequests(Context)
         case refusal(Refusal, Context)
 
-        public var errorDescription: String? { nil }
+        /// The `debugDescription` of the error's context, which says what the provider or model reported.
+        ///
+        /// Foundation Models returns a fixed text for each case instead,
+        /// and gives the `debugDescription` only when you print the error.
+        public var errorDescription: String? {
+            switch self {
+            case .exceededContextWindowSize(let context), .assetsUnavailable(let context),
+                .guardrailViolation(let context), .unsupportedGuide(let context),
+                .unsupportedLanguageOrLocale(let context), .decodingFailure(let context),
+                .rateLimited(let context), .concurrentRequests(let context), .refusal(_, let context):
+                return context.debugDescription
+            }
+        }
         public var recoverySuggestion: String? { nil }
         public var failureReason: String? { nil }
     }
