@@ -22,6 +22,23 @@ extension URLSessionExtensionsTests {
             #expect(URLSession.makeWithoutCache().configuration.urlCache == nil)
         }
 
+        /// A URL session adds `no-cache` for this policy only to a request without a `Cache-Control` field.
+        @Test(arguments: [(nil, "no-cache, no-store"), ("max-age=60", "max-age=60, no-store")], [true, false])
+        func aRequestKeepsTheSessionsCachePolicy(field: (value: String?, sent: String), inSession: Bool) async throws {
+            let server = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
+            defer { server.stop() }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            if inSession { configuration.httpAdditionalHeaders = field.value.map { ["Cache-Control": $0] } }
+            var request = HTTPRequest(url: server.url)
+            if !inSession { request.headerFields[.cacheControl] = field.value }
+
+            _ = try await URLSession(configuration: configuration)
+                .send(request: request, body: nil, timeout: .seconds(10)) { _, body in try await body.collect() }
+
+            #expect(server.requests.first?.headerFields["cache-control"] == field.sent)
+        }
+
         /// A gateway can read directives that the caller's session adds to each request.
         @Test(arguments: ["Cache-Control", "cache-control", "CACHE-CONTROL"], [nil, "no-cache"])
         func aRequestKeepsTheSessionsCacheControl(name: String, value: String?) async throws {
@@ -334,6 +351,42 @@ extension URLSessionExtensionsTests {
 
                 #expect(status == 308)
                 #expect(server.requests.count == 1)
+            }
+
+            /// A delegate that starts or cancels each task when the session creates it.
+            private final class EagerDelegate: NSObject, URLSessionTaskDelegate {
+                private let cancels: Bool
+
+                init(cancels: Bool) { self.cancels = cancels }
+
+                func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+                    guard cancels else { return task.resume() }
+                    task.cancel()
+                    // The message that the task has ended goes out before the transport sets its own delegate.
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+            }
+
+            @Test(arguments: [true, false])
+            func aTaskStartedOrCancelledWhenItsCreatedThrows(cancels: Bool) async throws {
+                let server = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
+                defer { server.stop() }
+                let delegate = EagerDelegate(cancels: cancels)
+                let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+                defer { session.invalidateAndCancel() }
+
+                let error = await #expect(throws: (any Error).self) {
+                    try await session.send(request: HTTPRequest(url: server.url), body: nil, timeout: .seconds(10)) {
+                        _,
+                        body in try await body.collect()
+                    }
+                }
+
+                if cancels {
+                    #expect((error as? URLError)?.code == .cancelled)
+                } else {
+                    #expect((error as? HTTPTransportError)?.kind == .invalidRequest)
+                }
             }
 
             @Test(arguments: [nil, "no-cache", "max-age=60", "No-Store"])

@@ -103,7 +103,7 @@ Add this package to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.5.2")
+    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.5.3")
 ]
 ```
 
@@ -134,7 +134,7 @@ To enable specific traits, specify them in your package's dependencies:
 dependencies: [
     .package(
         url: "https://github.com/huggingface/AnyLanguageModel.git",
-        from: "1.5.2",
+        from: "1.5.3",
         traits: ["CoreML", "MLX"] // Enable CoreML and MLX support
     )
 ]
@@ -151,7 +151,7 @@ dependencies: [
 > dependencies: [
 >     .package(
 >         url: "https://github.com/huggingface/AnyLanguageModel.git",
->         from: "1.5.2",
+>         from: "1.5.3",
 >         traits: ["CoreML", "MLX", "Llama"]
 >     ),
 >     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.0.0"),           // CoreML
@@ -1050,6 +1050,8 @@ The transport sends the request
 and gives the response to `responseHandler`,
 which reads the body as it arrives.
 The request ends when the handler returns.
+A transport that calls `URLSession` itself must keep requests out of its URL cache,
+for example with a session whose configuration has no `urlCache`.
 This transport prints each request and its response status,
 then passes the request to another transport:
 
@@ -1502,7 +1504,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.2",
+    from: "1.5.3",
     traits: ["CoreML"]
 )
 ```
@@ -1644,7 +1646,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.2",
+    from: "1.5.3",
     traits: ["MLX"]
 )
 ```
@@ -1695,7 +1697,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.2",
+    from: "1.5.3",
     traits: ["Llama"]
 )
 ```

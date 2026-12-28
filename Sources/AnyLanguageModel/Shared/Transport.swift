@@ -36,6 +36,8 @@ public protocol HTTPTransport: Sendable {
     /// - It doesn't follow a redirect that changes the scheme, the host, or the port.
     ///   It passes the redirect response to `responseHandler` instead,
     ///   or throws without calling it.
+    /// - It keeps requests and responses out of URL caches,
+    ///   for example by using a `URLSession` whose configuration has no `urlCache`.
     ///
     /// The package can't check a transport that you write,
     /// so keeping to the contract is up to that transport.
@@ -229,6 +231,7 @@ func haveSameOrigin(_ first: URL, _ second: URL) -> Bool {
     @available(*, deprecated, message: "Use HTTPTransport, and makeDefaultTransport() for the default.")
     public typealias HTTPSession = URLSession
 
+    /// Returns a URL session with the default configuration, but without a URL cache.
     @available(*, deprecated, message: "Use makeDefaultTransport(), which returns any HTTPTransport.")
     public func makeDefaultSession() -> HTTPSession {
         return URLSession.makeWithoutCache()
