@@ -173,16 +173,17 @@ struct StructuredGenerationBudgetTests {
     }
 
     /// Numbers can't be cut, and these take 10 tokens each, more than the typical size.
+    /// They have no zeros, because the model could start one with a zero after a string that is cut.
     @Test func longNumbersCloseWithEveryBudget() async throws {
         let integer = GenerationSchema.Node.number(.integer(description: nil, bounds: .unbounded))
         let words = Array(repeating: "word", count: 12).joined(separator: " ")
         func list(_ item: String) -> String { Array(repeating: item, count: 60).joined(separator: ",") }
-        let item = #"{"at":1700000000,"by":1700000000,"in":1700000000,"to":1700000000}"#
+        let item = #"{"at":1711111111,"by":1711111111,"in":1711111111,"to":1711111111}"#
         let cases = [
             // In the items, more in the items than the margin covers, the same in inner arrays,
-            // after a string, after an array, and after two strings that never end
+            // after a string, after a string in the items, after an array, and after two strings that never end
             (
-                #"{"times":[\#(list(#"{"at":1700000000,"to":1700000000}"#))]}"#,
+                #"{"times":[\#(list(#"{"at":1711111111,"to":1711111111}"#))]}"#,
                 object(["times": array(of: object(["at": integer, "to": integer]))])
             ),
             (
@@ -194,15 +195,19 @@ struct StructuredGenerationBudgetTests {
                 array(of: array(of: object(["at": integer, "by": integer, "in": integer, "to": integer])))
             ),
             (
-                #"{"items":[\#(list(#"{"x":"\#(words)","y":1700000000}"#))]}"#,
+                #"{"items":[\#(list(#"{"x":"\#(words)","y":1711111111}"#))]}"#,
                 object(["items": array(of: object(["x": freeString, "y": integer]))])
             ),
             (
-                #"{"x":[\#(list("\"\(words)\""))],"y":1700000000}"#,
+                #"{"items":[\#(list(#"{"x":"\#(words) \#(words)","at":1711111111,"by":1711111111,"to":1711111111}"#))]}"#,
+                object(["items": array(of: object(["x": freeString, "at": integer, "by": integer, "to": integer]))])
+            ),
+            (
+                #"{"x":[\#(list("\"\(words)\""))],"y":1711111111}"#,
                 object(["x": array(of: freeString), "y": integer])
             ),
             (
-                #"{"x":"\#(text("a", 600))","p":"\#(text("a", 600))","y":1700000000}"#,
+                #"{"x":"\#(text("a", 600))","p":"\#(text("a", 600))","y":1711111111}"#,
                 object(["x": freeString, "p": freeString, "y": integer])
             ),
         ]
@@ -267,7 +272,7 @@ struct StructuredGenerationBudgetTests {
     @Test func longInnerArrayLeavesRoomForShortOnes() async throws {
         let integer = GenerationSchema.Node.number(.integer(description: nil, bounds: .unbounded))
         func row(_ count: Int) -> String {
-            "[" + Array(repeating: "1700000000", count: count).joined(separator: ",") + "]"
+            "[" + Array(repeating: "1711111111", count: count).joined(separator: ",") + "]"
         }
         let target = "[" + ([row(30)] + Array(repeating: row(2), count: 5)).joined(separator: ",") + "]"
         #expect(try await generate(target, root: array(of: array(of: integer)), budget: 512).json == target)
@@ -641,7 +646,7 @@ private struct TextBackend: TokenBackend {
             if character == " " || character.isLetter { word.append(character) }
         }
         let texts =
-            "\",}]:{[0123456789abcdefghijklmnopqrstuvwxyz".map { String($0) } + words.filter { $0.count > 1 }.sorted()
+            "\",}]:{[1234567890abcdefghijklmnopqrstuvwxyz".map { String($0) } + words.filter { $0.count > 1 }.sorted()
         self.init(texts: texts, budget: budget) { allowed, decoded in
             let rest = target.dropFirst(decoded.count)
             return allowed.filter { rest.hasPrefix(texts[$0]) }.max { texts[$0].count < texts[$1].count }

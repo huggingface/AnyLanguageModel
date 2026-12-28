@@ -1042,7 +1042,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             // The product can't overflow after the clamp, and no token limit is as large.
             let tokensAfterItem = 1 + min(max(0, minItems - count), 1 << 20) * itemTokens
             let extraTokensBefore = extraNumberTokens
-            output += try await generateNode(node.items, leaving: tokensAfterItem)
+            // Strings in the item leave room for long numbers after them.
+            output += try await generateNode(node.items, leaving: tokensAfterItem + extraItemTokens[extra].tokens)
             extraItemTokens[extra].tokens = max(
                 extraItemTokens[extra].tokens,
                 extraNumberTokens - extraTokensBefore - numberMargin
