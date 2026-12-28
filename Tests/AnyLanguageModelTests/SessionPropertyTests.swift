@@ -7,6 +7,8 @@ import Testing
 extension SessionPropertyValues {
     @SessionPropertyEntry var revision = 0
     @SessionPropertyEntry var optionalSelection: String? = nil
+    @SessionPropertyEntry var optionalTone: String? = "warm"
+    @SessionPropertyEntry var nestedOptional: Int?? = .some(.none)
     @SessionPropertyEntry var items: [Int] = []
     @SessionPropertyEntry var mode: SessionPropertyMode = .first
     @SessionPropertyEntry var counter = SessionPropertyCounter()
@@ -234,6 +236,58 @@ struct SessionPropertyTests {
         #expect(session.properties.mode == .second)
     }
 
+    /// As in Foundation Models, an optional property reads its default until it's set,
+    /// and a property set to `nil` stays `nil`.
+    @Test func optionalPropertiesReadTheirDefaultUntilSet() {
+        let session = LanguageModelSession(model: SessionPropertyFixtureModel())
+        #expect(session.properties.optionalTone == "warm")
+        session.properties.optionalTone = nil
+        #expect(session.properties.optionalTone == nil)
+        session.properties.optionalTone = "cool"
+        #expect(session.properties.optionalTone == "cool")
+        session.properties.optionalTone = nil
+        #expect(session.properties.optionalTone == nil)
+
+        // Setting `nil` before the first read also replaces the default.
+        let other = LanguageModelSession(model: SessionPropertyFixtureModel())
+        other.properties.optionalTone = nil
+        #expect(other.properties.optionalTone == nil)
+
+        // A change in place starts from the default.
+        let appended = LanguageModelSession(model: SessionPropertyFixtureModel())
+        appended.properties.optionalTone?.append("er")
+        #expect(appended.properties.optionalTone == "warmer")
+    }
+
+    @Test func nestedOptionalPropertiesKeepEachLevel() {
+        let session = LanguageModelSession(model: SessionPropertyFixtureModel())
+        #expect(session.properties.nestedOptional == .some(.none))
+        session.properties.nestedOptional = .none
+        #expect(session.properties.nestedOptional == .none)
+        session.properties.nestedOptional = .some(.none)
+        #expect(session.properties.nestedOptional == .some(.none))
+        session.properties.nestedOptional = 3
+        #expect(session.properties.nestedOptional == 3)
+    }
+
+    @Test func optionalDefaultsAreEvaluatedOncePerSession() {
+        let session = LanguageModelSession(model: SessionPropertyFixtureModel())
+        let evaluations = Locked(0)
+        CountedOptionalKey.$evaluations.withValue(evaluations) {
+            #expect(session.properties[CountedOptionalKey.self] == 1)
+            #expect(session.properties[CountedOptionalKey.self] == 1)
+        }
+        #expect(evaluations.withLock { $0 } == 1)
+    }
+
+    /// A nested profile and its dynamic instructions read the default, and then an explicit `nil`.
+    @Test func nestedProfilesReadOptionalDefaults() {
+        let session = LanguageModelSession(profile: OptionalToneProfile())
+        #expect(session.resolvedRequestContext().instructions?.description == "Profile warm, instructions warm")
+        session.properties.optionalTone = nil
+        #expect(session.resolvedRequestContext().instructions?.description == "Profile none, instructions none")
+    }
+
     @Test func historyObservationTracksSessionTranscriptChanges() async throws {
         let session = LanguageModelSession(model: CompletingSessionPropertyModel())
         let changed = Locked(false)
@@ -427,6 +481,40 @@ private enum BasePropertyKey: SessionPropertyKey {
 private enum DerivedPropertyKey: SessionPropertyKey {
     static var defaultValue: Int {
         SessionPropertyBinding.values![BasePropertyKey.self]
+    }
+}
+
+private enum CountedOptionalKey: SessionPropertyKey {
+    @TaskLocal static var evaluations: Locked<Int>?
+
+    static var defaultValue: Int? {
+        evaluations?.withLock {
+            $0 += 1
+            return $0
+        }
+    }
+}
+
+private struct OptionalToneProfile: LanguageModelSession.DynamicProfile {
+    var body: some LanguageModelSession.DynamicProfile {
+        OptionalToneLeafProfile().model(SessionPropertyFixtureModel())
+    }
+}
+
+private struct OptionalToneLeafProfile: LanguageModelSession.DynamicProfile {
+    @LanguageModelSession.SessionProperty(\.optionalTone) private var tone
+
+    var body: some LanguageModelSession.DynamicProfile {
+        LanguageModelSession.Profile { OptionalToneInstructions(profileTone: tone) }
+    }
+}
+
+private struct OptionalToneInstructions: DynamicInstructions {
+    let profileTone: String?
+    @SessionProperty(\.optionalTone) private var tone
+
+    var body: some DynamicInstructions {
+        Instructions("Profile \(profileTone ?? "none"), instructions \(tone ?? "none")")
     }
 }
 
