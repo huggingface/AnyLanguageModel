@@ -530,10 +530,8 @@
                 includeSchemaInPrompt: includeSchemaInPrompt
             )
 
-            let generationConfig = try limited(
-                toStructuredGenerationConfig(options),
-                promptTokenCount: promptTokens.count
-            )
+            let requestedConfig = toStructuredGenerationConfig(options)
+            let generationConfig = try limited(requestedConfig, promptTokenCount: promptTokens.count)
 
             return try await generationSerializer.run {
                 await model.resetState()
@@ -552,7 +550,9 @@
                     endTokens: endTokens
                 )
                 var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema, tokenCache: tokenCache)
-                let json = try await generator.generate()
+                let json = try await generator.generate(
+                    isLimitedByContext: generationConfig.maxNewTokens < requestedConfig.maxNewTokens
+                )
                 return (
                     json,
                     LocalGenerationUsage(

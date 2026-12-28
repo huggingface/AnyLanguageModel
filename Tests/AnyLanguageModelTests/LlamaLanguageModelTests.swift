@@ -25,6 +25,39 @@ import Testing
             #expect(cpuOnlyModel.gpuLayers == 0)
         }
 
+        /// The context has less room than the default limit of 512 tokens,
+        /// and a response that needs more room than that throws an error that names the context.
+        @Test func structuredResponseStaysWithinTheContext() async throws {
+            var options = GenerationOptions(sampling: .greedy)
+            options[custom: LlamaLanguageModel.self] = .init(contextSize: 256)
+            let text = DynamicGenerationSchema(type: String.self)
+            func schema(_ keys: Int) throws -> GenerationSchema {
+                let properties = (0 ..< keys).map { DynamicGenerationSchema.Property(name: "text\($0)", schema: text) }
+                return try GenerationSchema(root: .init(name: "Notes", properties: properties), dependencies: [])
+            }
+            let prompt = Prompt("Write a very long story about a lighthouse, with as much detail as you can.")
+
+            let response = try await LanguageModelSession(model: model).respond(
+                to: prompt,
+                schema: schema(1),
+                includeSchemaInPrompt: false,
+                options: options
+            )
+            #expect(response.usage.output.totalTokenCount < 256)
+
+            await #expect {
+                try await LanguageModelSession(model: model).respond(
+                    to: prompt,
+                    schema: schema(60),
+                    includeSchemaInPrompt: false,
+                    options: options
+                )
+            } throws: { error in
+                guard case LanguageModelSession.GenerationError.exceededContextWindowSize = error else { return false }
+                return true
+            }
+        }
+
         /// A cancelled request throws, and no response goes into the transcript.
         @Test func cancellationBeforeGenerationThrows() async throws {
             let session = LanguageModelSession(model: model)
