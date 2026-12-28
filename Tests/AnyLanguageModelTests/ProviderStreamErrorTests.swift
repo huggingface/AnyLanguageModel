@@ -98,6 +98,29 @@ struct ProviderStreamErrorTests {
         #expect(error.description.contains(provider.failure))
     }
 
+    @Test(arguments: [false, true])
+    func anthropicCountsUsageBeforeStreamError(includePartial: Bool) async throws {
+        let provider = Provider.anthropic
+        let start = """
+            {"type":"message_start","message":{"id":"fixture","type":"message","role":"assistant",\
+            "model":"fixture","content":[],"usage":{"input_tokens":13,"output_tokens":1}}}
+            """
+        let events = [start] + (includePartial ? [provider.partial] : []) + [provider.failure]
+        let chunks = events.map { "data: \($0)\n\n" }
+        let transport = FakeTransport(replies: [.init(chunks: chunks)])
+        let session = LanguageModelSession(model: provider.model(transport: transport))
+        var snapshots: [String] = []
+        let error = try await #require(throws: HTTPTransportError.self) {
+            for try await snapshot in session.streamResponse(to: "Question") {
+                snapshots.append(snapshot.content)
+            }
+        }
+        #expect(error.kind == .providerError)
+        #expect(snapshots == (includePartial ? ["Partial answer"] : []))
+        #expect(session.usage.input.totalTokenCount == 13)
+        #expect(session.usage.output.totalTokenCount == 1)
+    }
+
     @Test(arguments: Provider.allCases)
     func informationalAndUnknownEventsStillAllowNormalCompletion(provider: Provider) async throws {
         let events = [
