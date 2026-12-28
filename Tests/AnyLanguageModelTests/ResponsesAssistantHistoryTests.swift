@@ -1188,6 +1188,8 @@ struct ResponsesAssistantHistoryTests {
     private final class CancelledRoundTransport: HTTPTransport {
         private let fake: FakeTransport
         private let requests = Locked(0)
+        /// Sent when the request that waits for cancellation arrives.
+        let isWaiting = Signal()
 
         init(_ fake: FakeTransport) { self.fake = fake }
 
@@ -1202,6 +1204,7 @@ struct ResponsesAssistantHistoryTests {
                 return $0
             }
             if count == 2 {
+                isWaiting.send()
                 try await Task.sleep(for: .seconds(3600))
                 throw CancellationError()
             }
@@ -1238,15 +1241,17 @@ struct ResponsesAssistantHistoryTests {
         let session = LanguageModelSession(model: model, tools: [WeatherTool()])
         session.transcriptErrorHandlingPolicy = .preserveTranscript
         let stream = session.streamResponse(to: "Weather?")
-        // Cancels once the session has the first round's outputs, before the second round ends.
+        // Cancels once the session has the first round's outputs and the second round's request is sent.
+        // A cancellation before that request would leave the wait to the next turn's request.
         let turn = Task {
             for try await snapshot in stream
             where snapshot.transcriptEntries.contains(where: { if case .toolOutput = $0 { true } else { false } }) {
+                await transport.isWaiting.wait()
                 withUnsafeCurrentTask { $0?.cancel() }
             }
         }
         _ = await turn.result
-        while session.isResponding { try await Task.sleep(for: .milliseconds(1)) }
+        try await waitUntil { !session.isResponding }
 
         _ = try await session.streamResponse(to: "Thanks").collect()
 

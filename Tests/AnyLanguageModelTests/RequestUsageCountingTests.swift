@@ -52,9 +52,17 @@ struct RequestUsageCountingTests {
     }
 
     @Test func aCancelledResponseKeepsWhatItsRequestsReported() async throws {
-        let session = LanguageModelSession(model: Self.reporting(then: { try await Task.sleep(for: .seconds(30)) }))
+        let reported = Signal()
+        let session = LanguageModelSession(
+            model: Self.reporting(then: {
+                reported.send()
+                try await Task.sleep(for: .seconds(3600))
+            })
+        )
         let task = Task { try await session.respond(to: "Hi") }
-        while session.usage == .zero { try await Task.sleep(for: .milliseconds(5)) }
+        await reported.wait()
+        // The session counts the request while the response is still running.
+        #expect(session.usage == Self.request)
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
         #expect(session.usage == Self.request)
