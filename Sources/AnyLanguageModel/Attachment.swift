@@ -37,12 +37,19 @@ public struct ImageAttachmentContent: Sendable, Equatable {
         }
     }
 
+    #if canImport(CoreGraphics) && canImport(ImageIO)
+        private static func makeImageSource(url: URL) -> CGImageSource? {
+            guard WebImage.isWebURL(url) else { return CGImageSourceCreateWithURL(url as CFURL, nil) }
+            return WebImage.data(at: url).flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }
+        }
+    #endif
+
     func makeSegment(id: String) throws -> Transcript.ImageSegment {
         switch source {
         case .url(let url, let orientation):
             #if canImport(CoreGraphics) && canImport(ImageIO)
                 if let orientation {
-                    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                    guard let source = Self.makeImageSource(url: url),
                         let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
                     else {
                         throw Transcript.ImageEncodingError.imageConversionFailed
@@ -89,6 +96,11 @@ extension Attachment where Content == ImageAttachmentContent {
             content = .init(source: .image(image, orientation: orientation))
         }
 
+        /// Creates an attachment for the image at a URL.
+        ///
+        /// If AnyLanguageModel loads an image from the web itself,
+        /// for example to apply `orientation` or for an MLX model,
+        /// it uses no URL cache, so neither the image nor its URL is stored in one.
         public init(imageURL: URL, orientation: CGImagePropertyOrientation? = nil) {
             // Preserve the URL itself; its bytes are not read merely by constructing a prompt.
             content = .init(source: .url(imageURL, orientation: orientation?.rawValue))
