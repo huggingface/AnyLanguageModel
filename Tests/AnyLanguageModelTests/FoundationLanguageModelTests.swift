@@ -146,14 +146,19 @@ import Testing
         @Test func unloadDuringLoadDiscardsTheResult() async throws {
             guard #available(macOS 27.0, iOS 27.0, visionOS 27.0, watchOS 27.0, *) else { return }
             let counter = Counter()
+            let started = Signal()
+            let release = Signal()
             let model = FoundationLanguageModel {
                 await counter.increment()
-                try await Task.sleep(for: .milliseconds(50))
+                started.send()
+                // Returns a model even though `unload()` cancels this factory.
+                await release.wait()
                 return FoundationModels.PrivateCloudComputeLanguageModel()
             }
             let load = Task { try await model.load() }
-            try await Task.sleep(for: .milliseconds(10))
+            await started.wait()
             await model.unload()
+            release.send()
             _ = try? await load.value
             #expect(await model.isLoaded == false)
             #expect(await counter.count == 1)

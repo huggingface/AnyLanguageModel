@@ -113,7 +113,7 @@ struct RespondCancellationTests {
     struct ToolIgnoringCancellation: Tool {
         let name = "getWeather"
         let description = "Retrieve the latest weather information for a city"
-        let started: Locked<Bool>
+        let started: Signal
 
         @Generable
         struct Arguments {
@@ -121,8 +121,8 @@ struct RespondCancellationTests {
         }
 
         func call(arguments: Arguments) async throws -> String {
-            started.withLock { $0 = true }
-            while !Task.isCancelled { await Task.yield() }
+            started.send()
+            try? await Task.sleep(for: .seconds(3600))
             return "Sunny."
         }
     }
@@ -130,10 +130,10 @@ struct RespondCancellationTests {
     @Test(arguments: API.allCases)
     func cancellationDuringAToolRoundStopsTheNextRequest(api: API) async throws {
         let (model, transport) = try Self.makeModel(api)
-        let started = Locked(false)
+        let started = Signal()
         let session = LanguageModelSession(model: model, tools: [ToolIgnoringCancellation(started: started)])
         let task = Task { try await session.respond(to: "Weather?") }
-        while !started.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(1)) }
+        await started.wait()
         task.cancel()
 
         await #expect(throws: CancellationError.self) { try await task.value }

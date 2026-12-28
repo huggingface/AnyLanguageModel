@@ -133,13 +133,10 @@ struct HTTPTransportTests {
     /// A transport whose body ends quietly when it's cancelled, as an `AsyncStream` does: what
     /// arrived isn't read as a whole answer.
     @Test func aBodyCutShortByCancellingIsntDecoded() async throws {
-        let model = OllamaLanguageModel(
-            baseURL: Self.ollama,
-            model: "m",
-            transport: StalledTransport(sent: #"{"model":"#)
-        )
+        let transport = StalledTransport(sent: #"{"model":"#)
+        let model = OllamaLanguageModel(baseURL: Self.ollama, model: "m", transport: transport)
         let task = Task { try await LanguageModelSession(model: model).respond(to: "Hi") }
-        try await Task.sleep(for: .milliseconds(200))
+        await transport.stalled.wait()
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
     }
@@ -178,6 +175,8 @@ struct HTTPTransportTests {
 /// body ends quietly, as an `AsyncStream`'s does.
 private struct StalledTransport: HTTPTransport {
     let sent: String
+    /// Sent when the reader has what arrived and asks for more.
+    let stalled = Signal()
 
     func send<Return>(
         request: HTTPRequest,
@@ -185,7 +184,17 @@ private struct StalledTransport: HTTPTransport {
         timeout: Duration?,
         responseHandler: (HTTPResponse, HTTPResponseBody) async throws -> Return
     ) async throws -> Return {
-        let chunks = AsyncStream<Data> { continuation in continuation.yield(Data(sent.utf8)) }
+        let isSent = Locked(false)
+        let chunks = AsyncStream<Data> { [sent, stalled] in
+            let isFirst = isSent.withLock { isSent in
+                defer { isSent = true }
+                return !isSent
+            }
+            if isFirst { return Data(sent.utf8) }
+            stalled.send()
+            try? await Task.sleep(for: .seconds(3600))
+            return nil
+        }
         return try await responseHandler(HTTPResponse(status: .ok), HTTPResponseBody(chunks))
     }
 }
