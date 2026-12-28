@@ -280,7 +280,7 @@ struct LocalGenerationUsageTests {
         consumer.cancel()
         _ = await consumer.result
         model.release.open()
-        #expect(try await eventually(session.usage != .zero))
+        try await waitUntil { session.usage != .zero }
         #expect(session.usage == model.round)
     }
 
@@ -298,7 +298,7 @@ struct LocalGenerationUsageTests {
         _ = await consumer.result
         model.release.open()
         await model.relayed.wait()
-        #expect(try await eventually(session.usage != .zero))
+        try await waitUntil { session.usage != .zero }
         #expect(session.usage == model.round)
     }
 
@@ -348,7 +348,7 @@ struct LocalGenerationUsageTests {
         consumer.cancel()
         _ = await consumer.result
         model.child.release.open()
-        #expect(try await eventually(session.usage != model.earlier))
+        try await waitUntil { session.usage != model.earlier }
         var total = model.earlier
         total.add(model.child.round)
         #expect(session.usage == total)
@@ -371,19 +371,6 @@ struct LocalGenerationUsageTests {
         total.add(model.child.round)
         #expect(session.usage == total)
     }
-}
-
-/// Waits for `condition` to become true, and returns false if it doesn't before `timeout`.
-private func eventually(
-    timeout: Duration = .seconds(2),
-    _ condition: @autoclosure () -> Bool
-) async throws -> Bool {
-    let deadline = ContinuousClock.now + timeout
-    while !condition() {
-        if ContinuousClock.now >= deadline { return false }
-        try await Task.sleep(for: .milliseconds(5))
-    }
-    return true
 }
 
 /// A one-time signal that a task waits for whether or not it's cancelled,

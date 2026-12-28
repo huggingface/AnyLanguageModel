@@ -18,21 +18,6 @@ private struct ToolSchemaOptOutTool: Tool {
     }
 }
 
-private func waitUntil(
-    timeout: Duration = .milliseconds(500),
-    pollInterval: Duration = .milliseconds(5),
-    _ condition: @autoclosure () -> Bool
-) async throws -> Bool {
-    let deadline = ContinuousClock.now + timeout
-    while !condition() {
-        if ContinuousClock.now >= deadline {
-            return false
-        }
-        try await Task.sleep(for: pollInterval)
-    }
-    return true
-}
-
 @Suite("MockLanguageModel")
 struct MockLanguageModelTests {
     @Test func fixedResponse() async throws {
@@ -195,8 +180,11 @@ struct MockLanguageModelTests {
 
     @Test func streamingResponse() async throws {
         // Test async response with isResponding state
+        let started = Signal()
+        let release = Signal()
         let asyncModel = MockLanguageModel { _, _ in
-            try await Task.sleep(for: .milliseconds(100))
+            started.send()
+            await release.wait()
             return "Async Response"
         }
         let asyncSession = LanguageModelSession(model: asyncModel)
@@ -208,15 +196,20 @@ struct MockLanguageModelTests {
             try await asyncSession.respond(to: "Async test")
         }
 
-        #expect(try await waitUntil(asyncSession.isResponding == true))
+        await started.wait()
+        #expect(asyncSession.isResponding == true)
 
+        release.send()
         _ = try await asyncTask.value
-        try await Task.sleep(for: .milliseconds(10))
         #expect(asyncSession.isResponding == false)
         #expect(asyncSession.transcript.count == 2)
 
         // Test streaming response with isResponding state
-        let streamModel = MockLanguageModel.streamingMock()
+        let streamRelease = Signal()
+        let streamModel = MockLanguageModel { _, _ in
+            await streamRelease.wait()
+            return "Streaming response"
+        }
         let streamSession = LanguageModelSession(model: streamModel)
 
         #expect(streamSession.isResponding == false)
@@ -228,10 +221,10 @@ struct MockLanguageModelTests {
             for try await _ in stream {}
         }
 
-        #expect(try await waitUntil(streamSession.isResponding == true))
+        try await waitUntil { streamSession.isResponding }
 
+        streamRelease.send()
         _ = try await streamTask.value
-        try await Task.sleep(for: .milliseconds(10))
         #expect(streamSession.isResponding == false)
         #expect(streamSession.transcript.count == 2)
     }
@@ -343,8 +336,7 @@ struct MockLanguageModelTests {
         for try await _ in stream { snapshots += 1 }
         #expect(snapshots >= 1)
 
-        // Prompt added at start, response added at end (append may occur after stream finishes)
-        try await Task.sleep(for: .milliseconds(10))
+        // The session adds the prompt at the start, and the response before the stream finishes.
         #expect(session.transcript.count == 2)
         if case .prompt(let promptEntry) = session.transcript[0] {
             #expect(promptEntry.segments.count == 2)
@@ -364,8 +356,7 @@ struct MockLanguageModelTests {
         let stream = session.streamResponse(to: "Stream about images", images: images)
 
         for try await _ in stream { /* drain */  }
-        // Response append occurs after stream finishes; wait briefly
-        try await Task.sleep(for: .milliseconds(10))
+        // The session adds the response before the stream finishes.
         #expect(session.transcript.count == 2)
         if case .prompt(let promptEntry) = session.transcript[0] {
             #expect(promptEntry.segments.count == 3)

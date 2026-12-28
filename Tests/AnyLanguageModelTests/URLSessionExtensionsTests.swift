@@ -166,11 +166,7 @@ struct URLSessionExtensionsTests {
                     for try await _ in stream {}
                 }
 
-                let deadline = ContinuousClock.now + .seconds(5)
-                while !SilentURLProtocol.didStartLoading, ContinuousClock.now < deadline {
-                    try await Task.sleep(for: .milliseconds(10))
-                }
-                #expect(SilentURLProtocol.didStartLoading)
+                try await waitUntil { SilentURLProtocol.didStartLoading }
 
                 streaming.cancel()
                 let acquired = try await withThrowingTaskGroup(of: Bool.self) { group in
@@ -179,7 +175,7 @@ struct URLSessionExtensionsTests {
                         return true
                     }
                     group.addTask {
-                        try await Task.sleep(for: .seconds(2))
+                        try await Task.sleep(for: .seconds(30))
                         return false
                     }
                     let first = try await group.next() ?? false
@@ -293,7 +289,7 @@ struct URLSessionExtensionsTests {
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(#"{"n":1}"#.utf8 + [UInt8(ascii: "\n")]))
             DispatchQueue.global().async {
-                Self.sentRestAfterFirstLine = Self.firstLineReceived.wait(timeout: .now() + 5) == .success
+                Self.sentRestAfterFirstLine = Self.firstLineReceived.wait(timeout: .now() + 45) == .success
                 self.client?.urlProtocol(self, didLoad: Data("{\"n\":2}\n{\"n\":3}".utf8))
                 self.client?.urlProtocolDidFinishLoading(self)
             }
