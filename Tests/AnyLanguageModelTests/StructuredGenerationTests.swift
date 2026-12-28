@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import AnyLanguageModel
@@ -196,6 +197,40 @@ struct StructuredGenerationTests {
         let result = try await generator.generate()
         #expect(result == "\"ab\"")
         #expect(generator.generatedTokenCount == 4)
+    }
+
+    /// - Parameters:
+    ///   - choice: A choice that JSON must escape.
+    ///   - json: The JSON text of the choice, which is one token here.
+    @Test(arguments: [
+        ("5\" pipe", #"5\" pipe"#),
+        (#"C:\new"#, #"C:\\new"#),
+        ("one\ntwo", #"one\ntwo"#),
+        ("a/b", "a/b"),
+    ])
+    func stringChoicesAreEscaped(choice: String, json: String) async throws {
+        var maps = baseTokenMaps()
+        maps.tokenToText[20] = json
+        maps.textToTokens[json] = [20]
+        maps.textToTokens[choice] = [20]
+        for pattern in [nil, "^\(NSRegularExpression.escapedPattern(for: choice))$"] {
+            let backend = MockTokenBackend(
+                tokenToText: maps.tokenToText,
+                textToTokens: maps.textToTokens,
+                eosToken: 50,
+                endTokens: [50],
+                maximumTokens: 8,
+                samplingQueue: [20]
+            )
+            let schema = GenerationSchema.primitive(
+                String.self,
+                node: .string(.init(description: nil, pattern: pattern, enumChoices: [choice, "x"]))
+            )
+            var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
+            let result = try await generator.generate()
+            #expect(result == "\"\(json)\"")
+            #expect(try String(GeneratedContent(json: result)) == choice)
+        }
     }
 
     @Test func eosStopsGenerationAndReturnsPartialOutput() async throws {
