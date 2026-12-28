@@ -2617,6 +2617,12 @@ import Foundation
             return Array(UnsafeBufferPointer(start: tokens, count: Int(tokenCount)))
         }
 
+        /// Control-token pieces that carry tool-call markup and are kept in
+        /// generated text.
+        private static let renderedControlPieces: Set<String> = [
+            "<tool_call>", "</tool_call>", "<function", "</function>", "<param", "</param>",
+        ]
+
         private func tokenToBytes(vocab: OpaquePointer, token: llama_token) -> [UInt8]? {
             // First attempt with a reasonable buffer
             var cap: Int32 = 64
@@ -2647,8 +2653,20 @@ import Foundation
                 )
             }
 
-            let count = Int(max(0, written))
-            if count == 0 { return nil }
+            var count = Int(max(0, written))
+            if count == 0 {
+                // Some vocabularies mark tool-call markup as control tokens,
+                // which render as empty text. Those pieces are needed to
+                // recognize a call, so they are rendered by name.
+                let specialWritten = llama_token_to_piece(vocab, token, buf, cap, 0, true)
+                guard specialWritten > 0 else { return nil }
+                let piece = String(
+                    decoding: UnsafeRawBufferPointer(start: buf, count: Int(specialWritten)),
+                    as: UTF8.self
+                )
+                guard Self.renderedControlPieces.contains(piece) else { return nil }
+                count = Int(specialWritten)
+            }
 
             // Exact byte count (no reliance on NUL termination). A piece may end mid-character.
             let rawPtr = UnsafeRawPointer(buf)

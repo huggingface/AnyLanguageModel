@@ -20,11 +20,16 @@ enum LlamaToolCallFormat: Sendable, Equatable {
     /// `<|tool_call>call:name{key:value}<tool_call|>`, with `<|"|>`-quoted strings.
     case gemma
 
+    /// MiniCPM5 XML calls, written without a `<tool_call>` wrapper:
+    /// `<function name="name"><param name="key">value</param></function>`.
+    case functionXML
+
     /// Detects the format from a model's embedded chat template text.
     /// Unrecognized templates fall back to the Hermes JSON convention.
     static func detect(template: String?) -> LlamaToolCallFormat {
         guard let template else { return .hermesJSON }
         if template.contains("<|turn>") { return .gemma }
+        if template.contains("<function name=") { return .functionXML }
         if template.contains("<function=") { return .qwenXML }
         return .hermesJSON
     }
@@ -38,6 +43,7 @@ enum LlamaToolCallFormat: Sendable, Equatable {
         switch self {
         case .hermesJSON, .qwenXML: return "</tool_call>"
         case .gemma: return "<tool_call|>"
+        case .functionXML: return "</function>"
         }
     }
 
@@ -46,6 +52,7 @@ enum LlamaToolCallFormat: Sendable, Equatable {
         switch self {
         case .hermesJSON, .qwenXML: return "<tool_call>"
         case .gemma: return "<|tool_call>"
+        case .functionXML: return "<function"
         }
     }
 
@@ -167,7 +174,28 @@ extension LlamaToolCallFormat {
         case .gemma:
             let declarations = try tools.map { "<|tool>" + (try gemmaDeclaration(for: $0)) + "<tool|>" }.joined()
             return existingText + declarations
+        case .functionXML:
+            let block = functionXMLToolsBlock(tools: tools)
+            return existingText.isEmpty ? block : existingText + "\n\n" + block
         }
+    }
+
+    private func functionXMLToolsBlock(tools: [LlamaToolDefinition]) -> String {
+        var block = "# Tools\n\n"
+        block += "You are provided with function signatures within <tools></tools> XML tags:\n<tools>"
+        for tool in tools {
+            block += "\n" + toolSpecJSON(tool)
+        }
+        block += "\n</tools>\n\nTool usage guidelines:\n"
+        block +=
+            "- You may call zero or more functions. If no function calls are needed, just answer normally "
+            + "and do not include any <function ... </function>.\n"
+        block += "- When calling a function, return an XML object within <function ... </function> using:\n"
+        block += "<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n"
+        block +=
+            "- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: "
+            + "<param name=\"param-name\"><![CDATA[...multi-line value...]]></param>"
+        return block
     }
 
     private func toolSpecJSON(_ tool: LlamaToolDefinition) -> String {
@@ -453,6 +481,15 @@ extension LlamaToolCallFormat {
                 parts.append(
                     "<|tool_call>call:\(call.name){\(gemmaArgumentsBody(fromJSON: call.argumentsJSON))}<tool_call|>"
                 )
+            case .functionXML:
+                var block = "<function name=\"\(call.name)\">"
+                if let object = llamaJSONValue(call.argumentsJSON)?.objectValue {
+                    for key in object.keys.sorted() {
+                        block += "<param name=\"\(key)\">\(functionXMLParameterValue(object[key]!))</param>"
+                    }
+                }
+                block += "</function>"
+                parts.append(block)
             }
         }
         let joined = parts.joined(separator: "\n")
@@ -460,6 +497,16 @@ extension LlamaToolCallFormat {
             return "\n" + joined
         }
         return joined
+    }
+
+    /// Strings that contain markup or line breaks are wrapped in CDATA, as
+    /// the template does; every other value is written as JSON.
+    private func functionXMLParameterValue(_ value: JSONValue) -> String {
+        guard let string = value.stringValue else { return llamaJSONString(value) ?? "" }
+        if string.contains("<") || string.contains("&") || string.contains("\n") {
+            return "<![CDATA[" + string + "]]>"
+        }
+        return string
     }
 
     /// Strings are written as raw text and every other value as JSON.
@@ -479,7 +526,7 @@ extension LlamaToolCallFormat {
         segments: [Transcript.Segment]
     ) -> (role: String, content: String) {
         switch self {
-        case .hermesJSON, .qwenXML:
+        case .hermesJSON, .qwenXML, .functionXML:
             let content = segments.map { segment -> String in
                 switch segment {
                 case .text(let text): return text.content
@@ -530,7 +577,58 @@ extension LlamaToolCallFormat {
             }
         case .gemma:
             return parseGemmaCalls(in: text)
+        case .functionXML:
+            return parseMarkedBlocks(in: text, start: "<function", end: "</function>") { body in
+                parseFunctionXMLCall(body)
+            }
         }
+    }
+
+    /// Parses the text between `<function` and `</function>`:
+    /// ` name="name"><param name="key">value</param>`.
+    private func parseFunctionXMLCall(_ body: String) -> LlamaParsedToolCall? {
+        guard let headerEnd = body.firstIndex(of: ">"),
+            let name = Self.xmlNameAttribute(in: body[..<headerEnd]), !name.isEmpty
+        else { return nil }
+
+        var arguments: [String: JSONValue] = [:]
+        var remainder = body[body.index(after: headerEnd)...].drop(while: \.isWhitespace)
+        while !remainder.isEmpty {
+            guard remainder.hasPrefix("<param") else { return nil }
+            let afterOpen = remainder.dropFirst("<param".count)
+            guard let keyEnd = afterOpen.firstIndex(of: ">"),
+                let key = Self.xmlNameAttribute(in: afterOpen[..<keyEnd]), !key.isEmpty
+            else { return nil }
+            let valueStart = afterOpen.index(after: keyEnd)
+            let rest = afterOpen[valueStart...]
+            var value: String
+            let afterValue: Substring
+            if rest.drop(while: \.isWhitespace).hasPrefix("<![CDATA["),
+                let open = rest.range(of: "<![CDATA["),
+                let close = rest[open.upperBound...].range(of: "]]>"),
+                let paramEnd = rest[close.upperBound...].range(of: "</param>")
+            {
+                value = String(rest[open.upperBound ..< close.lowerBound])
+                afterValue = rest[paramEnd.upperBound...]
+            } else {
+                guard let paramEnd = rest.range(of: "</param>") else { return nil }
+                value = String(rest[..<paramEnd.lowerBound])
+                afterValue = rest[paramEnd.upperBound...]
+            }
+            arguments[key] = qwenXMLDecodedValue(value)
+            remainder = afterValue.drop(while: \.isWhitespace)
+        }
+
+        guard let json = llamaJSONString(.object(arguments)) else { return nil }
+        return LlamaParsedToolCall(name: name, argumentsJSON: json)
+    }
+
+    /// Reads the value of a `name="..."` attribute from a tag's attribute text.
+    private static func xmlNameAttribute(in attributes: Substring) -> String? {
+        guard let start = attributes.range(of: "name=\"") else { return nil }
+        let afterStart = attributes[start.upperBound...]
+        guard let end = afterStart.firstIndex(of: "\"") else { return nil }
+        return String(afterStart[..<end])
     }
 
     private func parseMarkedBlocks(

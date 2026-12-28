@@ -70,6 +70,32 @@ import Testing
             #expect(LlamaToolCallFormat.detect(template: template) == .gemma)
         }
 
+        @Test func detectsFunctionXMLFromNameAttribute() {
+            let template = "return an XML object using:\n<function name=\"function-name\"><param name=\"param-name\">"
+            #expect(LlamaToolCallFormat.detect(template: template) == .functionXML)
+        }
+
+        @Test func functionXMLParsesCallAndKeepsSurroundingText() {
+            let text =
+                "Checking.<function name=\"get_weather\"><param name=\"city\">Paris</param>"
+                + "<param name=\"note\"><![CDATA[a < b\nline]]></param></function>"
+            let (visible, calls) = LlamaToolCallFormat.functionXML.parseToolCalls(in: text)
+            #expect(visible == "Checking.")
+            #expect(calls.count == 1)
+            #expect(calls.first?.name == "get_weather")
+            let arguments = llamaJSONValue(calls.first?.argumentsJSON ?? "")?.objectValue
+            #expect(arguments?["city"]?.stringValue == "Paris")
+            #expect(arguments?["note"]?.stringValue == "a < b\nline")
+        }
+
+        @Test func functionXMLReplaysCallsInTemplateForm() {
+            let call = LlamaParsedToolCall(name: "get_weather", argumentsJSON: "{\"city\":\"Paris\"}")
+            let replayed = LlamaToolCallFormat.functionXML.assistantText(for: [call], precededByContent: false)
+            #expect(replayed == "<function name=\"get_weather\"><param name=\"city\">Paris</param></function>")
+            let (_, calls) = LlamaToolCallFormat.functionXML.parseToolCalls(in: replayed)
+            #expect(calls == [call])
+        }
+
         @Test func detectsQwenXMLFromFunctionMarker() {
             let template = "{{- '<tool_call>\\n<function=' + tool_call.name + '>\\n' }}"
             #expect(LlamaToolCallFormat.detect(template: template) == .qwenXML)
