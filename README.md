@@ -1147,7 +1147,14 @@ With `nil`, the transport decides:
 a `URLSession` uses its configuration's `timeoutIntervalForRequest`,
 and AsyncHTTPClient waits up to 180 seconds for the response to start.
 The two transports apply a timeout differently.
-AsyncHTTPClient applies it only until the response starts.
+AsyncHTTPClient applies it until the response starts.
+After that, `HTTPClient.shared` limits each pause in the response to 180 seconds,
+or to your `responseStartTimeout` if that's longer.
+A response that pauses for longer fails with `HTTPClientError.readTimeout`,
+but one that keeps sending data can take any time in total.
+An `HTTPClient` that you make has no such limit.
+It applies its configuration's read timeout instead,
+if it has one, to each pause before and after the response starts.
 A `URLSession` applies it to each pause in the response,
 so it also limits the wait between parts of a stream.
 On Linux, a `URLSession` counts only whole seconds,
@@ -1370,6 +1377,9 @@ say which API they follow.
   not as a structured segment.
 - A session created from a transcript restores `instructions`
   only when the first entry is instructions with a single text segment.
+- The `localizedDescription` of a `LanguageModelSession.GenerationError`
+  is its context's `debugDescription`, such as a provider's reason.
+  Foundation Models returns a fixed text for each case.
 - Writing the `history` session property from dynamic instructions or a Tool's `call`
   stops the process with a precondition failure.
   Foundation Models 27 ignores the write.
@@ -2024,6 +2034,18 @@ let session = LanguageModelSession(model: model, tools: [WeatherTool()])
 let response = try await session.respond {
     Prompt("What's the weather like in San Francisco?")
 }
+```
+
+The Messages API requires a token limit in each request.
+Without `maximumResponseTokens`, the limit is 1024 tokens,
+and a response that is cut off there throws `LanguageModelSession.GenerationError.decodingFailure`.
+Set the option for longer answers:
+
+```swift
+let response = try await session.respond(
+    to: "Write a detailed travel guide to San Francisco",
+    options: GenerationOptions(maximumResponseTokens: 8192)
+)
 ```
 
 You can include images with your prompt.

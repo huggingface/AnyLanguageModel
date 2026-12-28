@@ -99,8 +99,9 @@ struct RequestUsageCountingTests {
 
     /// A model of another library can collect a built-in model's stream in its `respond`.
     /// Each snapshot of the stream has the usage so far, which is still counted once.
-    @Test(arguments: [false, true])
-    func aCollectedStreamsRequestsAreCountedOnce(thenThrows: Bool) async throws {
+    /// So is the usage of a stream that throws because its last reply was cut off.
+    @Test(arguments: [false, true], ["end_turn", "refusal"])
+    func aCollectedStreamsRequestsAreCountedOnce(thenThrows: Bool, stopReason: String) async throws {
         func reply(_ events: [String]) -> FakeTransport.Reply {
             .init(chunks: events.map { "data: \($0)\n\n" })
         }
@@ -116,14 +117,16 @@ struct RequestUsageCountingTests {
         }
         let transport = FakeTransport(replies: [
             reply([start] + deltas + [toolUse, end("tool_use")]),
-            reply([start] + deltas + [end("end_turn")]),
+            reply([start] + (stopReason == "refusal" ? [] : deltas) + [end(stopReason)]),
         ])
         let inner = AnthropicLanguageModel(apiKey: "test", model: "test", transport: transport)
         let session = LanguageModelSession(
             model: Collecting(inner: inner, thenThrows: thenThrows),
             tools: [WeatherTool()]
         )
-        if thenThrows {
+        if stopReason == "refusal" {
+            await #expect(throws: LanguageModelSession.GenerationError.self) { try await session.respond(to: "Hi") }
+        } else if thenThrows {
             await #expect(throws: Collecting.Failure.self) { try await session.respond(to: "Hi") }
         } else {
             _ = try await session.respond(to: "Hi")

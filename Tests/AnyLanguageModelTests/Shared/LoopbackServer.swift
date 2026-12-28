@@ -15,6 +15,9 @@ final class LoopbackServer: @unchecked Sendable {
         case silence
         /// A response's head, and this much of its body, out of a longer one.
         case partial(contentLength: Int, body: String)
+        /// A whole response whose body is `chunks`, with a pause of `interval` seconds before each
+        /// one but the first.
+        case slow(chunks: [String], interval: TimeInterval)
         /// A redirect to `location` for the first request, and `{}` for each one after it.
         case redirect(status: Int, location: String)
         /// A redirect like ``redirect(status:location:)``, with a body that doesn't end.
@@ -107,6 +110,17 @@ final class LoopbackServer: @unchecked Sendable {
                 break
             case .partial(let contentLength, let body):
                 respond(on: connection, "200 OK", contentLength: contentLength, body: body)
+            case .slow(let chunks, let interval):
+                respond(
+                    on: connection,
+                    "200 OK",
+                    contentLength: chunks.reduce(0) { $0 + $1.utf8.count },
+                    body: chunks.first ?? ""
+                )
+                for chunk in chunks.dropFirst() {
+                    Thread.sleep(forTimeInterval: interval)
+                    write(chunk, to: connection)
+                }
             case .redirect(let status, let location) where isFirst,
                 .redirects(let status, let location):
                 // Each request is read from a connection of its own.
@@ -136,13 +150,26 @@ final class LoopbackServer: @unchecked Sendable {
         write(head + body, to: connection)
     }
 
+    /// Writes `text`, without a signal that ends the process if the client has closed the connection.
     private func write(_ text: String, to connection: Int32) {
         let bytes = Array(text.utf8)
         #if canImport(Glibc)
-            _ = bytes.withUnsafeBytes { Glibc.write(connection, $0.baseAddress, $0.count) }
+            _ = bytes.withUnsafeBytes { send(connection, $0.baseAddress, $0.count, Int32(MSG_NOSIGNAL)) }
         #else
+            var isOn: Int32 = 1
+            setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &isOn, socklen_t(MemoryLayout<Int32>.size))
             _ = bytes.withUnsafeBytes { Darwin.write(connection, $0.baseAddress, $0.count) }
         #endif
+    }
+
+    /// Whether the client has closed its first connection.
+    var isDisconnected: Bool {
+        lock.withLock {
+            guard let connection = connections.first else { return false }
+            var byte: UInt8 = 0
+            let count = recv(connection, &byte, 1, Int32(MSG_PEEK) | Int32(MSG_DONTWAIT))
+            return count == 0 || (count < 0 && errno == ECONNRESET)
+        }
     }
 
     /// Reads a request's head, and as much body as its `Content-Length` says,

@@ -100,6 +100,116 @@ extension URLSessionExtensionsTests {
             #expect(waited < .milliseconds(Int(expected * 1000) + 1500), "\(waited)")
         }
 
+        #if canImport(AsyncHTTPClient)
+            /// The shared client's own configuration stops a request after 90 seconds without data.
+            @Test func theSharedClientSendsWithoutAReadTimeout() {
+                #expect(HTTPClient.Configuration.singletonConfiguration.timeout.read != nil)
+                #expect(sharedModelClientConfiguration.timeout.read == nil)
+            }
+
+            /// Sends a request to `server` through `client`, and returns the response's body.
+            private static func body(
+                from server: LoopbackServer,
+                through client: HTTPClient = .shared,
+                timeout: Duration? = nil,
+                sharedPauseLimit: Duration,
+                onChunk: () -> Void = {}
+            ) async throws -> String {
+                try await client.send(
+                    request: HTTPRequest(url: server.url),
+                    body: nil,
+                    timeout: timeout,
+                    sharedPauseLimit: sharedPauseLimit
+                ) { _, body in
+                    var data = Data()
+                    for try await chunk in body {
+                        data.append(chunk)
+                        onChunk()
+                    }
+                    return String(decoding: data, as: UTF8.self)
+                }
+            }
+
+            /// Waits until the client closes its connection to `server`, for 20 seconds at most.
+            private static func disconnects(_ server: LoopbackServer) async throws -> Bool {
+                let start = ContinuousClock.now
+                while !server.isDisconnected {
+                    guard ContinuousClock.now - start < .seconds(20) else { return false }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                return true
+            }
+
+            /// A response that stops after it starts ends the request at the limit for a pause.
+            @Test func theSharedClientStopsAResponseThatStalls() async throws {
+                let server = try LoopbackServer(.partial(contentLength: 1000, body: "{"))
+                defer { server.stop() }
+                let start = ContinuousClock.now
+                let error = await #expect(throws: HTTPClientError.self) {
+                    try await Self.body(from: server, sharedPauseLimit: .seconds(1))
+                }
+                #expect(error == .readTimeout)
+                #expect(ContinuousClock.now - start >= .milliseconds(900))
+                #expect(try await Self.disconnects(server))
+            }
+
+            /// The limit is for each pause, so a response can take longer in total.
+            @Test func aSlowResponseOutlastsThePauseLimit() async throws {
+                let chunks = (0 ..< 20).map { "\($0) " }
+                let server = try LoopbackServer(.slow(chunks: chunks, interval: 0.25))
+                defer { server.stop() }
+                let start = ContinuousClock.now
+                #expect(try await Self.body(from: server, sharedPauseLimit: .seconds(4)) == chunks.joined())
+                #expect(ContinuousClock.now - start > .seconds(4))
+            }
+
+            /// Canceling during a pause ends the request without waiting for the limit.
+            @Test func cancelingDuringAPauseEndsTheRequest() async throws {
+                let server = try LoopbackServer(.partial(contentLength: 1000, body: "{"))
+                defer { server.stop() }
+                let (chunks, chunk) = AsyncStream<Void>.makeStream()
+                let task = Task {
+                    try await Self.body(from: server, sharedPauseLimit: .seconds(180)) { chunk.yield() }
+                }
+                for await _ in chunks { break }
+                // Lets the reader start to wait for the next chunk.
+                try await Task.sleep(for: .milliseconds(200))
+                #expect(!server.isDisconnected)
+                task.cancel()
+                await #expect(throws: CancellationError.self) { try await task.value }
+                #expect(try await Self.disconnects(server))
+            }
+
+            /// A request's timeout that's longer than the limit replaces it,
+            /// and its timer doesn't hold back a chunk or the end of the response.
+            @Test func aLongerTimeoutExtendsThePauseLimit() async throws {
+                let server = try LoopbackServer(.slow(chunks: ["a", "b", "c"], interval: 1))
+                defer { server.stop() }
+                let start = ContinuousClock.now
+                let body = try await Self.body(
+                    from: server,
+                    timeout: .seconds(50),
+                    sharedPauseLimit: .milliseconds(100)
+                )
+                #expect(body == "abc")
+                #expect(ContinuousClock.now - start < .seconds(40))
+            }
+
+            /// A client that the caller makes has only the limits of its own configuration.
+            @Test func aClientOfTheCallersHasNoPauseLimit() async throws {
+                let server = try LoopbackServer(.slow(chunks: ["a", "b"], interval: 1))
+                defer { server.stop() }
+                try await HTTPClient.withHTTPClient { client in
+                    let body = try await Self.body(
+                        from: server,
+                        through: client,
+                        sharedPauseLimit: .milliseconds(100)
+                    )
+                    #expect(body == "ab")
+                }
+            }
+        #endif
+
         /// A streamed response's start timeout too long to wait for at all is no limit to speak of
         /// through a URL session, rather than a trap on Linux.
         @Test func aHugeResponseStartTimeoutDoesntTrap() async throws {

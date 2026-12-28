@@ -31,6 +31,12 @@ import OrderedCollections
 ///     betas: ["beta1", "beta2"]
 /// )
 /// ```
+///
+/// The Messages API requires a token limit in each request.
+/// Without ``GenerationOptions/maximumResponseTokens``, this model asks for at most 1024 tokens,
+/// and a response that is cut off at that limit throws
+/// ``LanguageModelSession/GenerationError/decodingFailure(_:)``.
+/// Set the option for longer answers.
 public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLanguageModel {
     /// Custom generation options specific to Anthropic's Claude API.
     ///
@@ -382,6 +388,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
 
     /// How long to wait for a streamed response to start. With URLSession, it's how long to
     /// wait for each part of the response, so it applies while the response streams too.
+    /// With AsyncHTTPClient's shared client, that wait is 180 seconds, or this long if it's longer.
     public let responseStartTimeout: Duration?
 
     private let transport: any HTTPTransport
@@ -559,6 +566,13 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                 if case .toolUse(let use) = block { return use }
                 return nil
             }
+            try requireAnswer(
+                generating: type,
+                text: roundText,
+                hasToolUse: !toolUses.isEmpty,
+                stopReason: message.stopReason,
+                options: requestContext.options
+            )
             if !toolUses.isEmpty {
                 try session.recordToolRound(toolRounds, completed: completedEntries)
                 try await session.profileDidProduceEntries(
@@ -612,7 +626,6 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                 }
             }
 
-            try requireAnswer(in: roundText, stopReason: message.stopReason)
             let text = earlierText + roundText
             if type == String.self {
                 return .init(
@@ -680,12 +693,12 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
         let stream: AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> = .init {
             continuation in
             let task = Task { @Sendable in
+                var state = StreamingResponseState<Content>()
                 do {
                     let headers = buildHeaders()
                     let responseSchema =
                         type == String.self ? nil : try convertSchemaToAnthropicFormat(schema)
                     var inFlightMessages: [AnthropicMessage] = []
-                    var state = StreamingResponseState<Content>()
                     let toolRounds = session.toolRoundLimit(for: "Anthropic", options: options)
                     while true {
                         try Task.checkCancellation()
@@ -742,6 +755,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                             )
                         var blocks: [Int: AnthropicStreamBlock] = [:]
                         var stopReason: String?
+                        var isStopped = false
                         var lastSnapshot: LanguageModelSession.ResponseStream<Content>.Snapshot?
 
                         func metadata(roundText: String) -> [String: String]? {
@@ -828,6 +842,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                                     }
                                 }
                             case .messageStop:
+                                isStopped = true
                                 if lastSnapshot == nil, !state.usage.isEmpty,
                                     let snapshot = state.snapshot(providerMetadata: metadata(roundText: state.text))
                                 {
@@ -841,6 +856,17 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                         // Only a round with a client tool call sends its server-tool blocks back,
                         // so without one, a cut-off server-tool input doesn't fail the round.
                         let hasToolUse = blocks.values.contains { $0.start.type == "tool_use" }
+                        try requireAnswer(
+                            generating: type,
+                            text: state.text,
+                            hasToolUse: hasToolUse,
+                            stopReason: stopReason,
+                            options: requestContext.options
+                        )
+                        // Without its end, the stream may have lost a call's arguments, even all of them.
+                        if hasToolUse, stopReason == nil, !isStopped {
+                            throw incompleteReplyError(provider: "Anthropic", reason: "the stream ended early")
+                        }
                         let content = try blocks.sorted { $0.key < $1.key }.compactMap { _, block in
                             hasToolUse || block.start.raw == nil ? try block.content() : nil
                         }
@@ -848,10 +874,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                             if case .toolUse(let use) = block { return use }
                             return nil
                         }
-                        guard !toolUses.isEmpty else {
-                            try requireAnswer(in: state.text, stopReason: stopReason)
-                            break
-                        }
+                        guard !toolUses.isEmpty else { break }
                         try Task.checkCancellation()
                         try session.recordToolRound(toolRounds, completed: completedEntries)
                         try await session.profileDidProduceEntries(
@@ -908,6 +931,8 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
 
                     continuation.finish()
                 } catch {
+                    // message_start can report usage before the first snapshot.
+                    RequestUsageChannel.countBeforeThrowing(state.requests)
                     continuation.finish(throwing: error)
                 }
             }
@@ -1542,39 +1567,61 @@ private struct AnthropicMessageResponse: Codable, Sendable {
     }
 }
 
-/// Throws an error that names the stop reason
-/// if a round without client tool calls ended abnormally before Claude wrote any text.
-///
-/// An empty round that ended with `end_turn` or `stop_sequence`, or without a reason,
-/// is a valid empty reply.
-/// Text that was cut off is still a reply.
-private func requireAnswer(in roundText: String, stopReason: String?) throws {
-    guard let stopReason, roundText.isEmpty else { return }
-    switch stopReason {
-    case "end_turn", "stop_sequence":
-        return
-    case "refusal":
-        throw LanguageModelSession.GenerationError.refusal(
-            .init(transcriptEntries: []),
-            .init(debugDescription: "Anthropic model refused to respond, with stop reason \(stopReason)")
-        )
-    case "model_context_window_exceeded":
-        throw LanguageModelSession.GenerationError.exceededContextWindowSize(
-            .init(debugDescription: "No answer in response, which ended with stop reason \(stopReason)")
-        )
-    default:
-        throw AnthropicError.noAnswer(stopReason: stopReason)
-    }
+/// Whether the caller set the token limit that the API requires in each request.
+private func setsMaxTokens(_ options: GenerationOptions) -> Bool {
+    options.maximumResponseTokens != nil
+        || options[custom: AnthropicLanguageModel.self]?.extraBody?["max_tokens"] != nil
 }
 
-enum AnthropicError: Error, CustomStringConvertible {
-    case noAnswer(stopReason: String)
-
-    var description: String {
-        switch self {
-        case .noAnswer(let stopReason):
-            return "No answer in response, which ended with stop reason \(stopReason)"
+/// Throws an error that names the stop reason
+/// if a round ended abnormally and the part that arrived isn't usable.
+///
+/// Claude gives `tool_use` when it wants a tool to run.
+/// A compatible server may give `end_turn` or no reason instead, but any other reason stops the tool.
+/// Without a tool call, an empty round that ended with `end_turn` or `stop_sequence`, or without a reason,
+/// is a valid empty reply.
+private func requireAnswer<Content>(
+    generating type: Content.Type,
+    text: String,
+    hasToolUse: Bool,
+    stopReason: String?,
+    options: GenerationOptions
+) throws {
+    let endedNormally =
+        switch stopReason {
+        case nil, "end_turn": true
+        case "tool_use": hasToolUse
+        case "stop_sequence": !hasToolUse
+        default: false
         }
+    switch stopReason {
+    case "refusal" where hasToolUse || type != String.self || text.isEmpty:
+        throw LanguageModelSession.GenerationError.refusal(
+            .init(transcriptEntries: []),
+            .init(debugDescription: "Anthropic model refused to respond, with stop reason refusal")
+        )
+    // Anthropic says to discard the response, even if it's complete.
+    case "schema_enforcement_failed":
+        throw incompleteReplyError(provider: "Anthropic", reason: "schema_enforcement_failed")
+    // The caller didn't ask for this limit, so the text that it cut off isn't the answer they expect.
+    // Without this case, the text returns as it does at a limit that the caller set.
+    case "max_tokens" where type == String.self && !setsMaxTokens(options):
+        throw incompleteReplyError(provider: "Anthropic", reason: "max_tokens")
+    default:
+        break
+    }
+    do {
+        try requireUsableReply(
+            generating: type,
+            provider: "Anthropic",
+            cutOffReason: endedNormally ? nil : stopReason,
+            text: text,
+            hasToolCalls: hasToolUse
+        )
+    } catch is LanguageModelSession.GenerationError where stopReason == "model_context_window_exceeded" {
+        throw LanguageModelSession.GenerationError.exceededContextWindowSize(
+            .init(debugDescription: "No answer in response, which ended with stop reason model_context_window_exceeded")
+        )
     }
 }
 
@@ -1628,7 +1675,7 @@ private struct AnthropicStreamBlock {
             let input =
                 arguments.isEmpty
                 ? start.input
-                : try JSONDecoder().decode([String: JSONValue].self, from: Data(arguments.utf8))
+                : try decodeToolArguments(arguments, tool: name, provider: "Anthropic")
             return .toolUse(.init(id: id, name: name, input: input))
         default:
             guard var raw = start.raw else { return nil }
