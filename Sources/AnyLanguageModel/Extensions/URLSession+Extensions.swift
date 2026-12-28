@@ -110,6 +110,10 @@ import HTTPTypes
     /// For a redirect to another origin,
     /// it passes the redirect response to the response handler and sends nothing more,
     /// whatever the session's own delegate would decide.
+    ///
+    /// It stores no request or response in a URL cache, whatever the session's configuration says:
+    /// each request has the `no-store` directive in its `Cache-Control` header,
+    /// and the task's delegate refuses to have the response stored.
     extension URLSession: HTTPTransport {
         public func send<Return>(
             request: HTTPRequest,
@@ -121,6 +125,7 @@ import HTTPTypes
                 throw HTTPTransportError(kind: .invalidRequest)
             }
             urlRequest.httpBody = body
+            urlRequest.forbidStoring(in: self)
             // With URLSession, it's how long to wait for each part of the response. A request's own
             // timeout takes the place of the session's, so it's set only when the caller gave one.
             // FoundationNetworking schedules it with Dispatch, which counts it in nanoseconds from now
@@ -144,7 +149,9 @@ import HTTPTypes
                 // safe for requests started at once; see `LinuxURLSessionRequestGate`.
                 var urlResponse: URLResponse?
                 try await withLinuxRequestLock {
-                    let session = URLSession(configuration: self.configuration, delegate: delegate, delegateQueue: nil)
+                    let configuration = self.configuration.copy() as! URLSessionConfiguration
+                    configuration.urlCache = nil
+                    let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
                     urlResponse = try await delegate.start(session.dataTask(with: urlRequest), ownedSession: session)
                 }
             #else
@@ -156,6 +163,35 @@ import HTTPTypes
                 throw HTTPTransportError(kind: .invalidResponse)
             }
             return try await responseHandler(response, HTTPResponseBody(delegate))
+        }
+    }
+
+    extension URLSession {
+        /// Returns a session with the default configuration, but without a URL cache.
+        ///
+        /// `URLSessionConfiguration.default` has `URLCache.shared`,
+        /// which can keep requests and responses in files, without encryption.
+        static func makeWithoutCache() -> URLSession {
+            let configuration = URLSessionConfiguration.default
+            configuration.urlCache = nil
+            return URLSession(configuration: configuration)
+        }
+    }
+
+    extension URLRequest {
+        /// Tells every cache, the session's own included, to store neither this request nor its response.
+        ///
+        /// A request's own field replaces the one that `session` adds to every request,
+        /// so the session's directives are copied to a request that has none.
+        fileprivate mutating func forbidStoring(in session: URLSession) {
+            let name = "Cache-Control"
+            let added = session.configuration.httpAdditionalHeaders?.first {
+                ($0.key as? String)?.caseInsensitiveCompare(name) == .orderedSame
+            }
+            let present = (value(forHTTPHeaderField: name) ?? added?.value as? String ?? "")
+                .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            let directives = present.filter { $0.lowercased() != "no-store" } + ["no-store"]
+            setValue(directives.joined(separator: ", "), forHTTPHeaderField: name)
         }
     }
 
@@ -282,6 +318,9 @@ import HTTPTypes
         /// The session's delegate decides about such a redirect if it implements this method,
         /// as this delegate receives the message in its place,
         /// but it can't send the request to another origin either.
+        /// A URL session asks a delegate that responds to this message, whatever protocol its class declares,
+        /// so this method does the same.
+        /// It replaces a delegate that the session's delegate sets on the task when the task is created.
         /// On Linux, the session is this delegate's own, so there's no other delegate to ask.
         func urlSession(
             _ session: URLSession,
@@ -306,8 +345,8 @@ import HTTPTypes
                 )
             }
             #if !canImport(FoundationNetworking)
-                if let delegate = session.delegate as? any URLSessionTaskDelegate,
-                    let decide = delegate.urlSession(
+                if let delegate = session.delegate,
+                    let decide = (delegate as AnyObject).urlSession(
                         _:
                         task:
                         willPerformHTTPRedirection:
@@ -316,13 +355,34 @@ import HTTPTypes
                     )
                 {
                     decide(session, task, response, request) { request in
-                        let isAllowed = request?.url.map { haveSameOrigin(original, $0) } ?? false
-                        completionHandler(isAllowed ? request : nil)
+                        guard var request, let target = request.url, haveSameOrigin(original, target) else {
+                            completionHandler(nil)
+                            return
+                        }
+                        // The delegate can return a request of its own, without this one's headers.
+                        request.forbidStoring(in: session)
+                        completionHandler(request)
                     }
                     return
                 }
             #endif
             completionHandler(request)
+        }
+
+        /// Keeps the response, and the request with its key and prompt, out of the session's cache.
+        ///
+        /// Each request's `no-store` directive isn't enough:
+        /// a `URLProtocol` of the caller's session can answer with the policy `.allowed`,
+        /// and then the session stores the response whatever the request says.
+        /// The directive is needed too,
+        /// as a session doesn't ask this about a 301 or 308 redirect before it stores one.
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            willCacheResponse proposedResponse: CachedURLResponse,
+            completionHandler: @escaping @Sendable (CachedURLResponse?) -> Void
+        ) {
+            completionHandler(nil)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
