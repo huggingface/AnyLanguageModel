@@ -237,6 +237,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     private var reservedTokens = 0
     /// Room for a number longer than its typical size, because a number can't be cut.
     private let numberMargin: Int
+    /// The tokens that numbers took beyond their typical size.
+    private var extraNumberTokens = 0
     /// The tokens that the current value, with what is optional in it, can use.
     private var availableTokens: Int { backend.remainingTokens - reservedTokens - numberMargin }
 
@@ -292,8 +294,9 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
     /// Generates a JSON string that conforms to the schema.
     ///
-    /// - Parameter requestedTokens: The token limit of the request, if the model's context can hold fewer.
-    ///   When the budget is smaller, a larger ``GenerationOptions/maximumResponseTokens`` can't help.
+    /// - Parameter requestedTokens: The token limit of the request, or `nil` when the context's limit isn't known.
+    ///   A smaller budget means that the context set it,
+    ///   so a larger ``GenerationOptions/maximumResponseTokens`` can't help.
     /// - Returns: A JSON string that satisfies the schema. If the backend emits
     ///   an end token early, the partial output is returned.
     /// - Throws: ``ConstrainedGenerationError`` if generation fails, or
@@ -507,6 +510,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         }
 
         sampledStructure = structure
+        extraNumberTokens += max(0, generatedTokens - StructuredGenerationSizes.numberTokens)
 
         guard !result.isEmpty else {
             throw ConstrainedGenerationError.numberOutOfRange("Missing number value")
@@ -712,11 +716,6 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             let tokens = max(availableTokens, live.map(tokensToFinish).min() ?? 1)
             live = live.filter { tokensToFinish($0) <= tokens }
 
-            let remainingKeys = live.map { variants[$0] }.reduce(into: Set<String>()) {
-                $0.formUnion($1.properties.keys)
-            }
-            .subtracting(emittedKeys)
-            if remainingKeys.isEmpty { break }
             let closable = live.filter { index in
                 let variant = variants[index]
                 return variant.required.allSatisfy { emittedKeys.contains($0) || variant.properties[$0] == nil }
@@ -735,11 +734,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 }
             }
             let keysToOffer = keysByVariant.values.reduce(into: Set<String>()) { $0.formUnion($1) }.sorted()
-            if keysToOffer.isEmpty {
-                // Keep only the variants that the object completes.
-                live = closable
-                break
-            }
+            // Required keys are always offered, so every live variant is complete.
+            if keysToOffer.isEmpty { break }
 
             var candidates: [String] = keysToOffer.map { key in
                 let prefix = emittedAnyProperty ? "," : ""
@@ -770,7 +766,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 throw ConstrainedGenerationError.tokenizationFailed
             }
             emittedKeys.insert(key)
-            let tokensAfterValue = live.map(tokensToFinish).min() ?? 1
+            let tokensAfterValue = tokensToReserve(live.map { (variants[$0].properties[key], tokensToFinish($0)) })
             reservedTokens += tokensAfterValue
             output += try await generateValue(forKey: key, of: variants, narrowing: &live)
             reservedTokens -= tokensAfterValue
@@ -778,6 +774,25 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
         output += try await emit("}")
         return (output, live)
+    }
+
+    /// The tokens to reserve after a value, given its schema in each variant
+    /// and the tokens that finish the variant.
+    ///
+    /// Variants with the same schema stay live after the value, so the one that needs the fewest tokens counts.
+    /// With different schemas the value chooses the variant, so the rest of each must fit.
+    private func tokensToReserve(_ variants: [(schema: GenerationSchema.Node?, tokensToFinish: Int)]) -> Int {
+        guard variants.count > 1 else { return variants.first?.tokensToFinish ?? 1 }
+        var groups: [(shape: GenerationSchema.Node?, tokens: Int)] = []
+        for variant in variants {
+            let shape = variant.schema.map { withoutDescriptions($0) }
+            if let index = groups.firstIndex(where: { $0.shape == shape }) {
+                groups[index].tokens = min(groups[index].tokens, variant.tokensToFinish)
+            } else {
+                groups.append((shape, variant.tokensToFinish))
+            }
+        }
+        return groups.map(\.tokens).max() ?? 1
     }
 
     /// Generates the value of `key`, keeping in `live` only the variants whose schema for
@@ -965,6 +980,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
         // An item, with its comma or the closing bracket
         let itemTokens = try 1 + sizes.size(of: node.items)
+        // Numbers as long as those before must fit in another item, if the margin doesn't cover them.
+        var extraItemTokens = 0
         var output = try await emit("[")
         var count = 0
 
@@ -975,7 +992,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
             let canClose = count >= minItems
             // Another item is offered when a typical one fits with its comma and the closing bracket.
-            if canClose, availableTokens < itemTokens + (count > 0 ? 1 : 0) {
+            if canClose, availableTokens < itemTokens + extraItemTokens + (count > 0 ? 1 : 0) {
                 break
             }
 
@@ -1006,7 +1023,9 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             // The product can't overflow after the clamp, and no token limit is as large.
             let tokensAfterItem = 1 + min(max(0, minItems - count), 1 << 20) * itemTokens
             reservedTokens += tokensAfterItem
+            let extraTokensBefore = extraNumberTokens
             output += try await generateNode(node.items)
+            extraItemTokens = max(extraItemTokens, extraNumberTokens - extraTokensBefore - numberMargin)
             reservedTokens -= tokensAfterItem
         }
 

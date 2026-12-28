@@ -178,10 +178,14 @@ struct StructuredGenerationBudgetTests {
         let words = Array(repeating: "word", count: 12).joined(separator: " ")
         func list(_ item: String) -> String { Array(repeating: item, count: 60).joined(separator: ",") }
         let cases = [
-            // In the items, after a string, after an array, and after two strings that never end
+            // In the items, more than the margin covers in the items, after a string, after an array, and after two strings that never end
             (
                 #"{"times":[\#(list(#"{"at":1700000000,"to":1700000000}"#))]}"#,
                 object(["times": array(of: object(["at": integer, "to": integer]))])
+            ),
+            (
+                #"{"times":[\#(list(#"{"at":1700000000,"by":1700000000,"in":1700000000,"to":1700000000}"#))]}"#,
+                object(["times": array(of: object(["at": integer, "by": integer, "in": integer, "to": integer]))])
             ),
             (
                 #"{"items":[\#(list(#"{"x":"\#(words)","y":1700000000}"#))]}"#,
@@ -251,6 +255,19 @@ struct StructuredGenerationBudgetTests {
         #expect(short.json == #"{"x":"\#(text("a", 20))","y":"\#(text("c", 20))"}"#)
         let long = try await generateWithLowestTokens(root, budget: 50, stringLength: 24)
         #expect(long.json == #"{"x":"\#(text("a", 24))"}"#)
+    }
+
+    /// The value of `x` chooses the variant, so it must leave the tokens of `y`, which only the larger one has.
+    @Test func valueThatChoosesAVariantLeavesItsRest() async throws {
+        let root = GenerationSchema.Node.anyOf([
+            object(["x": object(["p": array(of: freeString)]), "y": constant(20)]),
+            object(["x": object(["u": freeString])]),
+        ])
+        for budget in 100 ... 140 {
+            let result = try await generateWithLowestTokens(root, budget: budget, stringLength: 12)
+            #expect(throws: Never.self, "\(budget): \(result.json)") { try parse(result.json) }
+            #expect(result.json.hasSuffix(#""y":"\#(text("c", 20))"}"#))
+        }
     }
 
     // MARK: - Recursive schemas
