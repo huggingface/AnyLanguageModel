@@ -60,10 +60,12 @@ import Testing
         }
 
         @Test("Continuations from two threads follow the messages of their own thread")
-        func interleavedThreads() {
+        func interleavedThreads() async {
             let first = DispatchSemaphore(value: 0)
             let second = DispatchSemaphore(value: 0)
-            let done = DispatchSemaphore(value: 0)
+            let done = DispatchGroup()
+            done.enter()
+            done.enter()
             let results = Locked<[String: Bool]>([:])
             // Thread A writes a warning, then thread B filters an info message,
             // then each continues its own message.
@@ -73,7 +75,7 @@ import Testing
                 second.wait()
                 let continuation = Runtime.shouldWrite(level: GGML_LOG_LEVEL_CONT, logger: .llama, minimum: .warn)
                 results.withLock { $0["A"] = message && continuation }
-                done.signal()
+                done.leave()
             }
             Thread.detachNewThread {
                 first.wait()
@@ -81,10 +83,11 @@ import Testing
                 second.signal()
                 let continuation = Runtime.shouldWrite(level: GGML_LOG_LEVEL_CONT, logger: .llama, minimum: .warn)
                 results.withLock { $0["B"] = message || continuation }
-                done.signal()
+                done.leave()
             }
-            done.wait()
-            done.wait()
+            await withCheckedContinuation { continuation in
+                done.notify(queue: .global()) { continuation.resume() }
+            }
             #expect(results.withLock { $0 } == ["A": true, "B": false])
         }
     }

@@ -18,6 +18,11 @@ import Testing
         /// as a cancelled `URLSession` request does.
         let listingWaitsForCancellation: Bool
 
+        /// Sent when the listing starts.
+        let listingStarted = Signal()
+        /// Sent when the first download starts.
+        let downloadStarted = Signal()
+
         private let lock = NSLock()
         private var isGateOpen: Bool
         private var gateWaiters: [CheckedContinuation<Void, Never>] = []
@@ -64,10 +69,9 @@ import Testing
 
         func branches(of repo: Repo.ID) async throws -> [String] {
             lock.withLock { _listingCalls += 1 }
+            listingStarted.send()
             if listingWaitsForCancellation {
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(5))
-                }
+                try? await Task.sleep(for: .seconds(3600))
                 throw URLError(.cancelled)
             }
             if let listingError { throw listingError }
@@ -91,22 +95,11 @@ import Testing
                     if !isGateOpen { gateWaiters.append(continuation) }
                     return isGateOpen
                 }
+                downloadStarted.send()
                 if open { continuation.resume() }
             }
             if Task.isCancelled { throw URLError(.cancelled) }
             return URL(fileURLWithPath: "/fake/\(revision)/\(path)")
-        }
-    }
-
-    /// Waits until a condition holds, for at most five seconds.
-    func waitUntil(_ condition: () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(5)
-        while !condition() {
-            guard Date() < deadline else {
-                Issue.record("Timed out waiting for a condition")
-                return
-            }
-            try await Task.sleep(for: .milliseconds(5))
         }
     }
 
@@ -124,7 +117,9 @@ import Testing
 
             let first = Task { try await source.files() }
             let second = Task { try await source.files() }
-            try await waitUntil { source.waiterCount == 2 && repository.downloadStarts == 1 }
+            await repository.downloadStarted.wait()
+            try await waitUntil { source.waiterCount == 2 }
+            #expect(repository.downloadStarts == 1)
 
             // The cancelled caller leaves while the download is still running.
             first.cancel()
@@ -150,7 +145,7 @@ import Testing
             let source = makeSource(repository)
 
             let first = Task { try await source.files() }
-            try await waitUntil { repository.downloadStarts == 1 }
+            await repository.downloadStarted.wait()
             first.cancel()
             await #expect(throws: CancellationError.self) { try await first.value }
 
@@ -236,7 +231,7 @@ import Testing
             let source = makeSource(repository)
 
             let download = Task { try await source.resolveAndDownload() }
-            try await waitUntil { repository.listingCalls == 1 }
+            await repository.listingStarted.wait()
             download.cancel()
             await #expect(throws: CancellationError.self) { try await download.value }
             #expect(source.resolvedFiles == nil)
@@ -270,10 +265,11 @@ import Testing
             request.cancel()
             await #expect(throws: CancellationError.self) { try await request.value }
 
-            // Prewarm still waits for the download.
+            // Prewarm still waits for the download, so this call joins it
+            // and doesn't start a second one.
             // Loading the fake file then fails, and prewarm ignores that error.
             repository.openGate()
-            try await waitUntil { source.resolvedFiles != nil }
+            _ = try await source.files()
             #expect(model.localModelPath == "/fake/\(commit)/model-Q4_K_M.gguf")
             #expect(repository.downloadStarts == 1)
         }

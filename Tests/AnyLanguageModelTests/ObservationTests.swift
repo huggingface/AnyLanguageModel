@@ -33,7 +33,6 @@ struct ObservationTests {
 
         let stream = session.streamResponse(to: "Hi")
         for try await _ in stream {}
-        try await Task.sleep(for: .milliseconds(10))
 
         #expect(changed.withLock { $0 } == true)
     }

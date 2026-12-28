@@ -452,8 +452,11 @@ import Testing
                 Thread.detachNewThread {
                     continuation.resume(returning: lifecycle.shutDown(deadline: 10))
                 }
-                usleep(100_000)
-                operation.end()
+                // Sleep on another thread, so that the test doesn't block one of the cooperative pool.
+                Thread.detachNewThread {
+                    usleep(100_000)
+                    operation.end()
+                }
             }
             #expect(result == .freed)
         }
