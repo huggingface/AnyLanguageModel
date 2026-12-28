@@ -550,9 +550,7 @@
                     endTokens: endTokens
                 )
                 var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema, tokenCache: tokenCache)
-                let json = try await generator.generate(
-                    isLimitedByContext: generationConfig.maxNewTokens < requestedConfig.maxNewTokens
-                )
+                let json = try await generator.generate(requestedTokens: requestedConfig.maxNewTokens)
                 return (
                     json,
                     LocalGenerationUsage(

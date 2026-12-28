@@ -212,6 +212,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     /// Upper bounds for numeric token generation heuristics.
     private static var maxIntegerTokenLimit: Int { 20 }
     private static var maxDecimalTokenLimit: Int { 32 }
+    /// The largest part of the token budget to keep free for long numbers, as a divisor.
+    private static var numberMarginDivisor: Int { 16 }
 
     /// Includes sampled content and forced syntax decoded through the backend.
     var generatedTokenCount: Int { backend.totalTokenBudget - backend.remainingTokens }
@@ -233,10 +235,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     private let sizes: StructuredGenerationSizes
     /// The tokens that the structure after the current value typically takes.
     private var reservedTokens = 0
-    /// The tokens that numbers took beyond their typical size.
-    private var extraNumberTokens = 0
+    /// Room for a number longer than its typical size, because a number can't be cut.
+    private let numberMargin: Int
     /// The tokens that the current value, with what is optional in it, can use.
-    private var availableTokens: Int { backend.remainingTokens - reservedTokens }
+    private var availableTokens: Int { backend.remainingTokens - reservedTokens - numberMargin }
 
     /// Creates a constrained JSON generator.
     ///
@@ -273,6 +275,12 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             .union(tokens.stringEnds.keys)
             .union(backend.endTokens)
 
+        let longestNumber = schema.numbers.map(Self.tokenLimit).max() ?? 0
+        self.numberMargin = min(
+            max(0, longestNumber - StructuredGenerationSizes.numberTokens),
+            backend.totalTokenBudget / Self.numberMarginDivisor
+        )
+
         var tokenCounts: [String: Int] = [:]
         self.sizes = try StructuredGenerationSizes(schema: schema) { text in
             if let count = tokenCounts[text] { return count }
@@ -284,21 +292,21 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
     /// Generates a JSON string that conforms to the schema.
     ///
-    /// - Parameter isLimitedByContext: Whether the token budget is what the model's context has left,
-    ///   so that a larger ``GenerationOptions/maximumResponseTokens`` can't help.
+    /// - Parameter requestedTokens: The token limit of the request, if the model's context can hold fewer.
+    ///   When the budget is smaller, a larger ``GenerationOptions/maximumResponseTokens`` can't help.
     /// - Returns: A JSON string that satisfies the schema. If the backend emits
     ///   an end token early, the partial output is returned.
     /// - Throws: ``ConstrainedGenerationError`` if generation fails, or
     ///   ``LanguageModelSession/GenerationError/exceededContextWindowSize(_:)``
     ///   if the budget runs out and the context set it.
-    mutating func generate(isLimitedByContext: Bool = false) async throws -> String {
+    mutating func generate(requestedTokens: Int? = nil) async throws -> String {
         do {
             return try await generateNode(schema.root)
         } catch let error as ConstrainedGenerationError {
             if case .earlyTermination(let partial) = error {
                 return partial
             }
-            if isLimitedByContext, case .tokenBudgetExceeded = error {
+            if case .tokenBudgetExceeded = error, let requestedTokens, backend.totalTokenBudget < requestedTokens {
                 throw LanguageModelSession.GenerationError.exceededContextWindowSize(
                     .init(
                         debugDescription:
@@ -457,26 +465,23 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         return (text, index)
     }
 
-    private func maxNumberTokens(for node: GenerationSchema.NumberNode) -> Int {
-        var limit =
-            node.isInteger
-            ? Self.maxIntegerTokenLimit
-            : Self.maxDecimalTokenLimit
+    /// The most tokens that a number can take.
+    private static func tokenLimit(for node: GenerationSchema.NumberNode) -> Int {
+        let limit = node.isInteger ? maxIntegerTokenLimit : maxDecimalTokenLimit
 
         // Room for the longest integer the bounds allow, its sign included.
         if case .integer(_, .closed(let range)) = node {
             let digits = max(String(range.lowerBound.magnitude).count, String(range.upperBound.magnitude).count)
-            limit = max(limit, digits + 1)
+            return max(limit, digits + 1)
         }
-
-        return min(backend.remainingTokens, limit)
+        return limit
     }
 
     private mutating func generateNumber(_ node: GenerationSchema.NumberNode) async throws -> String {
         let numericTokens = node.isInteger ? tokens.integerContent : tokens.decimalContent
         let allowedTokens = numericTokens.union(numberTerminators)
         var result = ""
-        let maxTokens = maxNumberTokens(for: node)
+        let maxTokens = min(backend.remainingTokens, Self.tokenLimit(for: node))
         var generatedTokens = 0
         var structure = ""
 
@@ -502,7 +507,6 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         }
 
         sampledStructure = structure
-        extraNumberTokens += max(0, generatedTokens - StructuredGenerationSizes.numberTokens)
 
         guard !result.isEmpty else {
             throw ConstrainedGenerationError.numberOutOfRange("Missing number value")
@@ -704,6 +708,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         }
 
         while true {
+            // A string that several variants share can leave too few tokens for the larger ones.
+            let tokens = max(availableTokens, live.map(tokensToFinish).min() ?? 1)
+            live = live.filter { tokensToFinish($0) <= tokens }
+
             let remainingKeys = live.map { variants[$0] }.reduce(into: Set<String>()) {
                 $0.formUnion($1.properties.keys)
             }
@@ -716,13 +724,12 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             let canClose = !closable.isEmpty
             let emittedAnyProperty = !emittedKeys.isEmpty
             // An optional key is offered when its typical value fits before the required structure of its variant.
-            // While the object can close, that includes the keys of a variant that still misses a required one.
             var keysByVariant: [Int: Set<String>] = [:]
             for index in live {
                 let spareTokens = availableTokens - tokensToFinish(index)
                 for (key, size) in sizesByKey[index] where !emittedKeys.contains(key) {
                     let isRequired = variants[index].required.contains(key)
-                    if isRequired && !canClose || (isRequired ? 0 : size) <= spareTokens {
+                    if isRequired || size <= spareTokens {
                         keysByVariant[index, default: []].insert(key)
                     }
                 }
@@ -763,7 +770,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 throw ConstrainedGenerationError.tokenizationFailed
             }
             emittedKeys.insert(key)
-            let tokensAfterValue = live.map(tokensToFinish).max() ?? 1
+            let tokensAfterValue = live.map(tokensToFinish).min() ?? 1
             reservedTokens += tokensAfterValue
             output += try await generateValue(forKey: key, of: variants, narrowing: &live)
             reservedTokens -= tokensAfterValue
@@ -958,8 +965,6 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
         // An item, with its comma or the closing bracket
         let itemTokens = try 1 + sizes.size(of: node.items)
-        // Numbers can't be cut, so another item must have room for numbers as long as those before it.
-        var extraItemTokens = 0
         var output = try await emit("[")
         var count = 0
 
@@ -970,7 +975,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
             let canClose = count >= minItems
             // Another item is offered when a typical one fits with its comma and the closing bracket.
-            if canClose, availableTokens < itemTokens + extraItemTokens + (count > 0 ? 1 : 0) {
+            if canClose, availableTokens < itemTokens + (count > 0 ? 1 : 0) {
                 break
             }
 
@@ -1001,9 +1006,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             // The product can't overflow after the clamp, and no token limit is as large.
             let tokensAfterItem = 1 + min(max(0, minItems - count), 1 << 20) * itemTokens
             reservedTokens += tokensAfterItem
-            let extraTokensBefore = extraNumberTokens
             output += try await generateNode(node.items)
-            extraItemTokens = max(extraItemTokens, extraNumberTokens - extraTokensBefore)
             reservedTokens -= tokensAfterItem
         }
 
@@ -1121,6 +1124,20 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 }
 
 extension GenerationSchema {
+    /// Every number in the schema and its definitions.
+    fileprivate var numbers: [NumberNode] {
+        func numbers(in node: Node) -> [NumberNode] {
+            switch node {
+            case .object(let object): object.properties.values.flatMap(numbers)
+            case .array(let array): numbers(in: array.items)
+            case .number(let number): [number]
+            case .anyOf(let variants): variants.flatMap(numbers)
+            case .string, .boolean, .null, .ref: []
+            }
+        }
+        return ([root] + defs.values).flatMap(numbers)
+    }
+
     /// Returns `text` as it appears between the quotation marks of a JSON string.
     static func escapedForJSON(_ text: String) throws -> String {
         let encoder = JSONEncoder()

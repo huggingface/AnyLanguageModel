@@ -1740,7 +1740,7 @@ import Foundation
             let initialPosition: Int32 = hasEncoder ? 1 : Int32(promptTokens.count)
 
             // A value that fills the context can't be decoded, so the context limits the response too.
-            let contextTokens = Int(options.contextSize) - Int(initialPosition)
+            let contextRoom = Int(options.contextSize) - Int(initialPosition)
             let backend = LlamaTokenBackend(
                 context: context,
                 vocab: vocab,
@@ -1748,12 +1748,12 @@ import Foundation
                 sampler: samplerPointer,
                 batch: batch,
                 position: initialPosition,
-                maximumTokens: min(maxTokens, contextTokens),
+                maximumTokens: min(maxTokens, contextRoom),
                 endTokens: [],
                 tokenToTextFn: { [self] token in self.tokenToText(vocab: vocab, token: llama_token(token)) }
             )
             var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema, tokenCache: tokenCache)
-            let json = try await generator.generate(isLimitedByContext: contextTokens < maxTokens)
+            let json = try await generator.generate(requestedTokens: maxTokens)
             return (
                 json,
                 LocalGenerationUsage(

@@ -172,19 +172,35 @@ struct StructuredGenerationBudgetTests {
         }
     }
 
-    /// Integers can't be cut, and these take 10 tokens each, more than the typical size.
-    @Test func arrayOfLongNumbersClosesWithEveryBudget() async throws {
+    /// Numbers can't be cut, and these take 10 tokens each, more than the typical size.
+    @Test func longNumbersCloseWithEveryBudget() async throws {
         let integer = GenerationSchema.Node.number(.integer(description: nil, bounds: .unbounded))
-        let item = object(["at": integer, "to": integer])
-        let items = Array(repeating: #"{"at":1700000000,"to":1700000000}"#, count: 40).joined(separator: ",")
-        for budget in 490 ... 529 {
-            let result = try await generate(
-                #"{"times":[\#(items)]}"#,
-                root: object(["times": array(of: item)]),
-                budget: budget
-            )
-            #expect(throws: Never.self, "\(budget): \(result.json)") { try parse(result.json) }
-            #expect(result.tokenCount > budget - 40)
+        let words = Array(repeating: "word", count: 12).joined(separator: " ")
+        func list(_ item: String) -> String { Array(repeating: item, count: 60).joined(separator: ",") }
+        let cases = [
+            // In the items, after a string, after an array, and after two strings that never end
+            (
+                #"{"times":[\#(list(#"{"at":1700000000,"to":1700000000}"#))]}"#,
+                object(["times": array(of: object(["at": integer, "to": integer]))])
+            ),
+            (
+                #"{"items":[\#(list(#"{"x":"\#(words)","y":1700000000}"#))]}"#,
+                object(["items": array(of: object(["x": freeString, "y": integer]))])
+            ),
+            (
+                #"{"x":[\#(list("\"\(words)\""))],"y":1700000000}"#,
+                object(["x": array(of: freeString), "y": integer])
+            ),
+            (
+                #"{"x":"\#(text("a", 600))","p":"\#(text("a", 600))","y":1700000000}"#,
+                object(["x": freeString, "p": freeString, "y": integer])
+            ),
+        ]
+        for (target, root) in cases {
+            for budget in 490 ... 529 {
+                let result = try await generate(target, root: root, budget: budget)
+                #expect(throws: Never.self, "\(budget): \(result.json)") { try parse(result.json) }
+            }
         }
     }
 
@@ -225,15 +241,16 @@ struct StructuredGenerationBudgetTests {
         #expect(result.json == #"{"u":"cc"}"#)
     }
 
-    /// Both variants stay possible after `x`, so its string leaves the tokens that the larger one needs.
-    @Test func stringLeavesTheTokensOfEveryLiveVariant() async throws {
+    /// The larger variant fits only when `x` is short, so it must not cut an `x` that is longer.
+    @Test func sharedStringIsNotCutForALargerVariant() async throws {
         let root = GenerationSchema.Node.anyOf([
             object(["x": freeString]),
             object(["x": freeString, "y": constant(20)]),
         ])
-        let result = try await generateWithLowestTokens(root, budget: 50)
-        #expect(result.json == #"{"x":"\#(text("a", 22))","y":"\#(text("c", 20))"}"#)
-        #expect(result.tokenCount == 50)
+        let short = try await generateWithLowestTokens(root, budget: 50, stringLength: 20)
+        #expect(short.json == #"{"x":"\#(text("a", 20))","y":"\#(text("c", 20))"}"#)
+        let long = try await generateWithLowestTokens(root, budget: 50, stringLength: 24)
+        #expect(long.json == #"{"x":"\#(text("a", 24))"}"#)
     }
 
     // MARK: - Recursive schemas
@@ -382,7 +399,7 @@ struct StructuredGenerationBudgetTests {
         let backend = TextBackend(writing: #"{"x":"\#(text("c", 20))"}"#, budget: 8)
         var generator = try ConstrainedJSONGenerator(backend: backend, schema: GenerationSchema(root: root, defs: [:]))
         let contextError = await #expect(throws: LanguageModelSession.GenerationError.self) {
-            _ = try await generator.generate(isLimitedByContext: true)
+            _ = try await generator.generate(requestedTokens: 9)
         }
         guard case .exceededContextWindowSize(let context) = contextError else {
             Issue.record("Unexpected error: \(String(describing: contextError))")
