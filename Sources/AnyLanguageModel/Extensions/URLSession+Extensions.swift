@@ -150,6 +150,16 @@ import HTTPTypes
                 }
             #else
                 let task = dataTask(with: urlRequest)
+                // The session's delegate can start or cancel a task when the session creates it.
+                // A URL session raises an exception when a task that has started gets a delegate.
+                let state = task.state
+                guard state == .suspended else {
+                    let error = task.error
+                    task.cancel()
+                    if let error { throw error }
+                    guard state != .canceling else { throw URLError(.cancelled) }
+                    throw HTTPTransportError(kind: .invalidRequest, underlyingError: StartedTaskError())
+                }
                 task.delegate = delegate
                 let urlResponse: URLResponse? = try await delegate.start(task, ownedSession: nil)
             #endif
@@ -171,6 +181,15 @@ import HTTPTypes
             return URLSession(configuration: configuration)
         }
     }
+
+    #if !canImport(FoundationNetworking)
+        /// The error for a task that the session's delegate started too early.
+        private struct StartedTaskError: Error, CustomStringConvertible {
+            var description: String {
+                "The session's delegate must not start a task in `urlSession(_:didCreateTask:)`."
+            }
+        }
+    #endif
 
     extension URLRequest {
         /// Tells every cache, the session's own included, to store neither this request nor its response.
@@ -222,7 +241,9 @@ import HTTPTypes
                     let isCancelled = state.withLock { state in
                         state.task = task
                         state.ownedSession = ownedSession
-                        guard !state.isCancelled else { return true }
+                        // The session's delegate can cancel the task before the task has this delegate,
+                        // which then never learns that the task has ended.
+                        guard !state.isCancelled, task.state == .suspended else { return true }
                         state.responseContinuation = continuation
                         return false
                     }
