@@ -177,16 +177,21 @@ struct StructuredGenerationBudgetTests {
         let integer = GenerationSchema.Node.number(.integer(description: nil, bounds: .unbounded))
         let words = Array(repeating: "word", count: 12).joined(separator: " ")
         func list(_ item: String) -> String { Array(repeating: item, count: 60).joined(separator: ",") }
+        let item = #"{"at":1700000000,"by":1700000000,"in":1700000000,"to":1700000000}"#
         let cases = [
-            // In the items, more in the items than the margin covers, after a string, after an array,
-            // and after two strings that never end
+            // In the items, more in the items than the margin covers, the same in inner arrays,
+            // after a string, after an array, and after two strings that never end
             (
                 #"{"times":[\#(list(#"{"at":1700000000,"to":1700000000}"#))]}"#,
                 object(["times": array(of: object(["at": integer, "to": integer]))])
             ),
             (
-                #"{"times":[\#(list(#"{"at":1700000000,"by":1700000000,"in":1700000000,"to":1700000000}"#))]}"#,
+                #"{"times":[\#(list(item))]}"#,
                 object(["times": array(of: object(["at": integer, "by": integer, "in": integer, "to": integer]))])
+            ),
+            (
+                "[\(list("[\(item),\(item)]"))]",
+                array(of: array(of: object(["at": integer, "by": integer, "in": integer, "to": integer])))
             ),
             (
                 #"{"items":[\#(list(#"{"x":"\#(words)","y":1700000000}"#))]}"#,
@@ -202,7 +207,7 @@ struct StructuredGenerationBudgetTests {
             ),
         ]
         for (target, root) in cases {
-            for budget in 490 ... 529 {
+            for budget in 450 ... 569 {
                 let result = try await generate(target, root: root, budget: budget)
                 #expect(throws: Never.self, "\(budget): \(result.json)") { try parse(result.json) }
             }
@@ -273,12 +278,17 @@ struct StructuredGenerationBudgetTests {
         let words = Array(repeating: "word", count: 30).joined(separator: " ")
         let texts = object(["x": array(of: freeString), "y": constant(100)])
         let nested = object(["x": object(["p": freeString]), "y": constant(100)])
+        let list = Array(repeating: #""word""#, count: 12).joined(separator: ",")
         let cases = [
             (#"{"x":"\#(words)"}"#, GenerationSchema.Node.anyOf([texts, object(["x": freeString])])),
+            (
+                #"{"x":[\#(list)]}"#,
+                .anyOf([object(["x": freeString, "y": constant(100)]), object(["x": array(of: freeString)])])
+            ),
             (#"{"x":{"u":"\#(words)"}}"#, .anyOf([nested, object(["x": object(["u": freeString])])])),
         ]
         for (target, root) in cases {
-            for budget in stride(from: 150, through: 250, by: 10) {
+            for budget in stride(from: 130, through: 250, by: 10) {
                 #expect(try await generate(target, root: root, budget: budget).json == target)
             }
         }

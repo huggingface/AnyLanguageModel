@@ -239,6 +239,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     private let numberMargin: Int
     /// The tokens that numbers took beyond their typical size, without those in optional array items.
     private var extraNumberTokens = 0
+    /// The most of these tokens that an item of each array schema took, beyond the margin.
+    ///
+    /// Numbers as long as those before must fit in another item, also when it starts a new array.
+    private var extraItemTokens: [(items: GenerationSchema.Node, tokens: Int)] = []
     /// The tokens that the current value, with what is optional in it, can use.
     private var availableTokens: Int { backend.remainingTokens - reservedTokens - numberMargin }
 
@@ -995,8 +999,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
         // An item, with its comma or the closing bracket
         let itemTokens = try 1 + sizes.size(of: node.items)
-        // Numbers as long as those before must fit in another item, if the margin doesn't cover them.
-        var extraItemTokens = 0
+        let extra = extraItemTokens.firstIndex { $0.items == node.items } ?? extraItemTokens.count
+        if extra == extraItemTokens.count { extraItemTokens.append((node.items, 0)) }
         var output = try await emit("[")
         var count = 0
 
@@ -1007,7 +1011,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
             let canClose = count >= minItems
             // Another item is offered when a typical one fits with its comma and the closing bracket.
-            if canClose, availableTokens < itemTokens + extraItemTokens + (count > 0 ? 1 : 0) {
+            if canClose, availableTokens < itemTokens + extraItemTokens[extra].tokens + (count > 0 ? 1 : 0) {
                 break
             }
 
@@ -1039,7 +1043,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             let tokensAfterItem = 1 + min(max(0, minItems - count), 1 << 20) * itemTokens
             let extraTokensBefore = extraNumberTokens
             output += try await generateNode(node.items, leaving: tokensAfterItem)
-            extraItemTokens = max(extraItemTokens, extraNumberTokens - extraTokensBefore - numberMargin)
+            extraItemTokens[extra].tokens = max(
+                extraItemTokens[extra].tokens,
+                extraNumberTokens - extraTokensBefore - numberMargin
+            )
             // An array around this one doesn't need room for the items that this one can leave out.
             if count > minItems { extraNumberTokens = extraTokensBefore }
         }
