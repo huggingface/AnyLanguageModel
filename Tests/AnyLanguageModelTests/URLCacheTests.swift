@@ -22,6 +22,23 @@ extension URLSessionExtensionsTests {
             #expect(URLSession.makeWithoutCache().configuration.urlCache == nil)
         }
 
+        /// A URL session adds `no-cache` for this policy only to a request without a `Cache-Control` field.
+        @Test(arguments: [(nil, "no-cache, no-store"), ("max-age=60", "max-age=60, no-store")], [true, false])
+        func aRequestKeepsTheSessionsCachePolicy(field: (value: String?, sent: String), inSession: Bool) async throws {
+            let server = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
+            defer { server.stop() }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            if inSession { configuration.httpAdditionalHeaders = field.value.map { ["Cache-Control": $0] } }
+            var request = HTTPRequest(url: server.url)
+            if !inSession { request.headerFields[.cacheControl] = field.value }
+
+            _ = try await URLSession(configuration: configuration)
+                .send(request: request, body: nil, timeout: .seconds(10)) { _, body in try await body.collect() }
+
+            #expect(server.requests.first?.headerFields["cache-control"] == field.sent)
+        }
+
         /// A gateway can read directives that the caller's session adds to each request.
         @Test(arguments: ["Cache-Control", "cache-control", "CACHE-CONTROL"], [nil, "no-cache"])
         func aRequestKeepsTheSessionsCacheControl(name: String, value: String?) async throws {

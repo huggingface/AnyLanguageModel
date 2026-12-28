@@ -177,12 +177,15 @@ import HTTPTypes
         ///
         /// A request's own field replaces the one that `session` adds to every request,
         /// so the session's directives are copied to a request that has none.
+        /// A session also adds `no-cache` for one of its cache policies, only to a request without the field.
         fileprivate mutating func forbidStoring(in session: URLSession) {
             let name = "Cache-Control"
             let added = session.configuration.httpAdditionalHeaders?.first {
                 ($0.key as? String)?.caseInsensitiveCompare(name) == .orderedSame
             }
-            let present = (value(forHTTPHeaderField: name) ?? added?.value as? String ?? "")
+            let policy = session.configuration.requestCachePolicy
+            let implied = policy == .reloadIgnoringLocalAndRemoteCacheData ? "no-cache" : ""
+            let present = (value(forHTTPHeaderField: name) ?? added?.value as? String ?? implied)
                 .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             let directives = present.filter { $0.lowercased() != "no-store" } + ["no-store"]
             setValue(directives.joined(separator: ", "), forHTTPHeaderField: name)
