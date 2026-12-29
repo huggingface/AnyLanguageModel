@@ -771,6 +771,8 @@ import Foundation
                 /// Every configuration that a model has used.
                 var configurations: Set<GPUMemoryConfiguration> = []
                 var activeScopes: [UUID: GPUMemoryConfiguration] = [:]
+                /// Whether a model was removed since the process was last idle.
+                var isEvictionPending = false
 
                 /// The limit that applies now.
                 var cacheLimit: Int { activeScopes.values.map(\.activeCacheLimit).max() ?? idleCacheLimit }
@@ -825,18 +827,20 @@ import Foundation
                 }
             }
 
-            /// Applies the idle limit and the eviction policy after a model is removed, if no scope is active.
-            func evictIfSafe() {
-                updateIdleCache(isEviction: true) { _ in }
+            /// Applies the idle limit and the eviction policy after a model is removed,
+            /// now or when the last active scope ends.
+            func evict() {
+                updateIdleCache { $0.isEvictionPending = true }
             }
 
-            /// Changes the state, then applies the idle limit and any eviction if no scope is active.
-            private func updateIdleCache(isEviction: Bool = false, _ change: (inout State) -> Void) {
+            /// Changes the state, then applies the idle limit and any pending eviction if no scope is active.
+            private func updateIdleCache(_ change: (inout State) -> Void) {
                 let shouldClearCache = state.withLock { state in
                     change(&state)
                     guard state.activeScopes.isEmpty else { return false }
                     setCacheLimit(state.cacheLimit)
-                    return isEviction && state.clearsCacheOnEviction
+                    defer { state.isEvictionPending = false }
+                    return state.isEvictionPending && state.clearsCacheOnEviction
                 }
                 // Clearing the cache takes MLX's evaluation lock,
                 // which another thread can hold while it schedules GPU work, so this runs after the lock.
@@ -951,14 +955,14 @@ import Foundation
             let key = directory?.absoluteString ?? modelId
             await modelCache.removeAndCancel(for: key)
             Self.removeSessionCaches(forModelKey: modelSessionCacheKey())
-            memoryManager.evictIfSafe()
+            memoryManager.evict()
         }
 
         /// Removes all MLX models from the shared cache and cancels in-flight loads.
         public static func removeAllFromCache() async {
             await sharedModelCache.removeAllAndCancel()
             sessionKVCache.removeAll()
-            GPUMemoryManager.shared.evictIfSafe()
+            GPUMemoryManager.shared.evict()
         }
 
         /// Makes `context` this model's loaded context, in place of the one it would load.

@@ -68,7 +68,7 @@ import Testing
         @Test func changesOutsideAScopeLeaveTheActiveLimit() {
             let scope = manager.markActive(small)
             manager.register(large)
-            manager.evictIfSafe()
+            manager.evict()
             #expect(recording.events == [.limit(100)])
             manager.markIdle(scope: scope)
             #expect(recording.limits == [100, 20])
@@ -76,19 +76,19 @@ import Testing
 
         @Test func evictionWhenIdleClearsTheCache() {
             manager.register(small)
-            manager.evictIfSafe()
+            manager.evict()
             #expect(recording.events == [.limit(10), .limit(10), .clear])
         }
 
         @Test func evictionBeforeAnyModelUsesTheAutomaticConfiguration() {
-            manager.evictIfSafe()
+            manager.evict()
             #expect(recording.events == [.limit(Configuration.automatic.idleCacheLimit), .clear])
         }
 
         @Test func evictionFollowsTheConfigurationWithTheLargestIdleLimit() {
             manager.register(small)
             manager.register(.unconstrained)
-            manager.evictIfSafe()
+            manager.evict()
             #expect(recording.events.last == .limit(.max))
         }
 
@@ -119,6 +119,20 @@ import Testing
             let events = { recording.events }
             while events().count < 3 { await Task.yield() }
             #expect(events() == [.limit(100), .limit(10), .limit(100)])
+        }
+
+        @Test func evictionDuringAScopeWaitsForTheLastScope() {
+            let first = manager.markActive(small)
+            let second = manager.markActive(small)
+            manager.evict()
+            manager.markIdle(scope: first)
+            #expect(!recording.events.contains(.clear))
+            manager.markIdle(scope: second)
+            #expect(recording.events.suffix(2) == [.limit(10), .clear])
+
+            // The eviction happens once.
+            manager.markIdle(scope: manager.markActive(small))
+            #expect(recording.events.count { $0 == .clear } == 1)
         }
     }
 #endif
