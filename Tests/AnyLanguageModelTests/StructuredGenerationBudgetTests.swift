@@ -109,6 +109,31 @@ struct StructuredGenerationBudgetTests {
         #expect(generator.generatedTokenCount == 60)
     }
 
+    // MARK: - Values without structure around them
+
+    /// A number has no end of its own, so the generator can't know that the model wrote all of it.
+    @Test func numberThatTheLimitCutsThrows() async throws {
+        let integer = GenerationSchema.Node.number(.integer(description: nil, bounds: .unbounded))
+        for budget in 1 ... 4 {
+            await #expect(throws: ConstrainedGenerationError.self) {
+                try await generate("1969,", root: integer, budget: budget)
+            }
+        }
+        #expect(try await generate("1969,", root: integer, budget: 5).json == "1969")
+
+        // No digit can follow, so the number is complete.
+        let digit = GenerationSchema.Node.number(.integer(description: nil, bounds: .closed(0 ... 9)))
+        #expect(try await generate("7", root: digit, budget: 1).json == "7")
+    }
+
+    /// `false` takes the tokens `f`, `al`, and `se` here.
+    @Test func booleanThatTheLimitCutsThrows() async throws {
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generateWithLowestTokens(.boolean, budget: 2)
+        }
+        #expect(try await generateWithLowestTokens(.boolean, budget: 3).json == "false")
+    }
+
     // MARK: - Optional structure
 
     /// The reserve of many required strings must not take the room of an array before them.

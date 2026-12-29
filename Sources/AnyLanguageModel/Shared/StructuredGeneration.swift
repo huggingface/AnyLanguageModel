@@ -419,7 +419,9 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     }
 
     private mutating func generateChoice(_ candidates: [String]) async throws -> String {
-        try await generateIndexedChoice(candidates).text
+        let choice = try await generateIndexedChoice(candidates)
+        guard choice.index != nil else { throw ConstrainedGenerationError.tokenBudgetExceeded }
+        return choice.text
     }
 
     /// Generates one of `candidates`.
@@ -516,14 +518,15 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         var structure = ""
 
         while generatedTokens < maxTokens {
-            guard backend.remainingTokens > 0 else {
-                if number.isComplete(result) { break }
-                throw ConstrainedGenerationError.tokenBudgetExceeded
-            }
             let isLast = generatedTokens == maxTokens - 1
             var candidates = numericTokens.filter { token in
                 let text = result + (tokens.numberTexts[token] ?? "")
                 return isLast ? number.isComplete(text) : number.canStart(with: text)
+            }
+            guard backend.remainingTokens > 0 else {
+                // The limit can cut a number that is valid without its last digits, like 19 for 1969.
+                if number.isComplete(result), candidates.isEmpty { break }
+                throw ConstrainedGenerationError.tokenBudgetExceeded
             }
             if number.isComplete(result) { candidates.formUnion(numberTerminators) }
             guard !candidates.isEmpty else {
