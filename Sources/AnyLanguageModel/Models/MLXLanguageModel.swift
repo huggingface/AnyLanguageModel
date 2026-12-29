@@ -352,9 +352,8 @@ import Foundation
             /// Set this to `nil` to use `20`.
             /// Set this to `0` or less to use no presence penalty.
             /// MLX can't use a window larger than `Int32.max`,
-            /// so when the presence penalty is active, a larger value makes a request throw
-            /// ``MLXLanguageModelError/invalidPresenceContextSize``
-            /// before the model loads.
+            /// so when the presence penalty is active,
+            /// a larger value makes a request throw an error before the model loads.
             public var presenceContextSize: Int?
 
             /// Creates MLX-specific generation options.
@@ -1895,7 +1894,7 @@ import Foundation
             let penalty = custom.presencePenalty, penalty != 0,
             let size = custom.presenceContextSize, size > Int(Int32.max)
         else { return }
-        throw MLXLanguageModelError.invalidPresenceContextSize
+        throw MLXPresenceContextSizeError()
     }
 
     func toGenerateParameters(_ options: GenerationOptions) -> MLXLMCommon.GenerateParameters {
@@ -2268,9 +2267,6 @@ import Foundation
     public enum MLXLanguageModelError: Error, LocalizedError {
         case invalidVocabSize
         case unsupportedJSONValueType
-        /// The presence penalty is active,
-        /// and its context size is larger than MLX supports (`Int32.max`).
-        case invalidPresenceContextSize
 
         public var errorDescription: String? {
             switch self {
@@ -2278,9 +2274,17 @@ import Foundation
                 return "Invalid vocabulary size for model output"
             case .unsupportedJSONValueType:
                 return "Unsupported JSON value type for schema conversion"
-            case .invalidPresenceContextSize:
-                return "Presence context size is larger than MLX supports (\(Int32.max) tokens)"
             }
+        }
+    }
+
+    /// The presence penalty is active, and its context size is larger than MLX supports (`Int32.max`).
+    ///
+    /// This isn't a case of ``MLXLanguageModelError``,
+    /// because a new case would stop an exhaustive switch over that enumeration from compiling.
+    struct MLXPresenceContextSizeError: LocalizedError {
+        var errorDescription: String? {
+            "Presence context size is larger than MLX supports (\(Int32.max) tokens)"
         }
     }
 
