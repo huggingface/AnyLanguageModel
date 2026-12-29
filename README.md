@@ -1626,6 +1626,13 @@ The model sets the idle limit when you create it and no generation is active,
 the active limit when a generation starts,
 and the idle limit again when the last active generation ends
 or when you remove a model from the cache.
+When it sets the idle limit,
+the model also frees cached buffers until the cache fits in that limit,
+so the next generation allocates again the buffers that it needs.
+Removing a model also clears the whole cache
+if `clearCacheOnEviction` is `true` in any of the configurations
+that have the largest idle limit.
+If a generation is active, that happens when the last one ends.
 With more than one configuration,
 the model uses the largest active limit of the active generations
 and the largest idle limit of all configurations in the process.
@@ -1633,6 +1640,7 @@ The model does not restore an earlier value,
 so a limit that your app or another package sets
 stays in effect only until the model's next change.
 To use one limit in the whole process,
+and to keep the cached buffers between generations,
 give all models a configuration with that value as both limits:
 
 ```swift

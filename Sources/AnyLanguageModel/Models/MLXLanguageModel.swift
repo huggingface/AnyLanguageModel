@@ -492,19 +492,32 @@ import Foundation
         ///   the model sets the idle limit.
         /// - When a generation starts in `respond`, `streamResponse`, or a session prewarm,
         ///   the model sets the largest ``activeCacheLimit`` of all active generations.
+        ///   A generation includes the time that it loads the model and calls tools.
         /// - When a generation ends,
         ///   the model sets the largest active limit of the generations that remain,
         ///   or the idle limit if no generation remains.
-        /// - When you call `removeFromCache()` or `removeAllFromCache()`
-        ///   and no generation is active, the model sets the idle limit.
+        ///   A generation that you cancel, or whose stream you stop reading,
+        ///   ends when the model and any tool that it called have stopped.
+        ///   A tool that ignores cancellation delays the end until it returns.
+        /// - When you call `removeFromCache()` or `removeAllFromCache()`,
+        ///   the model sets the idle limit.
         ///   If ``clearCacheOnEviction`` is `true`,
         ///   the model also calls `MLX.Memory.clearCache()`,
         ///   which frees all cached buffers in the process.
+        ///   If a generation is active, both happen when the last one ends.
+        ///
+        /// When the model sets the idle limit, it also reduces a larger cache to that limit.
+        /// MLX frees the least recently used buffers first,
+        /// and can free more than the limit requires.
+        /// The next generation allocates again the buffers that it needs.
+        /// To keep the buffers between generations, use the same value for both limits.
         ///
         /// The idle limit is the largest ``idleCacheLimit``
         /// of all configurations that models in the process have used.
         /// The idle limit does not decrease when you remove a model from the cache.
         /// The ``clearCacheOnEviction`` value comes from the same configuration.
+        /// If several configurations have that idle limit,
+        /// removing a model clears the cache if the value is `true` in any of them.
         ///
         /// The model does not read the current limit before it changes it,
         /// and it does not restore an earlier value.
@@ -516,20 +529,24 @@ import Foundation
         /// give all models a configuration that sets that value as both limits,
         /// and do not set `MLX.Memory.cacheLimit` in other code.
         public struct GPUMemoryConfiguration: Sendable, Hashable {
-            /// The cache limit applied while at least one generation is active.
+            /// The cache limit, in bytes, applied while at least one generation is active.
+            ///
+            /// The model applies a negative value as 0, which turns the cache off.
             public var activeCacheLimit: Int
-            /// The cache limit applied when no generations are active.
+            /// The cache limit, in bytes, applied when no generations are active.
+            ///
+            /// The model applies a negative value as 0, which turns the cache off.
             public var idleCacheLimit: Int
-            /// Indicates whether MLX clears cached GPU buffers on safe eviction.
+            /// Indicates whether MLX clears cached GPU buffers after you remove a model from the cache.
             public var clearCacheOnEviction: Bool
 
             /// Creates a GPU-memory configuration for MLX generations.
             ///
             /// - Parameters:
-            ///   - activeCacheLimit: The GPU cache-limit value used during active generation.
-            ///   - idleCacheLimit: The GPU cache-limit value used while idle.
+            ///   - activeCacheLimit: The GPU cache-limit value, in bytes, used during active generation.
+            ///   - idleCacheLimit: The GPU cache-limit value, in bytes, used while idle.
             ///   - clearCacheOnEviction: A Boolean value that indicates whether to clear
-            ///     cached GPU buffers when eviction is safe.
+            ///     cached GPU buffers after you remove a model from the cache.
             public init(
                 activeCacheLimit: Int,
                 idleCacheLimit: Int,
