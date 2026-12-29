@@ -1096,13 +1096,11 @@ import Foundation
                 )
 
                 var accumulated = ""
-                let terminator = toolContext?.format.callTerminator
-                let controlPieces = toolContext?.format.controlPieces ?? []
+                let callFormat = toolContext?.format
+                let controlPieces = callFormat?.controlPieces ?? []
                 let collectToken: (String) -> Bool = { tokenText in
                     accumulated += tokenText
-                    if let terminator,
-                        accumulated.suffix(terminator.count + 8).contains(terminator)
-                    {
+                    if let callFormat, callFormat.endsCall(in: accumulated) {
                         return false
                     }
                     return true
@@ -1350,8 +1348,8 @@ import Foundation
                                 )
 
                                 var roundRaw = ""
-                                let terminator = toolContext?.format.callTerminator
-                                let controlPieces = toolContext?.format.controlPieces ?? []
+                                let callFormat = toolContext?.format
+                                let controlPieces = callFormat?.controlPieces ?? []
                                 let withholdToolCalls = toolContext != nil
                                 let collectToken: (String) -> Bool = { tokenText in
                                     roundRaw += tokenText
@@ -1363,9 +1361,7 @@ import Foundation
                                     if !total.isEmpty, total != lastYieldedText {
                                         yieldSnapshot(total)
                                     }
-                                    if let terminator,
-                                        roundRaw.suffix(terminator.count + 8).contains(terminator)
-                                    {
+                                    if let callFormat, callFormat.endsCall(in: roundRaw) {
                                         return false
                                     }
                                     return true

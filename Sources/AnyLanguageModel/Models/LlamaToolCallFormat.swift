@@ -47,6 +47,18 @@ enum LlamaToolCallFormat: Sendable, Equatable {
         }
     }
 
+    /// Whether generated text has just completed a tool call,
+    /// so that generation stops.
+    ///
+    /// Call this method after each token. It looks for the terminator
+    /// only near the end of the text.
+    func endsCall(in text: String) -> Bool {
+        guard text.suffix(callTerminator.count + 8).contains(callTerminator) else { return false }
+        guard self == .functionXML else { return true }
+        // The terminator can also be part of a CDATA value.
+        return Self.functionXMLBlock(in: text[...]) != nil
+    }
+
     /// The marker that starts a tool-call block in generated text.
     var callStartMarker: String {
         switch self {
@@ -515,7 +527,8 @@ extension LlamaToolCallFormat {
     private func functionXMLParameterValue(_ value: JSONValue) -> String {
         guard let string = value.stringValue else { return llamaJSONString(value) ?? "" }
         if string.contains("<") || string.contains("&") || string.contains("\n") {
-            return "<![CDATA[" + string + "]]>"
+            // A section ends at the first "]]>", so split one in the value over two sections.
+            return "<![CDATA[" + string.replacingOccurrences(of: "]]>", with: "]]]]><![CDATA[>") + "]]>"
         }
         return string
     }
@@ -589,15 +602,50 @@ extension LlamaToolCallFormat {
         case .gemma:
             return parseGemmaCalls(in: text)
         case .functionXML:
-            return parseMarkedBlocks(in: text, start: "<function", end: "</function>") { body in
-                parseFunctionXMLCall(body)
-            }
+            return parseFunctionXMLCalls(in: text)
         }
+    }
+
+    private func parseFunctionXMLCalls(in text: String) -> (String, [LlamaParsedToolCall]) {
+        var visible = ""
+        var calls: [LlamaParsedToolCall] = []
+        var remainder = Substring(text)
+        while let (block, body) = Self.functionXMLBlock(in: remainder) {
+            visible += remainder[..<block.lowerBound]
+            if let call = parseFunctionXMLCall(remainder[body]) {
+                calls.append(call)
+            }
+            remainder = remainder[block.upperBound...]
+        }
+        visible += remainder
+        return (visible, calls)
+    }
+
+    /// Finds the first complete call, and its body between `<function` and `</function>`.
+    private static func functionXMLBlock(
+        in text: Substring
+    ) -> (block: Range<Substring.Index>, body: Range<Substring.Index>)? {
+        guard let start = text.range(of: "<function"),
+            let end = rangeOutsideCDATA(of: "</function>", in: text[start.upperBound...])
+        else { return nil }
+        return (start.lowerBound ..< end.upperBound, start.upperBound ..< end.lowerBound)
+    }
+
+    /// Finds the first end tag that is not inside a CDATA section.
+    /// An unclosed section contains the rest of the text.
+    private static func rangeOutsideCDATA(of endTag: String, in text: Substring) -> Range<Substring.Index>? {
+        var remainder = text
+        while let end = remainder.range(of: endTag) {
+            guard let open = remainder[..<end.lowerBound].range(of: "<![CDATA[") else { return end }
+            guard let close = remainder[open.upperBound...].range(of: "]]>") else { return nil }
+            remainder = remainder[close.upperBound...]
+        }
+        return nil
     }
 
     /// Parses the text between `<function` and `</function>`:
     /// ` name="name"><param name="key">value</param>`.
-    private func parseFunctionXMLCall(_ body: String) -> LlamaParsedToolCall? {
+    private func parseFunctionXMLCall(_ body: Substring) -> LlamaParsedToolCall? {
         guard let headerEnd = body.firstIndex(of: ">"),
             let name = Self.xmlNameAttribute(in: body[..<headerEnd]), !name.isEmpty
         else { return nil }
@@ -611,27 +659,34 @@ extension LlamaToolCallFormat {
                 let key = Self.xmlNameAttribute(in: afterOpen[..<keyEnd]), !key.isEmpty
             else { return nil }
             let valueStart = afterOpen.index(after: keyEnd)
-            let rest = afterOpen[valueStart...]
-            var value: String
-            let afterValue: Substring
-            if rest.drop(while: \.isWhitespace).hasPrefix("<![CDATA["),
-                let open = rest.range(of: "<![CDATA["),
-                let close = rest[open.upperBound...].range(of: "]]>"),
-                let paramEnd = rest[close.upperBound...].range(of: "</param>")
-            {
-                value = String(rest[open.upperBound ..< close.lowerBound])
-                afterValue = rest[paramEnd.upperBound...]
-            } else {
-                guard let paramEnd = rest.range(of: "</param>") else { return nil }
-                value = String(rest[..<paramEnd.lowerBound])
-                afterValue = rest[paramEnd.upperBound...]
+            guard let paramEnd = Self.rangeOutsideCDATA(of: "</param>", in: afterOpen[valueStart...]) else {
+                return nil
             }
+            let value = Self.functionXMLParameterText(afterOpen[valueStart ..< paramEnd.lowerBound])
             arguments[key] = qwenXMLDecodedValue(value)
-            remainder = afterValue.drop(while: \.isWhitespace)
+            remainder = afterOpen[paramEnd.upperBound...].drop(while: \.isWhitespace)
         }
 
         guard let json = llamaJSONString(.object(arguments)) else { return nil }
         return LlamaParsedToolCall(name: name, argumentsJSON: json)
+    }
+
+    /// Joins the CDATA sections of a parameter with the text around them,
+    /// and drops white space between sections and tags.
+    /// Without a section, the text stays as written.
+    private static func functionXMLParameterText(_ markup: Substring) -> String {
+        var parts: [Substring] = []
+        var remainder = markup
+        while let open = remainder.range(of: "<![CDATA["),
+            let close = remainder[open.upperBound...].range(of: "]]>")
+        {
+            let before = remainder[..<open.lowerBound]
+            if !before.allSatisfy(\.isWhitespace) { parts.append(before) }
+            parts.append(remainder[open.upperBound ..< close.lowerBound])
+            remainder = remainder[close.upperBound...]
+        }
+        if parts.isEmpty || !remainder.allSatisfy(\.isWhitespace) { parts.append(remainder) }
+        return parts.joined()
     }
 
     /// Reads the value of a `name="..."` attribute from a tag's attribute text.
