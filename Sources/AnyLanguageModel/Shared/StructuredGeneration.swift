@@ -10,6 +10,8 @@ protocol TokenBackend {
     func tokenize(_ text: String) throws -> [Int]
     func tokenText(_ token: Int) -> String?
     func isSpecialToken(_ token: Int) -> Bool
+    /// Whether `token` stands for one byte of text, like `<0x2E>` for the period.
+    func isByteToken(_ token: Int) -> Bool
     mutating func decode(_ token: Int) async throws
     mutating func sample(from allowedTokens: Set<Int>) async throws -> Int
 
@@ -24,6 +26,14 @@ protocol TokenBackend {
 }
 
 extension TokenBackend {
+    func isByteToken(_ token: Int) -> Bool { false }
+
+    /// Whether `piece`, a token as the vocabulary writes it, stands for one byte, like `<0x2E>`.
+    static func isBytePiece(_ piece: String) -> Bool {
+        piece.utf8.count == 6 && piece.hasPrefix("<0x") && piece.hasSuffix(">")
+            && piece.dropFirst(3).dropLast().allSatisfy(\.isHexDigit)
+    }
+
     func text(of tokens: [Int], after previous: Int) -> String {
         tokens.map { tokenText($0) ?? "" }.joined()
     }
@@ -94,7 +104,11 @@ struct StructuredGenerationTokenSets: Sendable {
                     || (text.count == 1 && allowedWhitespace.contains(first))
                 {
                     strings.insert(token)
-                    contentTokens[text, default: []].append(token)
+                    // Models read a byte token only in a character without a token of its own.
+                    // In place of the normal token, it makes them continue with unrelated text.
+                    if text.utf8.count > 1 || !backend.isByteToken(token) {
+                        contentTokens[text, default: []].append(token)
+                    }
                 }
             } else if text.contains("\"") {
                 quoted.append(token)

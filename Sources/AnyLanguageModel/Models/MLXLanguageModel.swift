@@ -2465,6 +2465,10 @@ import Foundation
             return filtered.isEmpty
         }
 
+        func isByteToken(_ token: Int) -> Bool {
+            tokenizer.convertIdToToken(token).map(Self.isBytePiece) ?? false
+        }
+
         private static func buildTokensExcludedFromRepetitionPenalty(tokenizer: any MLXLMCommon.Tokenizer) -> Set<Int> {
             let excludedTexts = ["{", "}", "[", "]", ",", ":", "\""]
             var excluded = Set<Int>()
