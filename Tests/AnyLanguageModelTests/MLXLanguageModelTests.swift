@@ -1016,7 +1016,7 @@ import Testing
             if duringTool {
                 await tool.waitUntilCalled()
             } else {
-                await pause.waitUntilReached()
+                try await pause.waitUntilReached(by: consumer)
             }
             consumer.cancel()
             _ = await consumer.result
@@ -1264,7 +1264,7 @@ import Testing
                     ? session.streamResponse(to: "Hi.", generating: SimpleString.self, options: options).collect()
                     : session.respond(to: "Hi.", generating: SimpleString.self, options: options)
             }
-            await pause.waitUntilReached()
+            try await pause.waitUntilReached(by: task)
             task.cancel()
             pause.resume()
             await #expect(throws: CancellationError.self) { try await task.value }
