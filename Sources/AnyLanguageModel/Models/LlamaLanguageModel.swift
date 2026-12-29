@@ -1085,7 +1085,7 @@ import Foundation
                 var promptImages: [Data] = []
                 let fullPrompt = try formatPrompt(
                     requestContext: requestContext,
-                    extraSystemMessage: nil,
+                    schemaPrompt: nil,
                     assistantPrefill: runtimeOptions.assistantPrefill,
                     imageMarker: imageMarker,
                     images: &promptImages,
@@ -1207,7 +1207,7 @@ import Foundation
             var promptImages: [Data] = []
             let fullPrompt = try formatPrompt(
                 requestContext: requestContext,
-                extraSystemMessage: includeSchemaInPrompt ? schema.schemaPrompt() : nil,
+                schemaPrompt: includeSchemaInPrompt ? schema.schemaPrompt() : nil,
                 assistantPrefill: runtimeOptions.assistantPrefill,
                 imageMarker: imageMarker,
                 images: &promptImages,
@@ -1336,7 +1336,7 @@ import Foundation
                                 var promptImages: [Data] = []
                                 let fullPrompt = try self.formatPrompt(
                                     requestContext: requestContext,
-                                    extraSystemMessage: nil,
+                                    schemaPrompt: nil,
                                     assistantPrefill: runtimeOptions.assistantPrefill,
                                     imageMarker: imageMarker,
                                     images: &promptImages,
@@ -2325,14 +2325,14 @@ import Foundation
 
         private func formatPrompt(
             requestContext: LanguageModelSession.RequestContext,
-            extraSystemMessage: String? = nil,
+            schemaPrompt: String? = nil,
             assistantPrefill: String? = nil,
             toolContext: LlamaToolPromptContext? = nil
         ) throws -> String {
             var images: [Data] = []
             return try formatPrompt(
                 requestContext: requestContext,
-                extraSystemMessage: extraSystemMessage,
+                schemaPrompt: schemaPrompt,
                 assistantPrefill: assistantPrefill,
                 imageMarker: nil,
                 images: &images,
@@ -2342,7 +2342,7 @@ import Foundation
 
         private func formatPrompt(
             requestContext: LanguageModelSession.RequestContext,
-            extraSystemMessage: String?,
+            schemaPrompt: String?,
             assistantPrefill: String?,
             imageMarker: String?,
             images: inout [Data],
@@ -2418,13 +2418,14 @@ import Foundation
                 }
             }
 
-            for entry in requestContext.transcript {
+            // A system message after the prompt would get lost or misplaced:
+            // Gemma's template drops it, and Mistral's puts it after the user's turn.
+            let entries = Array(requestContext.transcript) + (toolContext?.pendingEntries ?? [])
+            for entry in Transcript(entries: entries).saying(schemaPrompt.map { "\n\n\($0)" }) {
                 try appendEntry(entry)
             }
-            if let toolContext {
-                for entry in toolContext.pendingEntries {
-                    try appendEntry(entry)
-                }
+            if let schemaPrompt, !entries.contains(where: { if case .prompt = $0 { true } else { false } }) {
+                messages.append(("user", schemaPrompt))
             }
 
             if let toolContext, !toolContext.definitions.isEmpty {
@@ -2440,10 +2441,6 @@ import Foundation
                     )
                     messages.insert(("system", systemText), at: 0)
                 }
-            }
-
-            if let extraSystemMessage, !extraSystemMessage.isEmpty {
-                messages.append(("system", extraSystemMessage))
             }
 
             // Keep C strings alive while using them
