@@ -99,6 +99,32 @@ struct LocalImageFileTests {
         }
     }
 
+    // A URL's scheme has no case.
+    @Test(arguments: Provider.allCases)
+    func sendsTheDataOfALocalFileWithACapitalizedScheme(provider: Provider) async throws {
+        try await Self.withFile(named: "photo.png", contents: testImageData) { url in
+            let transport = FakeTransport(replies: [provider.reply(streaming: false)])
+            let session = LanguageModelSession(model: provider.model(transport))
+            try await Self.respond(session, imageAt: URL(string: "File://\(url.path)")!, streaming: false)
+
+            let body = String(decoding: transport.bodies[0], as: UTF8.self).replacingOccurrences(of: "\\/", with: "/")
+            #expect(!body.contains("photo.png"))
+            #expect(body.contains(testImageData.base64EncodedString()))
+        }
+    }
+
+    // Foundation reads the name in `file://photo.jpg` as the host.
+    @Test(arguments: Provider.allCases)
+    func namesAFileWhoseURLHasNoPath(provider: Provider) async throws {
+        let transport = FakeTransport(replies: [provider.reply(streaming: false)])
+        let session = LanguageModelSession(model: provider.model(transport))
+        let error = try await #require(throws: LocalImageFileError.self) {
+            try await Self.respond(session, imageAt: URL(string: "file://photo.jpg")!, streaming: false)
+        }
+        #expect(error.localizedDescription.contains("The image file photo.jpg can't be read"))
+        #expect(transport.bodies.isEmpty)
+    }
+
     @Test(arguments: Provider.allCases, [false, true])
     func throwsBeforeTheRequestForAFileThatCannotBeSent(provider: Provider, streaming: Bool) async throws {
         for (name, contents) in [("missing.png", nil), ("drawing.svg", testImageData)] as [(String, Data?)] {
@@ -115,7 +141,7 @@ struct LocalImageFileTests {
         }
     }
 
-    @Test(arguments: ["https://eu.api.openai.com/v1/", "https://API.OpenAI.com/v1/"])
+    @Test(arguments: ["https://eu.api.openai.com/v1/", "https://API.OpenAI.com/v1/", "https://api.openai.com./v1/"])
     func throwsForAFileThatCannotBeSentToAnotherOpenAIAddress(baseURL: String) async throws {
         let transport = FakeTransport(replies: [Provider.responses.reply(streaming: false)])
         let session = LanguageModelSession(
