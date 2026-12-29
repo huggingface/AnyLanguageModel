@@ -760,18 +760,33 @@ import Foundation
         /// Sets MLX's cache limit for the generations of every model in the process.
         ///
         /// See ``GPUMemoryConfiguration`` for the rules.
-        final class GPUMemoryManager: @unchecked Sendable {
+        final class GPUMemoryManager: Sendable {
             /// The manager that models share, because MLX has one cache for the process.
             static let shared = GPUMemoryManager(
                 setCacheLimit: { MLX.Memory.cacheLimit = $0 },
                 clearCache: { MLX.Memory.clearCache() }
             )
 
+            private struct State {
+                /// Every configuration that a model has used.
+                var configurations: Set<GPUMemoryConfiguration> = []
+                var activeScopes: [UUID: GPUMemoryConfiguration] = [:]
+
+                /// The limit that applies now.
+                var cacheLimit: Int { activeScopes.values.map(\.activeCacheLimit).max() ?? idleCacheLimit }
+
+                var clearsCacheOnEviction: Bool { idlePolicy.clearCacheOnEviction }
+
+                private var idleCacheLimit: Int { idlePolicy.idleCacheLimit }
+
+                private var idlePolicy: GPUMemoryConfiguration {
+                    configurations.max { $0.idleCacheLimit < $1.idleCacheLimit } ?? .automatic
+                }
+            }
+
+            private let state = Locked(State())
             private let setCacheLimit: @Sendable (Int) -> Void
             private let clearCache: @Sendable () -> Void
-            private let lock = NSLock()
-            private var knownConfigs: Set<GPUMemoryConfiguration> = []
-            private var activeScopes: [UUID: GPUMemoryConfiguration] = [:]
 
             /// Creates a manager.
             ///
@@ -784,74 +799,49 @@ import Foundation
                 self.clearCache = clearCache
             }
 
+            /// Includes a new model's configuration in the idle limit.
             func register(_ configuration: GPUMemoryConfiguration) {
-                var cacheLimitToSet: Int?
-                lock.withLock {
-                    knownConfigs.insert(configuration)
-                    if activeScopes.isEmpty {
-                        cacheLimitToSet = effectiveIdleLimit()
-                    }
-                }
-                if let cacheLimitToSet {
-                    setCacheLimit(cacheLimitToSet)
-                }
+                updateIdleCache { $0.configurations.insert(configuration) }
             }
 
+            /// Starts a scope that uses the GPU.
             func markActive(_ configuration: GPUMemoryConfiguration) -> UUID {
                 let id = UUID()
-                let cacheLimitToSet = lock.withLock {
-                    knownConfigs.insert(configuration)
-                    activeScopes[id] = configuration
-                    return effectiveActiveLimit()
+                state.withLock { state in
+                    state.configurations.insert(configuration)
+                    state.activeScopes[id] = configuration
+                    // Set the limit under the lock here and below,
+                    // so that two scopes can't apply their limits in the wrong order.
+                    setCacheLimit(state.cacheLimit)
                 }
-                setCacheLimit(cacheLimitToSet)
                 return id
             }
 
+            /// Ends a scope.
             func markIdle(scope id: UUID) {
-                let cacheLimitToSet = lock.withLock {
-                    activeScopes.removeValue(forKey: id)
-                    if activeScopes.isEmpty {
-                        return effectiveIdleLimit()
-                    }
-                    return effectiveActiveLimit()
+                updateIdleCache { state in
+                    state.activeScopes[id] = nil
+                    if !state.activeScopes.isEmpty { setCacheLimit(state.cacheLimit) }
                 }
-                setCacheLimit(cacheLimitToSet)
             }
 
+            /// Applies the idle limit and the eviction policy after a model is removed, if no scope is active.
             func evictIfSafe() {
-                var shouldUpdateCacheLimit = false
-                var cacheLimitToSet = 0
-                var shouldClearCache = false
-                lock.withLock {
-                    guard activeScopes.isEmpty else { return }
-                    shouldUpdateCacheLimit = true
-                    cacheLimitToSet = effectiveIdleLimit()
-                    shouldClearCache = shouldClearOnEviction()
+                updateIdleCache(isEviction: true) { _ in }
+            }
+
+            /// Changes the state, then applies the idle limit and any eviction if no scope is active.
+            private func updateIdleCache(isEviction: Bool = false, _ change: (inout State) -> Void) {
+                let shouldClearCache = state.withLock { state in
+                    change(&state)
+                    guard state.activeScopes.isEmpty else { return false }
+                    setCacheLimit(state.cacheLimit)
+                    return isEviction && state.clearsCacheOnEviction
                 }
-                guard shouldUpdateCacheLimit else { return }
-                setCacheLimit(cacheLimitToSet)
-                if shouldClearCache {
-                    clearCache()
-                }
-            }
-
-            private func effectiveActiveLimit() -> Int {
-                let limits = activeScopes.values.map(\.activeCacheLimit)
-                return limits.max() ?? effectiveIdleLimit()
-            }
-
-            private func idlePolicyConfiguration() -> GPUMemoryConfiguration {
-                knownConfigs.max(by: { $0.idleCacheLimit < $1.idleCacheLimit })
-                    ?? GPUMemoryConfiguration.automatic
-            }
-
-            private func effectiveIdleLimit() -> Int {
-                idlePolicyConfiguration().idleCacheLimit
-            }
-
-            private func shouldClearOnEviction() -> Bool {
-                idlePolicyConfiguration().clearCacheOnEviction
+                // Clearing the cache takes MLX's evaluation lock,
+                // which another thread can hold while it schedules GPU work, so this runs after the lock.
+                // A scope that starts in the meantime loses only buffers that it could have reused.
+                if shouldClearCache { clearCache() }
             }
         }
 

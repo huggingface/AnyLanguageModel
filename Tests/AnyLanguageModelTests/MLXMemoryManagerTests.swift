@@ -20,11 +20,15 @@ import Testing
         private let recorded: Locked<[Event]>
         let manager: MLXLanguageModel.GPUMemoryManager
 
-        init() {
+        /// - Parameter willSetLimit: Runs before each change of the limit.
+        init(willSetLimit: @escaping @Sendable (Int) -> Void = { _ in }) {
             let events = Locked<[Event]>([])
             recorded = events
             manager = .init(
-                setCacheLimit: { limit in events.withLock { $0.append(.limit(limit)) } },
+                setCacheLimit: { limit in
+                    willSetLimit(limit)
+                    events.withLock { $0.append(.limit(limit)) }
+                },
                 clearCache: { events.withLock { $0.append(.clear) } }
             )
         }
@@ -86,6 +90,35 @@ import Testing
             manager.register(.unconstrained)
             manager.evictIfSafe()
             #expect(recording.events.last == .limit(.max))
+        }
+
+        /// A scope that ends while another starts can't set the idle limit after the active limit.
+        @Test func limitsApplyInTheOrderOfTheScopes() async {
+            let isHeld = Locked(false)
+            let (reached, reachedContinuation) = AsyncStream<Void>.makeStream()
+            let released = DispatchSemaphore(value: 0)
+            let recording = RecordingManager { limit in
+                guard limit == 10, isHeld.withLock({ $0 }) else { return }
+                reachedContinuation.finish()
+                // If the other scope can't start during the wait, the order is already safe.
+                _ = released.wait(timeout: .now() + 0.5)
+            }
+            let manager = recording.manager
+            let first = manager.markActive(small)
+            isHeld.withLock { $0 = true }
+
+            Thread.detachNewThread { manager.markIdle(scope: first) }
+            for await _ in reached {}
+            await withCheckedContinuation { continuation in
+                Thread.detachNewThread {
+                    _ = manager.markActive(small)
+                    released.signal()
+                    continuation.resume()
+                }
+            }
+            let events = { recording.events }
+            while events().count < 3 { await Task.yield() }
+            #expect(events() == [.limit(100), .limit(10), .limit(100)])
         }
     }
 #endif
