@@ -96,6 +96,36 @@ import Testing
             )
         }
 
+        @Test func cancellationDuringStructuredGenerationStopsTheModel() async throws {
+            // The model can only write this text, which takes about 3000 tokens.
+            let text = String(repeating: "lighthouse keeper ", count: 1500)
+            let schema = try GenerationSchema(
+                root: DynamicGenerationSchema(name: "Text", anyOf: [text]),
+                dependencies: []
+            )
+            var options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 6000)
+            options[custom: LlamaLanguageModel.self] = .init(contextSize: 8192)
+            // Load the model first, so that the cancellation comes during generation.
+            _ = try await LanguageModelSession(model: model).respond(
+                to: "Say hello",
+                options: GenerationOptions(maximumResponseTokens: 16)
+            )
+            let session = LanguageModelSession(model: model)
+            let task = Task {
+                try await session.respond(
+                    to: "Write.",
+                    schema: schema,
+                    includeSchemaInPrompt: false,
+                    options: options
+                )
+            }
+            try await Task.sleep(for: .milliseconds(1500))
+            let start = ContinuousClock.now
+            task.cancel()
+            await #expect(throws: CancellationError.self) { try await task.value }
+            #expect(ContinuousClock.now - start < .seconds(3))
+        }
+
         @Test func concurrentFirstRequests() async throws {
             try await withThrowingTaskGroup(of: String.self) { group in
                 for _ in 0 ..< 2 {

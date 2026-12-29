@@ -1152,6 +1152,33 @@ import Testing
             await model.removeFromCache()
         }
 
+        @Test(arguments: [false, true])
+        func cancelledStructuredResponseStopsTheModel(_ streaming: Bool) async throws {
+            let pause = ScriptedMLXPause()
+            let (ended, endedContinuation) = AsyncStream<Void>.makeStream()
+            let (model, log) = makeScriptedMLXModel(
+                outputs: [String(repeating: "a", count: 1000)],
+                pause: pause,
+                onDeinit: { endedContinuation.finish() }
+            )
+            let session = LanguageModelSession(model: model)
+            let task = Task {
+                _ =
+                    try await streaming
+                    ? session.streamResponse(to: "Hi.", generating: SimpleString.self, options: options).collect()
+                    : session.respond(to: "Hi.", generating: SimpleString.self, options: options)
+            }
+            await pause.waitUntilReached()
+            task.cancel()
+            pause.resume()
+            await #expect(throws: CancellationError.self) { try await task.value }
+            // A cancelled stream lets go of the session at once, but the model can go on.
+            await model.removeFromCache()
+            for await _ in ended {}
+            // The model pauses in its fifth evaluation, which still ends.
+            #expect(log.evaluationCount == 5)
+        }
+
         // Gemma 4's labeled channels need a label, and its template doesn't read a thought from the content.
         // Muse Glimmer's start delimiter belongs to a frame's header.
         @Test(

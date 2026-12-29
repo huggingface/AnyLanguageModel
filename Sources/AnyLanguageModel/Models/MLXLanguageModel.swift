@@ -2494,6 +2494,7 @@ import Foundation
         }
 
         mutating func decode(_ token: Int) async throws {
+            try Task.checkCancellation()
             let inputText = MLXLMCommon.LMInput.Text(tokens: MLXArray([Int32(token)]))
             let output = model(
                 inputText[text: .newAxis],

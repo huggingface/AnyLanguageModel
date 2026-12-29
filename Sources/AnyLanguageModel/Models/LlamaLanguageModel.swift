@@ -1863,6 +1863,7 @@ import Foundation
 
             mutating func decode(_ token: Int) async throws {
                 try LlamaLifecycle.shared.stopIfExiting()
+                try Task.checkCancellation()
                 let llamaToken = llama_token(token)
 
                 let isFilled = LlamaLanguageModel.fillBatch(
