@@ -236,6 +236,14 @@ import Foundation
         }
     }
 
+    /// Runs `body`, which changes only MLX's cache, and ignores an MLX error.
+    ///
+    /// The first use of the cache starts Metal, which fails without a device or MLX's shader library.
+    /// MLX's default error handler would then stop the process, even if the app never uses the model.
+    private func ignoringMLXErrors(_ body: () -> Void) {
+        try? withError { _ in body() }
+    }
+
     /// Shared cache across MLXLanguageModel instances.
     private let sharedModelCache = ModelContextCache(countLimit: 3)
 
@@ -764,14 +772,16 @@ import Foundation
         final class GPUMemoryManager: Sendable {
             /// The manager that models share, because MLX has one cache for the process.
             static let shared = GPUMemoryManager(
-                setCacheLimit: { MLX.Memory.cacheLimit = $0 },
+                setCacheLimit: { limit in ignoringMLXErrors { MLX.Memory.cacheLimit = limit } },
                 trimCache: {
-                    // MLX reduces the cache to its limit only at its next allocation,
-                    // which an idle process might never make, so make one.
-                    // One byte can't take a larger buffer out of the cache before MLX checks the limit.
-                    _ = MLXArray(false)
+                    ignoringMLXErrors {
+                        // MLX reduces the cache to its limit only at its next allocation,
+                        // which an idle process might never make, so make one.
+                        // One byte can't take a larger buffer out of the cache before MLX checks the limit.
+                        _ = MLXArray(false)
+                    }
                 },
-                clearCache: { MLX.Memory.clearCache() }
+                clearCache: { ignoringMLXErrors { MLX.Memory.clearCache() } }
             )
 
             private struct State {

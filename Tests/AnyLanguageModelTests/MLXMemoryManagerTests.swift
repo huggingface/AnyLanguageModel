@@ -4,6 +4,7 @@ import Testing
 @testable import AnyLanguageModel
 
 #if MLX
+    import enum MLX.GPU
     import class MLX.MLXArray
     import enum MLX.Memory
     import func MLX.withError
@@ -383,6 +384,28 @@ import Testing
 
                 manager.evict()
                 #expect(Memory.cacheMemory == 0)
+            }
+        }
+    }
+#endif
+
+#if MLX && os(macOS)
+    @Suite("MLXLanguageModel without Metal")
+    struct MLXLanguageModelExitTests {
+        /// Setting the cache limit starts Metal,
+        /// and MLX's default error handler stops the process if that fails.
+        @Test func aModelThatIsNeverLoadedDoesNotStopTheProcess() async {
+            await #expect(processExitsWith: .success) {
+                GPU.metallib = URL(fileURLWithPath: "/nonexistent/mlx.metallib")
+                let model = MLXLanguageModel(
+                    modelId: "missing",
+                    directory: URL(fileURLWithPath: "/nonexistent/model")
+                )
+                await #expect(throws: (any Error).self) {
+                    try await LanguageModelSession(model: model).respond(to: "Hi.")
+                }
+                await model.removeFromCache()
+                await MLXLanguageModel.removeAllFromCache()
             }
         }
     }
