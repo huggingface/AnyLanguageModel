@@ -970,8 +970,8 @@ import Testing
 
         // A cancelled stream lets go of the session at once, but its task ends later.
         // The pause and the tool hold the task back until another request has stored its cache.
-        @Test(arguments: [false, true])
-        func cancelledStreamLeavesTheNextRequestsCache(duringTool: Bool) async throws {
+        @Test(arguments: [false, true], [false, true])
+        func cancelledStreamLeavesTheNextRequestsCache(duringTool: Bool, structured: Bool) async throws {
             let pause = ScriptedMLXPause()
             let tool = HeldTool()
             let (ended, endedContinuation) = AsyncStream<Void>.makeStream()
@@ -982,9 +982,19 @@ import Testing
                 pause: duringTool ? nil : pause,
                 onDeinit: { endedContinuation.finish() }
             ).model
-            let session = LanguageModelSession(model: model, tools: [tool])
-            let stream = session.streamResponse(to: "Hi.", options: options)
-            let consumer = Task { for try await _ in stream {} }
+            // Without a tool, a structured response starts with its JSON.
+            let session = LanguageModelSession(model: model, tools: structured && !duringTool ? [] : [tool])
+            let consumer = Task { [options] in
+                if structured {
+                    for try await _ in session.streamResponse(
+                        to: "Hi.",
+                        generating: SimpleString.self,
+                        options: options
+                    ) {}
+                } else {
+                    for try await _ in session.streamResponse(to: "Hi.", options: options) {}
+                }
+            }
             if duringTool {
                 await tool.waitUntilCalled()
             } else {
