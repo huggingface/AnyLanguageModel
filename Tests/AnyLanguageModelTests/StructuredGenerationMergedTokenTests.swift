@@ -106,6 +106,48 @@ struct StructuredGenerationMergedTokenTests {
         #expect(ends[14]?.content == 9)
     }
 
+    /// Gemma and Llama 2 have a token for each byte before the normal tokens of the same characters.
+    @Test func contentTokenIsNotAByteToken() async throws {
+        let texts = [".", "\"", ",", "}", "]", ":", "a", ".", ".\""]
+        var vocabulary = backend(texts)
+        vocabulary.byteTokens = [0]
+        vocabulary.textToTokens = [".": [7]]
+        vocabulary.samplingQueue = [6, 8]
+        #expect(StructuredGenerationTokenSets(backend: vocabulary).stringEnds[8]?.content == 7)
+
+        var generator = try ConstrainedJSONGenerator(
+            backend: vocabulary,
+            schema: GenerationSchema(root: string, defs: [:])
+        )
+        #expect(try await generator.generate() == "\"a.\"")
+        #expect(vocabulary.capture.tokens == [1, 6, 7, 1])
+    }
+
+    /// The model spells `é` with two byte tokens in a choice, and it can still sample a byte token in a free string.
+    @Test func byteTokensStillWriteText() async throws {
+        let texts = ["\"", ",", "}", "]", ":", "\u{FFFD}", "\u{FFFD}", "~"]
+        var vocabulary = backend(texts)
+        vocabulary.byteTokens = [5, 6, 7]
+        vocabulary.textToTokens = ["é": [5, 6]]
+        let choice = GenerationSchema.Node.string(.init(description: nil, pattern: nil, enumChoices: ["é"]))
+        var generator = try ConstrainedJSONGenerator(
+            backend: vocabulary,
+            schema: GenerationSchema(root: choice, defs: [:])
+        )
+        #expect(try await generator.generate() == "\"é\"")
+
+        vocabulary.samplingQueue = [7, 0]
+        generator = try ConstrainedJSONGenerator(backend: vocabulary, schema: GenerationSchema(root: string, defs: [:]))
+        #expect(try await generator.generate() == "\"~\"")
+    }
+
+    @Test(arguments: [
+        ("<0x2E>", true), ("<0xff>", true), ("<0x+1>", false), ("<0xZZ>", false), ("<0x2E", false), (".", false),
+    ])
+    func bytePiecesHaveTwoHexadecimalDigits(piece: String, isByte: Bool) {
+        #expect(MockTokenBackend.isBytePiece(piece) == isByte)
+    }
+
     /// Llama 2 writes each quotation mark as `▁"`, so the space of `▁",` isn't content, but the one of `▁("` is.
     @Test func spaceThatEveryQuotationMarkHasIsNotContent() throws {
         let texts = [" \"", " \",", " (\"", " ", " ("]

@@ -1819,6 +1819,11 @@ import Foundation
                 return (attributes.rawValue & LLAMA_TOKEN_ATTR_CONTROL.rawValue) != 0
             }
 
+            func isByteToken(_ token: Int) -> Bool {
+                let attributes = llama_vocab_get_attr(vocab, llama_token(token))
+                return (attributes.rawValue & LLAMA_TOKEN_ATTR_BYTE.rawValue) != 0
+            }
+
             private static func buildTokensExcludedFromRepetitionPenalty(
                 vocabSize: Int,
                 tokenToText: (Int) -> String?

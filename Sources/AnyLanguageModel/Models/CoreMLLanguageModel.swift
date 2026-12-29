@@ -645,6 +645,10 @@
                 return filtered.isEmpty
             }
 
+            func isByteToken(_ token: Int) -> Bool {
+                tokenizer.convertIdToToken(token).map(Self.isBytePiece) ?? false
+            }
+
             mutating func decode(_ token: Int) async throws {
                 try Task.checkCancellation()
                 tokens.append(token)
