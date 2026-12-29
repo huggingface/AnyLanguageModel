@@ -3,6 +3,7 @@
     import MLX
     import MLXLMCommon
     import MLXNN
+    import MLXVLM
 
     @testable import AnyLanguageModel
 
@@ -79,6 +80,7 @@
     ///     A request that already runs keeps its own.
     ///   - pause: When set, stops the model in its first pass.
     ///   - prefillPause: When set, stops the model before its first pass evaluates the prompt.
+    ///   - seesImages: Whether the scripted model is a vision model, whose template loads each image.
     ///   - onDeinit: Runs when nothing uses the scripted model any longer.
     func makeScriptedMLXModel(
         outputs: [String],
@@ -88,6 +90,7 @@
         replacing replaced: MLXLanguageModel? = nil,
         pause: ScriptedMLXPause? = nil,
         prefillPause: ScriptedMLXPause? = nil,
+        seesImages: Bool = false,
         onDeinit: @escaping @Sendable () -> Void = {}
     ) -> (model: MLXLanguageModel, log: ScriptedMLXLog) {
         let log = ScriptedMLXLog()
@@ -98,7 +101,7 @@
                 toolCallFormat: .json,
                 reasoningConfig: reasoning
             ),
-            model: ScriptedModel(
+            model: (seesImages ? ScriptedVisionModel.self : ScriptedModel.self).init(
                 outputs: outputs.map { scriptedTokens($0) + [ScriptedTokenizer.endOfTurn] },
                 rewindLimit: rewindLimit,
                 log: log,
@@ -106,7 +109,7 @@
                 prefillPause: prefillPause,
                 onDeinit: onDeinit
             ),
-            processor: ScriptedTemplate(generationPrompt: generationPrompt, log: log),
+            processor: ScriptedTemplate(generationPrompt: generationPrompt, seesImages: seesImages, log: log),
             tokenizer: ScriptedTokenizer()
         )
         let model = replaced ?? MLXLanguageModel(modelId: "scripted-\(UUID().uuidString)")
@@ -122,9 +125,11 @@
 
     private struct ScriptedTemplate: UserInputProcessor {
         let generationPrompt: String
+        let seesImages: Bool
         let log: ScriptedMLXLog
 
         func prepare(input: UserInput) throws -> LMInput {
+            if seesImages { for image in input.images { _ = try image.asCIImage() } }
             var tokens: [Int] = []
             for message in DefaultMessageGenerator().generate(from: input) {
                 let role = message["role"] as? String ?? ""
@@ -177,7 +182,7 @@
     }
 
     /// Writes one scripted output for each generation pass.
-    private final class ScriptedModel: Module, MLXLMCommon.LanguageModel {
+    private class ScriptedModel: Module, MLXLMCommon.LanguageModel {
         let outputs: [[Int]]
         let rewindLimit: Int?
         let log: ScriptedMLXLog
@@ -187,7 +192,7 @@
         private var pass = -1
         private var index = 0
 
-        init(
+        required init(
             outputs: [[Int]],
             rewindLimit: Int?,
             log: ScriptedMLXLog,
@@ -248,5 +253,9 @@
             for position in 0 ..< length { logits[position * vocabularySize + token] = 100 }
             return MLXArray(logits, [1, length, vocabularySize])
         }
+    }
+
+    private final class ScriptedVisionModel: ScriptedModel, VLMModel {
+        var loraLayers: [Module] { [] }
     }
 #endif  // MLX

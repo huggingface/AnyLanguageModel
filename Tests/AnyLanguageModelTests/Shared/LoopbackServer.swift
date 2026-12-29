@@ -20,6 +20,10 @@ final class LoopbackServer: @unchecked Sendable {
         case slow(chunks: [String], interval: TimeInterval)
         /// A whole response with this status and content type, whose body arrives in `chunks`.
         case whole(status: Int, contentType: String, chunks: [String])
+        /// For each request, the header fields and body of its own response, and then the end of the connection.
+        ///
+        /// The last one is also for each request after it.
+        case closing([(fields: String, body: Data)])
         /// A redirect to `location` for the first request, and `next` for each one after it.
         indirect case redirectThen(status: Int, location: String, next: Answer)
         /// A redirect to `location` for the first request, and `{}` for each one after it.
@@ -105,10 +109,11 @@ final class LoopbackServer: @unchecked Sendable {
             }
             guard !isStopped else { return }
             let request = readRequest(from: connection)
-            let isFirst = lock.withLock {
+            let count = lock.withLock {
                 if let request { received.append(request) }
-                return received.count <= 1
+                return received.count
             }
+            let isFirst = count <= 1
             var answer = answer
             if case .redirectThen(let status, let location, let next) = answer {
                 answer = isFirst ? .redirects(status: status, location: location) : next
@@ -139,10 +144,14 @@ final class LoopbackServer: @unchecked Sendable {
                     Thread.sleep(forTimeInterval: 0.01)
                 }
                 write("0\r\n\r\n", to: connection)
+            case .closing(let responses):
+                let response = responses[min(max(count, 1), responses.count) - 1]
+                write("HTTP/1.1 200 OK\r\n\(response.fields)Connection: close\r\n\r\n", to: connection)
+                write(response.body, to: connection)
+                shutdown(connection, Int32(SHUT_WR))
             case .redirect(let status, let location) where isFirst,
                 .redirects(let status, let location):
-                // Each request is read from a connection of its own.
-                let fields = "Location: \(location)\r\nConnection: close\r\n"
+                let fields = "Location: \(location)\r\n"
                 respond(on: connection, "\(status) Redirect", fields: fields, contentLength: 0, body: "")
             case .unfinishedRedirect(let status, let location) where isFirst:
                 write(
@@ -163,14 +172,19 @@ final class LoopbackServer: @unchecked Sendable {
         contentLength: Int,
         body: String
     ) {
+        // Each request is read from a connection of its own.
         let head =
-            "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\n\(fields)Content-Length: \(contentLength)\r\n\r\n"
+            "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nConnection: close\r\n"
+            + "\(fields)Content-Length: \(contentLength)\r\n\r\n"
         write(head + body, to: connection)
     }
 
     /// Writes `text`, without a signal that ends the process if the client has closed the connection.
     private func write(_ text: String, to connection: Int32) {
-        let bytes = Array(text.utf8)
+        write(Data(text.utf8), to: connection)
+    }
+
+    private func write(_ bytes: Data, to connection: Int32) {
         #if canImport(Glibc)
             _ = bytes.withUnsafeBytes { send(connection, $0.baseAddress, $0.count, Int32(MSG_NOSIGNAL)) }
         #else

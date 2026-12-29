@@ -1207,6 +1207,41 @@ import Testing
             #expect(log.evaluationCount == 5)
         }
 
+        // Each turn and each tool round builds the whole prompt again.
+        @Test(arguments: [false, true])
+        func aWebImageIsLoadedOnceForASession(_ streaming: Bool) async throws {
+            let gif: [UInt8] =
+                Array("GIF89a".utf8) + [1, 0, 1, 0, 0, 0, 0, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B]
+            let server = try LoopbackServer(
+                .partial(contentLength: gif.count, body: String(decoding: gif, as: UTF8.self))
+            )
+            defer { server.stop() }
+            let call = #"<tool_call>{"name": "getWeather", "arguments": {"city": "Paris"}}</tool_call>"#
+            let (model, log) = makeScriptedMLXModel(
+                outputs: [call, "one", "two", "three", #"{"city":"Paris","temperatureFahrenheit":72}"#],
+                seesImages: true
+            )
+            var session: LanguageModelSession? = LanguageModelSession(model: model, tools: [WeatherTool()])
+            weak let images = session?.webImages
+
+            let image = Transcript.ImageSegment(url: server.url)
+            if streaming {
+                _ = try await session?.streamResponse(to: "Look.", image: image, options: options).collect()
+            } else {
+                _ = try await session?.respond(to: "Look.", image: image, options: options)
+            }
+            _ = try await session?.respond(to: "Again?", options: options)
+            _ = try await session?.respond(to: "And now?", generating: WeatherReport.self, options: options)
+
+            #expect(log.passes.count == 5)
+            #expect(server.requests.count == 1)
+            #expect(images?.withLock { $0.count } == 1)
+            await session?.waitForResponseCompletion()
+            session = nil
+            try await waitUntil { images == nil }
+            await model.removeFromCache()
+        }
+
         // Gemma 4's labeled channels need a label, and its template doesn't read a thought from the content.
         // Muse Glimmer's start delimiter belongs to a frame's header.
         @Test(
