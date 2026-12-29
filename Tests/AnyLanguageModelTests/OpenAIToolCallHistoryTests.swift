@@ -988,6 +988,68 @@ import Testing
             #expect(try calls.map { try $0.arguments.value(String.self, forProperty: "city") } == ["Paris", "London"])
         }
 
+        private func weatherArguments(_ city: String) -> String {
+            #"{\"unit\": \"celsius\", \"city\": \"\#(city)\"}"#
+        }
+
+        @Test(arguments: [false, true], [false, true])
+        func aProfileKeepsTheOutputsOfCallsThatShareAnID(streaming: Bool, edits: Bool) async throws {
+            let calls = ["Paris", "London"].enumerated().map { index, city in
+                #"{"index": \#(index), "id": "X", "type": "function", "function": {"name": "getCityWeather", "arguments": "\#(weatherArguments(city))"}}"#
+            }.joined(separator: ", ")
+            let round =
+                streaming
+                ? chunk(#"{"tool_calls": [\#(calls)]}"#) + chunk("{}", finish: #""tool_calls""#) + "data: [DONE]\n\n"
+                : """
+                {"id": "c", "object": "chat.completion", "created": 0, "model": "test",
+                 "choices": [{"index": 0, "finish_reason": "tool_calls",
+                   "message": {"role": "assistant", "content": null, "tool_calls": [\(calls)]}}]}
+                """
+            ToolCallHistoryURLProtocol.reset(
+                responses: streaming
+                    ? [round, textStream("Done."), textStream("Bye.")]
+                    : [round, completion("Done."), completion("Bye.")]
+            )
+            let model = OpenAILanguageModel(
+                apiKey: "test",
+                model: "test",
+                transport: ToolCallHistoryURLProtocol.makeSession()
+            )
+            let session = LanguageModelSession(
+                profile: LanguageModelSession.Profile { CityWeatherTool() }
+                    .model(model)
+                    .onPrompt { _ in
+                        guard edits, let properties = SessionPropertyBinding.values else { return }
+                        properties.history = Transcript.HistoryView(
+                            properties.history.map { entry in
+                                guard case .toolOutput(var output) = entry,
+                                    case .text(let text)? = output.segments.first, text.content == "London: sunny"
+                                else { return entry }
+                                output.segments = [.text(.init(content: "London: edited"))]
+                                return .toolOutput(output)
+                            }
+                        )
+                    }
+            )
+            if streaming {
+                for try await _ in session.streamResponse(to: "Weather in Paris and London?") {}
+                for try await _ in session.streamResponse(to: "Thanks") {}
+            } else {
+                _ = try await session.respond(to: "Weather in Paris and London?")
+                _ = try await session.respond(to: "Thanks")
+            }
+
+            let bodies = ToolCallHistoryURLProtocol.recordedBodies
+            try #require(bodies.count == 3)
+            let outputs = try bodies.dropFirst().map { body in
+                try messages(in: body).filter { $0["role"] as? String == "tool" }.compactMap {
+                    $0["content"] as? String
+                }
+            }
+            #expect(outputs[0] == ["Paris: sunny", "London: sunny"])
+            #expect(outputs[1] == ["Paris: sunny", edits ? "London: edited" : "London: sunny"])
+        }
+
         @Test func streamedIndexedToolCallsAreOrderedByIndex() async throws {
             let stream =
                 chunk(
@@ -1081,6 +1143,14 @@ import Testing
         }
 
         func call(arguments: Arguments) async throws -> String { "Sunny" }
+    }
+
+    /// Returns an output that names the city, so the outputs of two calls differ.
+    private struct CityWeatherTool: Tool {
+        let name = "getCityWeather"
+        let description = "Weather for a city"
+
+        func call(arguments: ReorderedWeatherTool.Arguments) async throws -> String { "\(arguments.city): sunny" }
     }
 
     /// A `URLProtocol` with its own queue of JSON responses,
