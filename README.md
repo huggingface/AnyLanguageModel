@@ -103,7 +103,7 @@ Add this package to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.5.2")
+    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.5.3")
 ]
 ```
 
@@ -134,7 +134,7 @@ To enable specific traits, specify them in your package's dependencies:
 dependencies: [
     .package(
         url: "https://github.com/huggingface/AnyLanguageModel.git",
-        from: "1.5.2",
+        from: "1.5.3",
         traits: ["CoreML", "MLX"] // Enable CoreML and MLX support
     )
 ]
@@ -151,7 +151,7 @@ dependencies: [
 > dependencies: [
 >     .package(
 >         url: "https://github.com/huggingface/AnyLanguageModel.git",
->         from: "1.5.2",
+>         from: "1.5.3",
 >         traits: ["CoreML", "MLX", "Llama"]
 >     ),
 >     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.0.0"),           // CoreML
@@ -1004,7 +1004,8 @@ to log or limit requests,
 or to answer requests in tests without a network connection.
 
 By default, a model uses `makeDefaultTransport()`,
-which returns a `URLSession` with the default configuration.
+which returns a `URLSession` with the default configuration,
+but without a URL cache.
 With the `AsyncHTTPClient` [trait](#package-traits),
 it returns AsyncHTTPClient's `HTTPClient.shared` instead.
 On WASI, there's no default transport,
@@ -1036,6 +1037,17 @@ let model = OllamaLanguageModel(
 > AnyLanguageModel can't prevent that for a client that you make.
 > `HTTPClient.shared` and `URLSession` are safe to use as they are.
 
+A `URLSession` that you pass can have a URL cache.
+A model's requests and responses aren't stored in it,
+so your API key and prompts don't reach its file on disk.
+AnyLanguageModel 1.5.2 and earlier could store them, and an update doesn't remove those entries.
+To remove them, call `URLCache.shared.removeAllCachedResponses()` once,
+and do the same with the cache of a session that you passed.
+The call returns before the entries are gone, so the app must keep running for a few seconds after it.
+A command-line tool can instead delete the complete folder
+`~/Library/Caches/<bundle identifier or process name>`,
+as larger answers are in `fsCachedData` and the key is usually in `Cache.db-wal`.
+
 To write your own transport,
 conform a type to `HTTPTransport`
 and implement `send(request:body:timeout:responseHandler:)`.
@@ -1043,6 +1055,8 @@ The transport sends the request
 and gives the response to `responseHandler`,
 which reads the body as it arrives.
 The request ends when the handler returns.
+A transport that calls `URLSession` itself must keep requests out of its URL cache,
+for example with a session whose configuration has no `urlCache`.
 This transport prints each request and its response status,
 then passes the request to another transport:
 
@@ -1496,7 +1510,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.2",
+    from: "1.5.3",
     traits: ["CoreML"]
 )
 ```
@@ -1580,8 +1594,8 @@ A positive `presencePenalty` lowers the scores of tokens
 that appear in the last `presenceContextSize` tokens.
 A `nil` or `0` penalty, or a window of `0` or less, turns the presence penalty off.
 While the penalty is on,
-a window larger than `Int32.max` makes the request throw
-`MLXLanguageModelError.invalidPresenceContextSize` before the model loads.
+a window larger than `Int32.max` makes the request throw an error
+before the model loads.
 
 GPU cache behavior can be configured when creating the model:
 
@@ -1638,7 +1652,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.2",
+    from: "1.5.3",
     traits: ["MLX"]
 )
 ```
@@ -1689,7 +1703,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.2",
+    from: "1.5.3",
     traits: ["Llama"]
 )
 ```

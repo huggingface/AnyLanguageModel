@@ -63,7 +63,8 @@ struct StructuredGenerationTests {
         return (tokenToText, textToTokens)
     }
 
-    @Test func numberOutOfRangeThrows() async throws {
+    /// The model can end `1` but not write `11`.
+    @Test func integerStaysWithinItsRange() async throws {
         let maps = baseTokenMaps()
         let numberNode = GenerationSchema.NumberNode.integer(
             description: nil,
@@ -73,25 +74,21 @@ struct StructuredGenerationTests {
         let eosToken = 50
         let rightBraceToken = 2
         let oneToken = 6
-        let backend = MockTokenBackend(
+        var backend = MockTokenBackend(
             tokenToText: maps.tokenToText,
             textToTokens: maps.textToTokens,
             eosToken: eosToken,
             endTokens: [eosToken],
             maximumTokens: 8,
-            samplingQueue: [oneToken, oneToken, rightBraceToken]
+            samplingQueue: [oneToken, rightBraceToken]
         )
 
         var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
-        do {
-            _ = try await generator.generate()
-            Issue.record("Expected number out-of-range error.")
-        } catch let error as ConstrainedGenerationError {
-            guard case .numberOutOfRange = error else {
-                Issue.record("Unexpected error: \(error).")
-                return
-            }
-        }
+        #expect(try await generator.generate() == "1")
+
+        backend.samplingQueue = [oneToken, oneToken]
+        generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
+        await #expect(throws: ConstrainedGenerationError.self) { try await generator.generate() }
     }
 
     @Test func patternMismatchThrows() async throws {
@@ -254,6 +251,35 @@ struct StructuredGenerationTests {
         }
     }
 
+    @Test(arguments: ["5\" pipe", #"C:\new"#, "one\ntwo", "a/b"])
+    func propertyNamesAreEscaped(name: String) async throws {
+        let choice = GenerationSchema.Node.string(.init(enumChoices: ["x"]))
+        let root = GenerationSchema.Node.object(
+            .init(description: nil, properties: [name: choice, "z": choice], required: [name, "z"])
+        )
+        let escapedName = try GenerationSchema.escapedForJSON(name)
+        // Each character is a token, and the budget has room for the required structure only.
+        let json = #"{"\#(escapedName)":"x","z":"x"}"#
+        let texts = Array(Set(json + "]")).map(String.init).sorted()
+        var backend = MockTokenBackend(
+            tokenToText: Dictionary(uniqueKeysWithValues: texts.enumerated().map { ($0.offset, $0.element) }),
+            eosToken: 50,
+            endTokens: [],
+            maximumTokens: json.count
+        )
+        func tokens(_ text: String) -> [Int] { text.compactMap { texts.firstIndex(of: String($0)) } }
+        for text in [escapedName, "z"].flatMap({ [#""\#($0)":"#, #","\#($0)":"#] }) {
+            backend.textToTokens[text] = tokens(text)
+        }
+        // The model writes the names. The generator writes the braces and the values' quotation marks.
+        backend.samplingQueue = tokens(#""\#(escapedName)":x,"z":x"#)
+        var generator = try ConstrainedJSONGenerator(backend: backend, schema: GenerationSchema(root: root, defs: [:]))
+        let result = try await generator.generate()
+        #expect(result == json)
+        #expect(backend.capture.decodedText == json)
+        #expect(try JSONDecoder().decode([String: String].self, from: Data(result.utf8)) == [name: "x", "z": "x"])
+    }
+
     @Test func eosStopsGenerationAndReturnsPartialOutput() async throws {
         let maps = baseTokenMaps()
         let stringNode = GenerationSchema.StringNode(
@@ -360,7 +386,8 @@ struct StructuredGenerationTests {
         #expect(result == "-1")
     }
 
-    @Test func decimalOutOfRangeThrows() async throws {
+    /// The model can end `1` but not write `2`.
+    @Test func decimalStaysWithinItsRange() async throws {
         let maps = baseTokenMaps()
         let numberNode = GenerationSchema.NumberNode.floatingPoint(
             description: nil,
@@ -368,27 +395,24 @@ struct StructuredGenerationTests {
         )
         let schema = GenerationSchema.primitive(Double.self, node: .number(numberNode))
         let eosToken = 50
+        let oneToken = 6
         let twoToken = 7
         let rightBraceToken = 2
-        let backend = MockTokenBackend(
+        var backend = MockTokenBackend(
             tokenToText: maps.tokenToText,
             textToTokens: maps.textToTokens,
             eosToken: eosToken,
             endTokens: [eosToken],
             maximumTokens: 6,
-            samplingQueue: [twoToken, rightBraceToken]
+            samplingQueue: [oneToken, rightBraceToken]
         )
 
         var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
-        do {
-            _ = try await generator.generate()
-            Issue.record("Expected number out-of-range error.")
-        } catch let error as ConstrainedGenerationError {
-            guard case .numberOutOfRange = error else {
-                Issue.record("Unexpected error: \(error).")
-                return
-            }
-        }
+        #expect(try await generator.generate() == "1")
+
+        backend.samplingQueue = [twoToken]
+        generator = try ConstrainedJSONGenerator(backend: backend, schema: schema)
+        await #expect(throws: ConstrainedGenerationError.self) { try await generator.generate() }
     }
 
     @Test func tokenBudgetExceededThrows() async throws {

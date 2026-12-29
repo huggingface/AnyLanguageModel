@@ -550,6 +550,25 @@ struct AnthropicResponseDecodingTests {
         #expect(body.objectValue?["max_tokens"] == .int(1024))
     }
 
+    /// Claude pauses a long turn that runs server tools, so its text so far, such as
+    /// "I'll search for that.", isn't the answer, whatever limit the caller set.
+    @Test(arguments: [false, true])
+    func throwsForTextOfAPausedTurn(streaming: Bool) async throws {
+        let content: [[String: Any]] = [
+            ["type": "text", "text": "I'll search for that."],
+            ["type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": ["query": "Paris"]],
+        ]
+        for options in [GenerationOptions(), GenerationOptions(maximumResponseTokens: 100)] {
+            let reply = try Self.reply(content: content, stopReason: "pause_turn", streaming: streaming)
+            let session = LanguageModelSession(model: Self.model(FakeTransport(replies: [reply])))
+
+            let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
+                try await Self.answer(from: session, options: options, streaming: streaming)
+            }
+            Self.expectNoAnswerError(error, stopReason: "pause_turn", in: session)
+        }
+    }
+
     /// The caller can also set the limit in the extra body.
     @Test(arguments: [false, true])
     func keepsTextThatIsCutOffAtALimitInTheExtraBody(streaming: Bool) async throws {

@@ -18,6 +18,10 @@ final class LoopbackServer: @unchecked Sendable {
         /// A whole response whose body is `chunks`, with a pause of `interval` seconds before each
         /// one but the first.
         case slow(chunks: [String], interval: TimeInterval)
+        /// A whole response with this status and content type, whose body arrives in `chunks`.
+        case whole(status: Int, contentType: String, chunks: [String])
+        /// A redirect to `location` for the first request, and `next` for each one after it.
+        indirect case redirectThen(status: Int, location: String, next: Answer)
         /// A redirect to `location` for the first request, and `{}` for each one after it.
         case redirect(status: Int, location: String)
         /// A redirect like ``redirect(status:location:)``, with a body that doesn't end.
@@ -105,8 +109,12 @@ final class LoopbackServer: @unchecked Sendable {
                 if let request { received.append(request) }
                 return received.count <= 1
             }
+            var answer = answer
+            if case .redirectThen(let status, let location, let next) = answer {
+                answer = isFirst ? .redirects(status: status, location: location) : next
+            }
             switch answer {
-            case .silence:
+            case .silence, .redirectThen:
                 break
             case .partial(let contentLength, let body):
                 respond(on: connection, "200 OK", contentLength: contentLength, body: body)
@@ -121,6 +129,16 @@ final class LoopbackServer: @unchecked Sendable {
                     Thread.sleep(forTimeInterval: interval)
                     write(chunk, to: connection)
                 }
+            case .whole(let status, let contentType, let chunks):
+                write(
+                    "HTTP/1.1 \(status) Status\r\nContent-Type: \(contentType)\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    to: connection
+                )
+                for chunk in chunks {
+                    write("\(String(chunk.utf8.count, radix: 16))\r\n\(chunk)\r\n", to: connection)
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                write("0\r\n\r\n", to: connection)
             case .redirect(let status, let location) where isFirst,
                 .redirects(let status, let location):
                 // Each request is read from a connection of its own.

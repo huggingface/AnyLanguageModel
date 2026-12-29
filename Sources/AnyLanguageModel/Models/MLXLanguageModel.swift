@@ -352,9 +352,8 @@ import Foundation
             /// Set this to `nil` to use `20`.
             /// Set this to `0` or less to use no presence penalty.
             /// MLX can't use a window larger than `Int32.max`,
-            /// so when the presence penalty is active, a larger value makes a request throw
-            /// ``MLXLanguageModelError/invalidPresenceContextSize``
-            /// before the model loads.
+            /// so when the presence penalty is active,
+            /// a larger value makes a request throw an error before the model loads.
             public var presenceContextSize: Int?
 
             /// Creates MLX-specific generation options.
@@ -1225,6 +1224,25 @@ import Foundation
                 throw Self.concurrentSessionError()
             }
             defer { Self.releaseGenerationSlot(for: session) }
+            return try await respondInGenerationSlot(
+                within: session,
+                to: prompt,
+                generating: type,
+                schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt,
+                options: options
+            )
+        }
+
+        /// Responds to a request that has the session's generation slot.
+        private func respondInGenerationSlot<Content>(
+            within session: LanguageModelSession,
+            to prompt: Prompt,
+            generating type: Content.Type,
+            schema: GenerationSchema,
+            includeSchemaInPrompt: Bool,
+            options: GenerationOptions
+        ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
             try await Self.sessionGenerationGate.waitForPrewarm(session: session)
 
             // Get cached or load fresh ModelContext
@@ -1276,6 +1294,9 @@ import Foundation
                     additionalContext: additionalContext
                 )
                 let lmInput = try await context.processor.prepare(input: userInput)
+                // After a stream is cancelled, such as while a tool ran,
+                // the session's cache belongs to the next request.
+                try Task.checkCancellation()
                 // Generate
                 let resolved = try startGeneration(
                     session: session,
@@ -1472,14 +1493,35 @@ import Foundation
         ) -> sending LanguageModelSession.ResponseStream<Content> where Content: Generable {
             guard type == String.self else {
                 return streamStructuredResponse(within: session) {
-                    try await self.respond(
-                        within: session,
-                        to: prompt,
-                        generating: type,
-                        schema: schema,
-                        includeSchemaInPrompt: includeSchemaInPrompt,
-                        options: options
-                    )
+                    try validatePresencePenalty(options)
+                    try Task.checkCancellation()
+                    guard Self.acquireGenerationSlot(for: session) else {
+                        throw Self.concurrentSessionError()
+                    }
+                    let didReleaseGenerationSlot = Locked(false)
+                    @Sendable func finishGenerationSlot() {
+                        didReleaseGenerationSlot.withLock { done in
+                            if !done {
+                                Self.releaseGenerationSlot(for: session)
+                                done = true
+                            }
+                        }
+                    }
+                    defer { finishGenerationSlot() }
+                    // The consumer of a cancelled stream can start another request
+                    // before the model stops.
+                    return try await withTaskCancellationHandler {
+                        try await self.respondInGenerationSlot(
+                            within: session,
+                            to: prompt,
+                            generating: type,
+                            schema: schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt,
+                            options: options
+                        )
+                    } onCancel: {
+                        finishGenerationSlot()
+                    }
                 }
             }
             do {
@@ -1852,7 +1894,7 @@ import Foundation
             let penalty = custom.presencePenalty, penalty != 0,
             let size = custom.presenceContextSize, size > Int(Int32.max)
         else { return }
-        throw MLXLanguageModelError.invalidPresenceContextSize
+        throw MLXPresenceContextSizeError()
     }
 
     func toGenerateParameters(_ options: GenerationOptions) -> MLXLMCommon.GenerateParameters {
@@ -2225,9 +2267,6 @@ import Foundation
     public enum MLXLanguageModelError: Error, LocalizedError {
         case invalidVocabSize
         case unsupportedJSONValueType
-        /// The presence penalty is active,
-        /// and its context size is larger than MLX supports (`Int32.max`).
-        case invalidPresenceContextSize
 
         public var errorDescription: String? {
             switch self {
@@ -2235,9 +2274,17 @@ import Foundation
                 return "Invalid vocabulary size for model output"
             case .unsupportedJSONValueType:
                 return "Unsupported JSON value type for schema conversion"
-            case .invalidPresenceContextSize:
-                return "Presence context size is larger than MLX supports (\(Int32.max) tokens)"
             }
+        }
+    }
+
+    /// The presence penalty is active, and its context size is larger than MLX supports (`Int32.max`).
+    ///
+    /// This isn't a case of ``MLXLanguageModelError``,
+    /// because a new case would stop an exhaustive switch over that enumeration from compiling.
+    struct MLXPresenceContextSizeError: LocalizedError {
+        var errorDescription: String? {
+            "Presence context size is larger than MLX supports (\(Int32.max) tokens)"
         }
     }
 
@@ -2297,7 +2344,8 @@ import Foundation
         )
     }
 
-    /// Merges system prompts and schema instructions into a user message.
+    /// Merges system prompts into the first user message, and the schema into the last one,
+    /// because a model overlooks a schema in an earlier request than the one that it answers.
     /// Consecutive messages with the same role are merged to reduce prompt tokens.
     func normalizeChatForStructuredGeneration(
         _ chat: [MLXLMCommon.Chat.Message],
@@ -2308,8 +2356,6 @@ import Foundation
         }
 
         var systemMessageParts: [String] = []
-        systemMessageParts.append(schemaPrompt)
-
         var messages: [MLXLMCommon.Chat.Message] = []
         messages.reserveCapacity(chat.count)
 
@@ -2340,17 +2386,20 @@ import Foundation
             .filter { !$0.isEmpty }
             .joined(separator: "\n\n")
 
-        guard !systemPrefix.isEmpty else {
-            return messages
+        func prepend(_ text: String, toUserMessageAt index: Int?) {
+            if let index {
+                messages[index].content = "\(text)\n\n\(messages[index].content)"
+            } else {
+                messages.insert(.init(role: .user, content: text), at: 0)
+            }
         }
-
-        if let firstUserIndex = messages.firstIndex(where: { $0.role == .user }) {
-            let existing = messages[firstUserIndex].content
-            messages[firstUserIndex].content = "\(systemPrefix)\n\n\(existing)"
-            return messages
+        if !systemPrefix.isEmpty {
+            prepend(systemPrefix, toUserMessageAt: messages.firstIndex { $0.role == .user })
         }
-
-        messages.insert(.init(role: .user, content: systemPrefix), at: 0)
+        prepend(
+            schemaPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
+            toUserMessageAt: messages.lastIndex { $0.role == .user }
+        )
         return messages
     }
 
@@ -2465,6 +2514,10 @@ import Foundation
             return filtered.isEmpty
         }
 
+        func isByteToken(_ token: Int) -> Bool {
+            tokenizer.convertIdToToken(token).map(Self.isBytePiece) ?? false
+        }
+
         private static func buildTokensExcludedFromRepetitionPenalty(tokenizer: any MLXLMCommon.Tokenizer) -> Set<Int> {
             let excludedTexts = ["{", "}", "[", "]", ",", ":", "\""]
             var excluded = Set<Int>()
@@ -2494,6 +2547,7 @@ import Foundation
         }
 
         mutating func decode(_ token: Int) async throws {
+            try Task.checkCancellation()
             let inputText = MLXLMCommon.LMInput.Text(tokens: MLXArray([Int32(token)]))
             let output = model(
                 inputText[text: .newAxis],
