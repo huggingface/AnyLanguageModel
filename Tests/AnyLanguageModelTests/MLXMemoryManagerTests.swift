@@ -148,5 +148,13 @@ import Testing
                 #expect(recording.events.last == .clear)
             }
         }
+
+        /// MLX reads the limit as an unsigned number, so a negative one would be larger than any cache.
+        @Test func aNegativeLimitIsZero() {
+            let configuration = Configuration(activeCacheLimit: -1, idleCacheLimit: .min)
+            manager.register(configuration)
+            manager.markIdle(scope: manager.markActive(configuration))
+            #expect(recording.events == [.limit(0), .limit(0), .limit(0)])
+        }
     }
 #endif

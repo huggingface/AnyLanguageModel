@@ -775,7 +775,10 @@ import Foundation
                 var isEvictionPending = false
 
                 /// The limit that applies now.
-                var cacheLimit: Int { activeScopes.values.map(\.activeCacheLimit).max() ?? idleCacheLimit }
+                ///
+                /// MLX reads the limit as an unsigned number,
+                /// so a negative one would turn the limit off.
+                var cacheLimit: Int { max(0, activeScopes.values.map(\.activeCacheLimit).max() ?? idleCacheLimit) }
 
                 var clearsCacheOnEviction: Bool {
                     policies.contains { $0.idleCacheLimit == idleCacheLimit && $0.clearCacheOnEviction }
