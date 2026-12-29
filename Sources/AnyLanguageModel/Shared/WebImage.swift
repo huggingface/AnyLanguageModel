@@ -68,9 +68,12 @@
             /// Callers that block can use up that pool, and then no result could arrive.
             private static let connectionQueue: OperationQueue = {
                 let queue = OperationQueue()
-                queue.underlyingQueue = DispatchQueue(label: "AnyLanguageModel.WebImage")
+                queue.underlyingQueue = dispatchQueue
                 return queue
             }()
+
+            /// An operation queue doesn't retain its underlying queue.
+            private static let dispatchQueue = DispatchQueue(label: "AnyLanguageModel.WebImage")
         #endif
 
         private static func request(for url: URL) -> URLRequest {
