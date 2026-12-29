@@ -90,6 +90,12 @@ struct GenerableMacroGuideTests {
         #expect(try expandedProperty(property, line: "guides") == "guides: [.minimum(1), .maximum(9)]")
     }
 
+    @Test func explicitGenericArgumentKeepsTheGuide() throws {
+        let property = "@Guide<Int>(description: \"A value\", .minimum(1)) var value: Int"
+        #expect(try expandedProperty(property, line: "description") == #"description: "A value","#)
+        #expect(try expandedProperty(property, line: "guides") == "guides: [.minimum(1)]")
+    }
+
     @Test func propertyWithoutAGuide() throws {
         #expect(try expandedProperty("var value: Int", line: "description") == "description: nil,")
         #expect(try expandedProperty("var value: Int", line: "guides") == "guides: []")

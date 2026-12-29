@@ -187,7 +187,7 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
 
         for attribute in attributes {
             guard let attribute = attribute.as(AttributeSyntax.self),
-                attribute.attributeName.trimmedDescription == "Guide",
+                attribute.attributeName.as(IdentifierTypeSyntax.self)?.name.text == "Guide",
                 let arguments = attribute.arguments?.as(LabeledExprListSyntax.self)
             else { continue }
 
@@ -642,9 +642,7 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
                     if let parameterClause = element.parameterClause {
                         for parameter in parameterClause.parameters {
                             let label = parameter.firstName?.text
-                            let type = parameter.type.description.trimmingCharacters(
-                                in: .whitespacesAndNewlines
-                            )
+                            let type = parameter.type.trimmedDescription
                             associatedValues.append((label: label, type: type))
                         }
                     }

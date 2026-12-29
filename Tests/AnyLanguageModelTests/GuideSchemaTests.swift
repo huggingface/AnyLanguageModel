@@ -37,6 +37,15 @@ private enum GuidedChoice {
     case one, two
 }
 
+/// Compiles only if the macro leaves out the comments after the types.
+@Generable
+private enum CommentedPayload {
+    case size(
+        width: Int,  // in points
+        height: Int  // in points
+    )
+}
+
 @Suite("Guides in schemas")
 struct GuideSchemaTests {
     private func object() throws -> GenerationSchema.ObjectNode {
@@ -101,5 +110,12 @@ struct GuideSchemaTests {
         }
         #expect(properties["note"] == nil)
         #expect(properties["optionalDecimal"] == nil)
+    }
+
+    @Test func commentedPayloadKeepsItsValues() throws {
+        let size = try CommentedPayload(GeneratedContent(json: #"{"type": "size", "width": 1, "height": 2}"#))
+        guard case .size(let width, let height) = size else { return }
+        #expect(width == 1)
+        #expect(height == 2)
     }
 }
