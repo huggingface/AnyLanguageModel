@@ -50,7 +50,7 @@
             #else
                 let load = ConnectionLoad(completion: completion)
                 let connection = NSURLConnection(request: request(for: url), delegate: load, startImmediately: false)
-                connection?.setDelegateQueue(OperationQueue())
+                connection?.setDelegateQueue(connectionQueue)
                 connection?.start()
             #endif
             semaphore.wait()
@@ -58,7 +58,19 @@
         }
 
         #if os(watchOS)
+            /// A session without a delegate queue makes one that is backed by a serial Dispatch queue of its own.
             private static let session = URLSession.makeWithoutCache()
+        #else
+            /// Gives the results of connections.
+            ///
+            /// Without a Dispatch queue of its own, an operation queue takes its threads
+            /// from the limited pool of the global queues.
+            /// Callers that block can use up that pool, and then no result could arrive.
+            private static let connectionQueue: OperationQueue = {
+                let queue = OperationQueue()
+                queue.underlyingQueue = DispatchQueue(label: "AnyLanguageModel.WebImage")
+                return queue
+            }()
         #endif
 
         private static func request(for url: URL) -> URLRequest {

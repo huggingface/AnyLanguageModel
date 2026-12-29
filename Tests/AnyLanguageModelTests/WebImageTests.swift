@@ -178,6 +178,39 @@
             #expect(Self.cached(url) == nil)
         }
 
+        #if os(macOS)
+            /// Each load blocks a thread of the pool that runs Swift tasks, and that pool has about one for each core.
+            ///
+            /// If the loads stop, so does every other task of the process, so this test has a process of its own.
+            @Test func moreAttachmentsLoadAtOnceThanThePoolHasThreads() async {
+                await #expect(processExitsWith: .success) {
+                    Thread.detachNewThread {
+                        Thread.sleep(forTimeInterval: 30)
+                        exit(EXIT_FAILURE)
+                    }
+                    // The pause lets the loads take all the threads before the first one ends.
+                    let gif = WebImageTests.gif
+                    let chunks = [String(gif.prefix(10)), String(gif.dropFirst(10))]
+                    let server = try LoopbackServer(.slow(chunks: chunks, interval: 0.05))
+                    defer { server.stop() }
+                    let url = server.url
+                    let count = 3 * ProcessInfo.processInfo.activeProcessorCount
+
+                    let loaded = try await withThrowingTaskGroup(of: Int.self) { group in
+                        for _ in 0 ..< count {
+                            group.addTask {
+                                try Prompt { Attachment(imageURL: url, orientation: .right) }
+                                    .makeTranscriptSegments().count
+                            }
+                        }
+                        return try await group.reduce(0, +)
+                    }
+
+                    #expect(loaded == count)
+                }
+            }
+        #endif
+
         /// A completion handler of the shared session holds the queue of that session.
         @Test func anAttachmentLoadsWhileTheQueueOfTheSharedSessionIsBusy() async throws {
             let server = try LoopbackServer(Self.found)
