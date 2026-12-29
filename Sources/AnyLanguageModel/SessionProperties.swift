@@ -174,57 +174,42 @@ public final class SessionPropertyValues: @unchecked Sendable {
         }
     }
 
-    /// Returns a history binding for a profile, dynamic instructions, or a Tool.
-    ///
-    /// The binding's entries reflect the version that `version` holds now.
-    /// See ``historyBinding(_:isWritable:protecting:persistingAt:readAt:onChange:)``.
-    func historyBinding(
-        _ entries: [Transcript.Entry],
-        isWritable: Bool,
-        protecting protectedEntryKeys: Set<TranscriptEntryKey> = [],
-        persistingAt version: Locked<UInt64?>? = nil,
-        onChange: (@Sendable ([Transcript.Entry]) -> Void)? = nil
-    ) -> SessionHistoryBinding {
-        historyBinding(
-            entries,
-            isWritable: isWritable,
-            protecting: protectedEntryKeys,
-            persistingAt: version,
-            readAt: version?.withLock { $0 },
-            onChange: onChange
-        )
-    }
-
-    /// Returns a history binding whose entries reflect the session history at `snapshotVersion`.
+    /// Returns a history binding for a profile, dynamic instructions, or a Tool,
+    /// whose entries reflect the session history at `snapshotVersion`,
+    /// or at the version that `version` holds now if there's no `snapshotVersion`.
     ///
     /// A writable binding with a `version` persists each write right away,
     /// but only if the session history is still at the version that the binding's entries reflect,
     /// and `version`, which the request's bindings share, is still at that version too.
     /// So a binding whose snapshot is older than another binding's committed write
     /// can't undo that write.
-    /// A committed write moves `version` and the binding to the new history version,
+    /// A committed write moves `version` and `snapshotVersion` to the new history version,
     /// and calls `onChange` while it holds `version`'s lock.
     /// Otherwise, the write isn't kept, `version` becomes `nil`
     /// so that later writes aren't kept either,
     /// and ``SessionHistoryBinding/hasConflict`` becomes `true`.
     /// A writable binding without a version keeps its writes to itself.
     ///
-    /// A write after the binding ended also moves `version` and the binding,
+    /// A write after the binding ended also moves `version` and calls `onChange`,
     /// if the session history is still at `version`,
     /// so that the request's later callbacks read that write and can write too.
+    /// It doesn't move `snapshotVersion`,
+    /// so a callback that read the history before that write can't undo it.
+    /// For this reason, each callback needs its own binding,
+    /// with entries and a snapshot version that were read together under `version`'s lock.
     func historyBinding(
         _ entries: [Transcript.Entry],
         isWritable: Bool,
         protecting protectedEntryKeys: Set<TranscriptEntryKey> = [],
-        persistingAt version: Locked<UInt64?>?,
-        readAt snapshotVersion: UInt64?,
+        persistingAt version: Locked<UInt64?>? = nil,
+        readAt snapshotVersion: Locked<UInt64?>? = nil,
         onChange: (@Sendable ([Transcript.Entry]) -> Void)? = nil
     ) -> SessionHistoryBinding {
         let conflict = Locked(false)
         let persist: (@Sendable ([Transcript.Entry]) -> Void)?
         let persistAfterEnd: (@Sendable (SessionHistoryBinding, [Transcript.Entry]) -> Bool)?
         if isWritable, let version {
-            let snapshotVersion = Locked(snapshotVersion)
+            let snapshotVersion = snapshotVersion ?? Locked(version.withLock { $0 })
             persist = { [historyReplacer] updated in
                 let durable = removingProtectedTranscriptEntries(
                     from: updated,
@@ -254,9 +239,7 @@ public final class SessionPropertyValues: @unchecked Sendable {
                     let durable = binding.rebasing(updated, onto: historyGetter())
                     guard let committed = historyReplacer(durable, expected) else { return false }
                     base = committed
-                    snapshotVersion.withLock { $0 = committed }
-                    binding.entries = durable
-                    onChange?(binding.entries)
+                    onChange?(binding.addingProtectedEntries(to: durable))
                     return true
                 }
             }
@@ -402,16 +385,15 @@ final class SessionHistoryBinding: @unchecked Sendable {
     var entries: [Transcript.Entry] {
         get { storage.withLock { $0 } }
         set {
-            storage.withLock { current in
-                current =
-                    removingProtectedTranscriptEntries(
-                        from: newValue,
-                        protecting: protectedEntryKeys,
-                        in: originalEntries
-                    )
-                    + protectedEntries
-            }
+            let updated = addingProtectedEntries(to: newValue)
+            storage.withLock { $0 = updated }
         }
+    }
+
+    /// Returns `entries` with the protected entries unchanged at the end.
+    func addingProtectedEntries(to entries: [Transcript.Entry]) -> [Transcript.Entry] {
+        removingProtectedTranscriptEntries(from: entries, protecting: protectedEntryKeys, in: originalEntries)
+            + protectedEntries
     }
 
     func persist(_ entries: [Transcript.Entry]) {

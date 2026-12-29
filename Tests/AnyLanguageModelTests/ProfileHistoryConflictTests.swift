@@ -288,35 +288,59 @@ struct ProfileHistoryConflictTests {
         #expect(texts(session.transcript) == ["Direct", "A", "response"])
     }
 
-    // `onActivate` and `onPrompt` share one view of the history.
-    @Test func onPromptCanWriteAfterALateWriteFromOnActivate() async throws {
+    // `onPrompt` read the history before the task that `onActivate` started wrote to it,
+    // so its own write can't replace that one.
+    @Test func aLateWriteDuringOnPromptIsNotLost() async throws {
         let release = ConflictGate()
         let write = Locked<Task<Void, Never>?>(nil)
         let session = LanguageModelSession(
             profile: LanguageModelSession.Profile { Instructions("Late writes") }
                 .model(ConflictModel())
-                .onActivate {
-                    guard let properties = SessionPropertyBinding.values else { return }
-                    let kept = properties.history
-                    write.withLock {
-                        $0 = Task {
-                            await release.wait()
-                            properties.history = kept.filter { text(of: $0) != "Seed" }
-                        }
-                    }
-                }
+                .onActivate { write.withLock { $0 = appendDirect(after: release) } }
                 .onPrompt { _ in
                     guard let properties = SessionPropertyBinding.values else { return }
+                    let kept = properties.history
                     await release.open()
                     await write.withLock { $0 }?.value
-                    #expect(properties.history.compactMap(text(of:)) == ["A"])
-                    properties.history = [direct] + properties.history
+                    properties.history = kept.filter { text(of: $0) != "Seed" }
                 },
             history: [seed]
         )
-        _ = try await session.respond(to: "A")
+        await #expect(throws: LanguageModelSession.DynamicProfileError.historyMutationWhileRunningCallback) {
+            try await session.respond(to: "A")
+        }
+        #expect(texts(session.transcript).starts(with: ["Seed", "A", "Direct"]))
+    }
 
-        #expect(texts(session.transcript) == ["Direct", "A", "response"])
+    // The callbacks for the entries of one round run in turn, as `onPrompt` runs after `onActivate`.
+    @Test func aLateWriteDuringOnResponseIsNotLost() async throws {
+        let release = ConflictGate()
+        let write = Locked<Task<Void, Never>?>(nil)
+        let session = LanguageModelSession(
+            profile: LanguageModelSession.Profile { Instructions("Late writes") }
+                .model(ConflictModel())
+                .onReasoning { _ in write.withLock { $0 = appendDirect(after: release) } }
+                .onResponse { _ in
+                    guard let properties = SessionPropertyBinding.values else { return }
+                    let kept = properties.history
+                    await release.open()
+                    await write.withLock { $0 }?.value
+                    properties.history = kept.filter { text(of: $0) != "Seed" }
+                },
+            history: [seed]
+        )
+        let context = try await session.resolvedRequestContext(including: [])
+        await #expect(throws: LanguageModelSession.DynamicProfileError.historyMutationWhileRunningCallback) {
+            try await session.profileDidProduceEntries(
+                [
+                    .reasoning(.init(segments: [.text(.init(content: "Thinking"))])),
+                    .response(.init(assetIDs: [], segments: [.text(.init(content: "Answer"))])),
+                ],
+                requestContext: context,
+                currentRoundEntries: []
+            )
+        }
+        #expect(texts(session.transcript) == ["Seed", "Direct"])
     }
 
     // A change from outside the request still makes a later callback's write fail.
@@ -594,6 +618,18 @@ private func text(of entry: Transcript.Entry) -> String? {
 
 private func texts(_ transcript: Transcript) -> [String] {
     transcript.compactMap(text(of:))
+}
+
+/// Starts a task that adds "Direct" to the history once `gate` opens.
+private func appendDirect(after gate: ConflictGate) -> Task<Void, Never>? {
+    guard let properties = SessionPropertyBinding.values else {
+        Issue.record("Expected session properties")
+        return nil
+    }
+    return Task {
+        await gate.wait()
+        properties.history = properties.history + [direct]
+    }
 }
 
 private func kinds(_ history: Transcript.HistoryView) -> [String] {

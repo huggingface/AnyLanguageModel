@@ -919,14 +919,14 @@ public final class LanguageModelSession: @unchecked Sendable {
     ) async throws {
         guard let profile = requestContext.profile else { return }
         try await profileLifecycle.actionSerializer.run {
-            let binding = callbackHistoryBinding(
-                requestContext: requestContext,
-                currentRoundEntries: currentRoundEntries
-            )
             for entry in entries {
                 switch entry {
                 case .reasoning(let reasoning):
                     guard requestContext.callbackState.reserve(entry.id) else { continue }
+                    let binding = callbackHistoryBinding(
+                        requestContext: requestContext,
+                        currentRoundEntries: currentRoundEntries
+                    )
                     do {
                         try await withSessionProperties(history: binding) {
                             for action in profile.onReasoning { try await action(reasoning) }
@@ -938,6 +938,10 @@ public final class LanguageModelSession: @unchecked Sendable {
                     }
                 case .response(let response):
                     guard requestContext.callbackState.reserve(entry.id) else { continue }
+                    let binding = callbackHistoryBinding(
+                        requestContext: requestContext,
+                        currentRoundEntries: currentRoundEntries
+                    )
                     do {
                         try await withSessionProperties(history: binding) {
                             for action in profile.onResponse { try await action(response) }
@@ -1014,7 +1018,7 @@ public final class LanguageModelSession: @unchecked Sendable {
             isWritable: true,
             protecting: history.protectedEntryKeys,
             persistingAt: requestContext.historyVersion,
-            readAt: version,
+            readAt: Locked(version),
             onChange: { updated in requestContext.callbackHistory.withLock { $0 = updated } }
         )
     }
