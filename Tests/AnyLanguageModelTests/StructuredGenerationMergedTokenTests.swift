@@ -368,12 +368,64 @@ struct StructuredGenerationMergedTokenTests {
                 let output = try await generator.generate()
                 #expect(output == backend.decoded.withLock { $0 })
                 #expect(generator.generatedTokenCount <= 400)
-            } catch ConstrainedGenerationError.numberOutOfRange {
-                // Random digits and signs don't always make a number.
             } catch ConstrainedGenerationError.tokenBudgetExceeded {
                 // Random samples can start more than the limit has room for.
             }
         }
+    }
+
+    /// Vocabularies have tokens of several digits, and of a sign and digits.
+    @Test func numbersAreValidAndInRange() async throws {
+        let merged = [
+            "0", "3", "4", "5", "6", "7", "8", "9", "-", "-1", "00", "007", "12", "999", ".5", "1.", "0.0", "-.", " ",
+            ",\"",
+        ]
+        let integers: [Bounds<Int>] = [
+            .unbounded, .from(5), .through(-3), .closed(0 ... 10), .closed(-12 ... 7), .closed(50 ... 1200),
+            .closed(.max - 1 ... .max), .closed(.min ... .min + 1),
+        ]
+        let decimals: [Bounds<Double>] = [
+            .unbounded, .from(0.1), .through(-0.5), .closed(0 ... 1), .closed(-0.25 ... 0.5), .closed(99.5 ... 1000),
+            .closed(0.3 ... 0.3),
+        ]
+        func random(_ node: GenerationSchema.NumberNode, seed: UInt64) async throws -> String {
+            var generator = try ConstrainedJSONGenerator(
+                backend: RandomBackend(texts: Self.bare + merged, budget: 100, seed: seed),
+                schema: GenerationSchema(root: array(of: .number(node), minItems: 1, maxItems: 1), defs: [:])
+            )
+            return try await generator.generate()
+        }
+        for seed in 1 ... 200 {
+            for bounds in integers {
+                let json = try await random(.integer(description: nil, bounds: bounds), seed: UInt64(seed))
+                let value = try #require(JSONDecoder().decode([Int].self, from: Data(json.utf8)).first)
+                #expect(bounds.contains(value), "\(json) is not in \(bounds)")
+            }
+            for bounds in decimals {
+                let json = try await random(.floatingPoint(description: nil, bounds: bounds), seed: UInt64(seed))
+                let value = try #require(JSONDecoder().decode([Double].self, from: Data(json.utf8)).first)
+                #expect(bounds.contains(value), "\(json) is not in \(bounds)")
+            }
+        }
+    }
+
+    /// The model can end the number after any of its digits.
+    @Test(arguments: ["-0.0", "-0"], [Bounds<Double>.unbounded, .closed(-1 ... 1)])
+    func negativeZeroCanEnd(text: String, bounds: Bounds<Double>) async throws {
+        let run = try await generate(
+            array(of: .number(.floatingPoint(description: nil, bounds: bounds)), minItems: 1, maxItems: 1),
+            merged: ["-", "0", "5"],
+            samples: text.map(String.init) + ["]"]
+        )
+        #expect(run.output == "[\(text)]")
+
+        let integers = try await generate(
+            array(of: integer, minItems: 1, maxItems: 1),
+            merged: ["-", "0"],
+            samples: ["-", "0", "]"]
+        )
+        #expect(integers.output == "[-0]")
+        #expect(try [Int](GeneratedContent(json: integers.output)) == [0])
     }
 
     /// Samples any allowed token, and encodes text with the longest token at each position.
