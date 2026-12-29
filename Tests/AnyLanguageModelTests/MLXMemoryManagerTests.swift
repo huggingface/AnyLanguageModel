@@ -13,6 +13,8 @@ import Testing
     private enum Event: Equatable {
         case limit(Int)
         case clear
+        /// Nothing uses the model any longer.
+        case modelReleased
     }
 
     /// A manager that records what it would do to MLX's cache.
@@ -41,6 +43,8 @@ import Testing
                 if case .limit(let limit) = event { limit } else { nil }
             }
         }
+
+        func record(_ event: Event) { recorded.withLock { $0.append(event) } }
     }
 
     private let small = Configuration(activeCacheLimit: 100, idleCacheLimit: 10)
@@ -155,6 +159,143 @@ import Testing
             manager.register(configuration)
             manager.markIdle(scope: manager.markActive(configuration))
             #expect(recording.events == [.limit(0), .limit(0), .limit(0)])
+        }
+    }
+
+    /// The ways to use a model.
+    private enum Request: CaseIterable {
+        case response, structuredResponse, stream, structuredStream
+
+        func run(_ session: LanguageModelSession) async throws {
+            let options = GenerationOptions(sampling: .greedy)
+            switch self {
+            case .response:
+                _ = try await session.respond(to: "Hi.", options: options)
+            case .structuredResponse:
+                _ = try await session.respond(to: "Hi.", generating: SimpleString.self, options: options)
+            case .stream:
+                for try await _ in session.streamResponse(to: "Hi.", options: options) {}
+            case .structuredStream:
+                for try await _ in session.streamResponse(
+                    to: "Hi.",
+                    generating: SimpleString.self,
+                    options: options
+                ) {}
+            }
+        }
+    }
+
+    @Suite("MLXLanguageModel GPU memory scopes")
+    struct MLXMemoryScopeTests {
+        /// The scope includes the time that the model loads,
+        /// so a model that can't load shows it without a download or the GPU.
+        @Test(arguments: Request.allCases)
+        private func aRequestThatThrowsEndsItsScope(_ request: Request) async throws {
+            let recording = RecordingManager()
+            let model = MLXLanguageModel(
+                modelId: "missing",
+                directory: URL(fileURLWithPath: "/nonexistent/\(UUID().uuidString)"),
+                gpuMemory: small,
+                memoryManager: recording.manager
+            )
+            await #expect(throws: (any Error).self) { try await request.run(LanguageModelSession(model: model)) }
+            try await waitUntil { recording.events.count >= 3 }
+            #expect(recording.events == [.limit(10), .limit(100), .limit(10)])
+        }
+
+        @Test func aPrewarmThatFailsEndsItsScope() async {
+            let recording = RecordingManager()
+            let model = MLXLanguageModel(
+                modelId: "missing",
+                directory: URL(fileURLWithPath: "/nonexistent/\(UUID().uuidString)"),
+                gpuMemory: small,
+                memoryManager: recording.manager
+            )
+            await model.prewarmSessionCache(for: LanguageModelSession(model: model, instructions: "Be brief."))
+            #expect(recording.events == [.limit(10), .limit(100), .limit(10)])
+        }
+    }
+
+    // These tests run a scripted model, which needs the Metal library but no download.
+    @Suite("MLXLanguageModel GPU memory with a scripted model", .enabled(if: shouldRunMLXTests), .serialized)
+    struct MLXMemoryScriptedTests {
+        private func makeModel(
+            _ recording: RecordingManager,
+            outputs: [String],
+            pause: ScriptedMLXPause? = nil
+        ) -> MLXLanguageModel {
+            let model = MLXLanguageModel(
+                modelId: "scripted-\(UUID().uuidString)",
+                gpuMemory: small,
+                memoryManager: recording.manager
+            )
+            return makeScriptedMLXModel(
+                outputs: outputs,
+                replacing: model,
+                pause: pause,
+                onDeinit: { recording.record(.modelReleased) }
+            ).model
+        }
+
+        /// The model still uses the GPU for a moment after the request is cancelled.
+        @Test(arguments: Request.allCases)
+        private func aCancelledRequestEndsItsScopeAfterTheModelStops(_ request: Request) async throws {
+            let recording = RecordingManager()
+            let pause = ScriptedMLXPause()
+            let model = makeModel(recording, outputs: [String(repeating: "a", count: 1000)], pause: pause)
+            let session = LanguageModelSession(model: model)
+            let task = Task { try await request.run(session) }
+            try await pause.waitUntilReached(by: task)
+            task.cancel()
+            // A stream ends for its consumer before the model stops.
+            if [.stream, .structuredStream].contains(request) { _ = await task.result }
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(recording.limits == [10, 100])
+
+            pause.resume()
+            _ = await task.result
+            try await waitUntil { recording.limits.count >= 3 }
+            #expect(recording.limits == [10, 100, 10])
+            await model.removeFromCache()
+        }
+
+        @Test func aStreamThatItsConsumerLeavesEndsItsScopeAfterTheModelStops() async throws {
+            let recording = RecordingManager()
+            let pause = ScriptedMLXPause()
+            let model = makeModel(recording, outputs: [String(repeating: "a", count: 1000)], pause: pause)
+            let session = LanguageModelSession(model: model)
+            let task = Task {
+                for try await _ in session.streamResponse(to: "Hi.") {
+                    await pause.waitUntilReached()
+                    break
+                }
+            }
+            try await task.value
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(recording.limits == [10, 100])
+
+            pause.resume()
+            try await waitUntil { recording.limits.count >= 3 }
+            #expect(recording.limits == [10, 100, 10])
+            await model.removeFromCache()
+        }
+
+        /// MLX moves the weights to its cache when it frees them,
+        /// so clearing the cache before then would leave them there.
+        @Test(arguments: Request.allCases)
+        private func removalDuringAGenerationClearsTheCacheAfterTheModelIsReleased(_ request: Request) async throws {
+            let recording = RecordingManager()
+            let pause = ScriptedMLXPause()
+            let model = makeModel(recording, outputs: [#"{"message":"ok"}"#], pause: pause)
+            let task = Task { try await request.run(LanguageModelSession(model: model)) }
+            try await pause.waitUntilReached(by: task)
+            await model.removeFromCache()
+            #expect(recording.events == [.limit(10), .limit(100)])
+
+            pause.resume()
+            try await task.value
+            try await waitUntil { recording.events.count >= 5 }
+            #expect(recording.events == [.limit(10), .limit(100), .modelReleased, .limit(10), .clear])
         }
     }
 #endif

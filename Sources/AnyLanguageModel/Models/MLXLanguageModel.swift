@@ -111,9 +111,10 @@ import Foundation
             loader: @escaping @Sendable () async throws -> ModelContext
         ) async throws -> LoadedModelContext {
             let cacheKey = key as NSString
-            if let cached = cache.object(forKey: cacheKey),
-                case .loaded(let context) = cached.value
-            {
+            // The cache returns an autoreleased object,
+            // which would keep the model in memory after a request that never suspends.
+            let cached = autoreleasepool { cache.object(forKey: cacheKey)?.value }
+            if case .loaded(let context) = cached {
                 return context
             }
 
@@ -824,12 +825,23 @@ import Foundation
                 return id
             }
 
-            /// Ends a scope.
+            /// Ends a scope. Its work must have stopped and released the model.
             func markIdle(scope id: UUID) {
                 updateIdleCache { state in
                     state.activeScopes[id] = nil
                     if !state.activeScopes.isEmpty { setCacheLimit(state.cacheLimit) }
                 }
+            }
+
+            /// Runs an operation in a scope.
+            func withScope<T>(
+                _ configuration: GPUMemoryConfiguration,
+                isolation: isolated (any Actor)? = #isolation,
+                _ operation: () async throws -> T
+            ) async rethrows -> T {
+                let scope = markActive(configuration)
+                defer { markIdle(scope: scope) }
+                return try await operation()
             }
 
             /// Applies the idle limit and the eviction policy after a model is removed,
@@ -1268,14 +1280,6 @@ import Foundation
             setSessionCache(entry, for: session)
         }
 
-        private func beginGenerationScope() -> UUID {
-            memoryManager.markActive(gpuMemory)
-        }
-
-        private func endGenerationScope(_ id: UUID) {
-            memoryManager.markIdle(scope: id)
-        }
-
         private func mlxToolSpecs(for tools: [any Tool]) -> [ToolSpec]? {
             tools.isEmpty ? nil : tools.map { convertToolToMLXSpec($0) }
         }
@@ -1361,13 +1365,31 @@ import Foundation
             options: GenerationOptions
         ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
             try await Self.sessionGenerationGate.waitForPrewarm(session: session)
+            // The model is released when the operation returns, before the scope ends.
+            return try await memoryManager.withScope(gpuMemory) {
+                try await generateResponse(
+                    within: session,
+                    to: prompt,
+                    generating: type,
+                    schema: schema,
+                    includeSchemaInPrompt: includeSchemaInPrompt,
+                    options: options
+                )
+            }
+        }
 
+        private func generateResponse<Content>(
+            within session: LanguageModelSession,
+            to prompt: Prompt,
+            generating type: Content.Type,
+            schema: GenerationSchema,
+            includeSchemaInPrompt: Bool,
+            options: GenerationOptions
+        ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
             // Get cached or load fresh ModelContext
             let loaded = try await loadContext(modelId: modelId, hub: hub, directory: directory)
             defer { withExtendedLifetime(loaded) {} }
             let context = loaded.context
-            let generationScope = beginGenerationScope()
-            defer { endGenerationScope(generationScope) }
 
             // Map AnyLanguageModel GenerationOptions to MLX GenerateParameters
             let generateParameters = toGenerateParameters(options)
@@ -1453,15 +1475,13 @@ import Foundation
                         break
                     }
                 }
-                // The stream ends early when the task is cancelled,
-                // so the text is incomplete and stays out of the transcript.
                 // Generation goes on for a moment after the stream ends,
                 // so wait until it stops using the model and cache.
+                await resolved.task.value
+                // The stream ends early when the task is cancelled,
+                // so the text is incomplete and stays out of the transcript.
                 // The cache may hold part of the response, so it isn't stored.
-                if Task.isCancelled {
-                    await resolved.task.value
-                    throw CancellationError()
-                }
+                try Task.checkCancellation()
                 if let rejectedToolCall {
                     throw MLXLMCommon.RejectedToolCallError(rejectedToolCall)
                 }
@@ -1670,20 +1690,10 @@ import Foundation
 
             let stream: AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> = .init {
                 continuation in
-                let didEndScope = Locked(false)
                 let didReleaseGenerationSlot = Locked(false)
                 let generationScope = memoryManager.markActive(gpuMemory)
 
                 let task = Task { @Sendable in
-                    func finishScope() {
-                        didEndScope.withLock { done in
-                            if !done {
-                                memoryManager.markIdle(scope: generationScope)
-                                done = true
-                            }
-                        }
-                    }
-
                     func finishGenerationSlot() {
                         didReleaseGenerationSlot.withLock { done in
                             if !done {
@@ -1693,6 +1703,7 @@ import Foundation
                         }
                     }
 
+                    var failure: (any Error)?
                     do {
                         // The stream can end during the wait, and another request can take the session.
                         try await Self.sessionGenerationGate.waitForPrewarm(session: session)
@@ -1795,15 +1806,14 @@ import Foundation
                                     yieldSnapshot()
                                 }
                             }
-                            // As in `respond`, the stream ends early when the task is cancelled,
+                            // Leaving the loop at the check above doesn't end the stream,
+                            // so generation would go on to its last token.
+                            if Task.isCancelled { resolved.task.cancel() }
+                            // As in `respond`, generation goes on for a moment after the stream ends.
+                            await resolved.task.value
+                            // The stream ends early when the task is cancelled,
                             // so the round is incomplete, and the cache may hold part of it.
-                            if Task.isCancelled {
-                                // Leaving the loop at the check above doesn't end the stream,
-                                // so generation would go on to its last token.
-                                resolved.task.cancel()
-                                await resolved.task.value
-                                throw CancellationError()
-                            }
+                            try Task.checkCancellation()
                             if let rejectedToolCall {
                                 throw MLXLMCommon.RejectedToolCallError(rejectedToolCall)
                             }
@@ -1869,26 +1879,19 @@ import Foundation
                                 yieldSnapshot()
                             }
                         }
-
-                        finishScope()
-                        finishGenerationSlot()
-                        continuation.finish()
                     } catch {
-                        finishScope()
-                        finishGenerationSlot()
-                        continuation.finish(throwing: error)
+                        failure = error
                     }
+                    // The model isn't in use here, even if the consumer has cancelled the stream.
+                    memoryManager.markIdle(scope: generationScope)
+                    finishGenerationSlot()
+                    continuation.finish(throwing: failure)
                 }
                 continuation.onTermination = { _ in
                     // Cancel before another request can start on the session,
                     // so that the task doesn't store its cache over the request's.
+                    // The task ends the memory scope when the model stops.
                     task.cancel()
-                    didEndScope.withLock { done in
-                        if !done {
-                            memoryManager.markIdle(scope: generationScope)
-                            done = true
-                        }
-                    }
                     didReleaseGenerationSlot.withLock { done in
                         if !done {
                             Self.releaseGenerationSlot(for: session)
@@ -1926,8 +1929,8 @@ import Foundation
             let hub = self.hub
             let directory = self.directory
 
-            let generationScope = beginGenerationScope()
-            defer { endGenerationScope(generationScope) }
+            let generationScope = memoryManager.markActive(gpuMemory)
+            defer { memoryManager.markIdle(scope: generationScope) }
 
             do {
                 let loaded = try await loadContext(modelId: modelId, hub: hub, directory: directory)
