@@ -39,24 +39,28 @@ import Foundation
         /// Afterward, `store` has only images of this input,
         /// so one that has left the conversation is released.
         /// The first ones that fit in `limit` bytes are kept, in the form in which they were loaded.
+        /// One that might be cut off isn't kept, so the next prompt loads it again.
         func loadingWebImages(
             keepingIn store: Locked<[URL: Data]>,
             limit: Int = 64 * 1024 * 1024
         ) async throws -> Self {
             var input = self
-            var known = store.withLock { $0 }
+            var known = store.withLock { $0.mapValues { WebImage.Download(data: $0, isComplete: true) } }
             var kept: [URL: Data] = [:]
             // After an error too, so another attempt doesn't load the same images again.
             defer { store.withLock { $0 = kept } }
             for (index, image) in images.enumerated() {
                 guard case .url(let url) = image.source, WebImage.isWebURL(url) else { continue }
                 let address = url.absoluteURL
-                if known[address] == nil { known[address] = try await WebImage.data(at: url) }
-                guard let data = known[address], let loaded = CIImage(data: data) else {
+                if known[address] == nil { known[address] = try await WebImage.download(at: url) }
+                guard let download = known[address], let loaded = CIImage(data: download.data) else {
                     throw WebImageError(url: url)
                 }
                 input.images[index].source = .ciImage(loaded)
-                if kept.values.reduce(data.count, { $0 + $1.count }) <= limit { kept[address] = data }
+                let data = download.data
+                if download.isComplete, kept.values.reduce(data.count, { $0 + $1.count }) <= limit {
+                    kept[address] = data
+                }
             }
             return input
         }

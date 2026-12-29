@@ -15,28 +15,37 @@
             ["http", "https"].contains(url.scheme?.lowercased())
         }
 
+        struct Download: Sendable {
+            var data: Data
+            /// Whether the data is known to be all of the image.
+            ///
+            /// Loading reports no error when a server closes a response early that has no `Content-Length`,
+            /// or closes a chunked one between two chunks. Image decoders accept the part that arrived.
+            var isComplete: Bool
+        }
+
         /// Returns the data at a web URL, or `nil` if it can't be loaded.
         ///
         /// Cancelling the calling task cancels the request, and this method throws `CancellationError`.
-        static func data(at url: URL) async throws -> Data? {
-            let (results, continuation) = AsyncStream<Data?>.makeStream()
+        static func download(at url: URL) async throws -> Download? {
+            let (results, continuation) = AsyncStream<Download?>.makeStream()
             let cancel = start(url) {
                 continuation.yield($0)
                 continuation.finish()
             }
             continuation.onTermination = { _ in cancel() }
-            var data: Data?
-            for await result in results { data = result }
+            var download: Download?
+            for await result in results { download = result }
             try Task.checkCancellation()
-            return data
+            return download
         }
 
         /// Returns the data at a web URL, or `nil` if it can't be loaded, and blocks the calling thread until then.
         static func dataBlocking(at url: URL) -> Data? {
             let result = Locked<Data?>(nil)
             let semaphore = DispatchSemaphore(value: 0)
-            _ = start(url) { data in
-                result.withLock { $0 = data }
+            _ = start(url) { download in
+                result.withLock { $0 = download?.data }
                 semaphore.signal()
             }
             semaphore.wait()
@@ -71,7 +80,7 @@
         /// and watchOS doesn't have it.
         private static func start(
             _ url: URL,
-            completion: @escaping @Sendable (Data?) -> Void
+            completion: @escaping @Sendable (Download?) -> Void
         ) -> @Sendable () -> Void {
             // An earlier version could leave the image in a cache, so no cache is read either.
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
@@ -100,9 +109,9 @@
         /// a `URLProtocol` can answer with the policy `.allowed`.
         fileprivate final class Load: NSObject {
             private let received = Locked<(response: URLResponse?, data: Data)>((nil, Data()))
-            private let completion: @Sendable (Data?) -> Void
+            private let completion: @Sendable (Download?) -> Void
 
-            init(completion: @escaping @Sendable (Data?) -> Void) { self.completion = completion }
+            init(completion: @escaping @Sendable (Download?) -> Void) { self.completion = completion }
 
             fileprivate func start(_ response: URLResponse) { received.withLock { $0 = (response, Data()) } }
 
@@ -110,8 +119,13 @@
 
             fileprivate func finish(_ error: (any Error)?) {
                 let (response, data) = received.withLock { $0 }
-                let isErrorResponse = (response as? HTTPURLResponse).map { $0.statusCode >= 400 } ?? false
-                completion(error == nil && !isErrorResponse ? data : nil)
+                let http = response as? HTTPURLResponse
+                guard error == nil, http.map({ $0.statusCode < 400 }) ?? true else { return completion(nil) }
+                let length = http?.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init)
+                // The length is that of the encoded data. Loading compares it, but a `URLProtocol` might not.
+                let isEncoded = http?.value(forHTTPHeaderField: "Content-Encoding") != nil
+                let isComplete = isEncoded ? length != nil : length == data.count
+                completion(Download(data: data, isComplete: isComplete))
             }
         }
     }

@@ -241,7 +241,7 @@
             let server = try LoopbackServer(.silence)
             defer { server.stop() }
             let url = server.url
-            let load = Task { try await WebImage.data(at: url) }
+            let load = Task { try await WebImage.download(at: url) }
             try await waitUntil { !server.requests.isEmpty }
 
             load.cancel()
@@ -317,6 +317,57 @@
 
                 #expect(server.requests.count == 1)
                 #expect(missing.requests.count == 2)
+            }
+
+            private static func response(_ fields: String, _ body: Data) -> (fields: String, body: Data) {
+                ("Content-Type: image/gif\r\n" + fields, body)
+            }
+
+            /// Neither response ends with an error, and an image without its last byte can be decoded.
+            @Test(arguments: [false, true])
+            func aCutOffImageIsLoadedAgain(isChunked: Bool) async throws {
+                let gif = Data(Self.gif.utf8)
+                let cut = gif.dropLast()
+                let chunk = Data("\(String(cut.count, radix: 16))\r\n".utf8) + cut + Data("\r\n".utf8)
+                let server = try LoopbackServer(
+                    .closing([
+                        isChunked ? Self.response("Transfer-Encoding: chunked\r\n", chunk) : Self.response("", cut),
+                        Self.response("Content-Length: \(gif.count)\r\n", gif),
+                    ])
+                )
+                defer { server.stop() }
+                let store = Locked<[URL: Data]>([:])
+
+                try await load([server.url, server.url], keepingIn: store)
+                #expect(server.requests.count == 1)
+                #expect(store.withLock { $0 }.isEmpty)
+
+                for _ in 0 ..< 2 { try await load([server.url], keepingIn: store) }
+                #expect(server.requests.count == 2)
+                #expect(store.withLock { Array($0.values) } == [gif])
+            }
+
+            /// The length of a compressed response is that of the compressed data.
+            @Test func aCompressedImageIsKept() async throws {
+                let gif = Data(Self.gif.utf8)
+                // A gzip header, one stored block, the checksum, and the size.
+                let size = [UInt8(gif.count), 0]
+                let checksum: [UInt8] = [0xD3, 0x2F, 0xD2, 0x49]
+                let body =
+                    Data([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF, 1] + size + size.map { ~$0 }) + gif
+                    + Data(checksum + size + [0, 0])
+                let server = try LoopbackServer(
+                    .closing([
+                        Self.response("Content-Encoding: gzip\r\nContent-Length: \(body.count)\r\n", body)
+                    ])
+                )
+                defer { server.stop() }
+                let store = Locked<[URL: Data]>([:])
+
+                for _ in 0 ..< 2 { try await load([server.url], keepingIn: store) }
+
+                #expect(server.requests.count == 1)
+                #expect(store.withLock { Array($0.values) } == [gif])
             }
 
             @Test func imagesPastTheLimitArentKept() async throws {

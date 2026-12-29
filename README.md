@@ -415,6 +415,9 @@ it doesn't store the image or its URL in a URL cache.
 An MLX model loads a web image once
 and keeps it in the session's memory while the conversation has it,
 up to 64 MB for all images.
+If the server doesn't send a `Content-Length`,
+the image might be cut off,
+so the model loads it again for each turn and each round of tool calls.
 
 `SystemLanguageModel` and `FoundationLanguageModel` bridge prompt attachments
 to Foundation Models only in apps built with Swift 6.4 or later
