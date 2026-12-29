@@ -68,10 +68,12 @@ struct StructuredGenerationMergedTokenTests {
             ("\" ]", nil, "\"]"),
             (".\"", ".", "\""),
             (".\",\"", ".", "\",\""),
+            ("\\\"\"", "\\\"", "\""),
+            ("\\\\\",", "\\\\", "\","),
         ] as [(String, String?, String)]
     )
     func stringEndsKeepTheContentBeforeTheQuotationMark(text: String, content: String?, structure: String) throws {
-        let texts = Self.bare + [text]
+        let texts = Self.bare + ["\\\"", "\\\\", text]
         let backend = backend(texts)
         let end = try #require(StructuredGenerationTokenSets(backend: backend).stringEnds[texts.count - 1])
         #expect(end.content.map { texts[$0] } == content)
@@ -212,6 +214,78 @@ struct StructuredGenerationMergedTokenTests {
         #expect(run.decoded == run.output)
     }
 
+    // MARK: - Escape sequences
+
+    @Test(
+        arguments: [
+            (["a", "\\n", "\\n", "b", "\""], "a\n\nb"),
+            (["\\", "n", "\\", "t", "\\", "r", "\\", "/", "\""], "\n\t\r/"),
+            (["\\\"", "a", "\\", "\"", "\""], "\"a\""),
+            ([" \\", "\\", "\\\\", "\"}"], " \\\\"),
+            (["a", "\\\",", "b", "\\\"\""], "a\",b\""),
+        ]
+    )
+    func stringHasEscapeSequences(samples: [String], value: String) async throws {
+        let merged = ["\\", " \\", "\\n", "\\\"", "\\\\", "\\\",", "\\\"\"", "\"}", "n", "t", "r", "/"]
+        let run = try await generate(string, merged: merged, samples: samples)
+        #expect(try JSONDecoder().decode(String.self, from: Data(run.output.utf8)) == value)
+        #expect(run.decoded == run.output)
+    }
+
+    /// After a backslash, only a character that JSON can escape follows.
+    @Test(arguments: ["a", "na", " n", "\"}", ","])
+    func otherTokensDoNotFollowABackslash(text: String) async throws {
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(string, merged: ["\\", "n", "na", " n", "\"}"], samples: ["\\", text])
+        }
+    }
+
+    /// The string can use 4 of 6 tokens, so an escape sequence can't start with the last one.
+    @Test func escapeSequenceIsCompleteWhenTheStringReachesItsLimit() async throws {
+        let whole = try await generate(string, merged: ["\\", "n"], samples: ["a", "a", "\\", "n"], budget: 6)
+        #expect(whole.output == #""aa\n""#)
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(string, merged: ["\\", "n"], samples: ["a", "a", "a", "\\"], budget: 6)
+        }
+    }
+
+    /// Some decoders drop the leading space of a token that they decode alone,
+    /// so `▁n` looks like the end of an escape sequence.
+    @Test func escapeSequenceHasNoSpace() throws {
+        let pieces = Self.bare + ["\\", "n", "▁n"]
+        var backend = backend(pieces.map { $0.replacingOccurrences(of: "▁", with: "") })
+        backend.decodeTogether = { tokens in
+            let text = tokens.map { pieces[$0] }.joined().replacingOccurrences(of: "▁", with: " ")
+            return text.hasPrefix(" ") ? String(text.dropFirst()) : text
+        }
+        let ends = StructuredGenerationTokenSets(backend: backend).stringEscapeEnds
+        #expect(ends == [0, 12, 13])
+    }
+
+    @Test func randomStringsAreValidJSON() async throws {
+        let merged = ["\\", "n", " n", "\\n", "\\\"", ".\\", "\\\\\"", "\\\",", "\",", "\"]", ".\"", " "]
+        for seed in 1 ... 300 {
+            let backend = RandomBackend(texts: Self.bare + merged, budget: 100, seed: UInt64(seed))
+            var generator = try ConstrainedJSONGenerator(
+                backend: backend,
+                schema: GenerationSchema(root: array(of: string), defs: [:])
+            )
+            let output = try await generator.generate()
+            #expect(output == backend.decoded.withLock { $0 })
+            #expect(throws: Never.self) { try JSONDecoder().decode([String].self, from: Data(output.utf8)) }
+        }
+    }
+
+    @Test func patternDescribesTheValueAndNotItsJSON() async throws {
+        let pattern = GenerationSchema.Node.string(.init(description: nil, pattern: "^a\n\"b\"$", enumChoices: nil))
+        let run = try await generate(
+            pattern,
+            merged: ["\\n", "\\\""],
+            samples: ["a", "\\n", "\\\"", "b", "\\\"", "\""]
+        )
+        #expect(run.output == #""a\n\"b\"""#)
+    }
+
     // MARK: - Arrays
 
     @Test func endOfAnItemShowsWhetherTheArrayContinues() async throws {
@@ -267,6 +341,7 @@ struct StructuredGenerationMergedTokenTests {
         let merged = [
             "\",", "\"}", "\"]", "\"},", "\"}]", "\",\"", ".\"", ".\",", ".\"}", "a\"]", " ", " a", " .\"",
             ",\"", "],", "]}", "},", "\n", "[\"", "{\"", "[]", "-", "0", "-1", "tru", "e", "fals", "null",
+            "\\", "n", "\\n", "\\\"", ".\\", "\\\\\"",
         ]
         let schema = array(
             of: .object(

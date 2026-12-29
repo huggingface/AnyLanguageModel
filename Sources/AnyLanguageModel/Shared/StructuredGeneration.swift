@@ -64,7 +64,12 @@ struct StructuredGenerationTokenSets: Sendable {
         let structure: String
     }
 
+    /// Tokens of string content whose escape sequences, like `\n` or `\"`, are complete.
     let stringContent: Set<Int>
+    /// Tokens of string content that end with the backslash of an escape sequence.
+    let stringEscapeStarts: Set<Int>
+    /// Tokens of the one character that completes an escape sequence.
+    let stringEscapeEnds: Set<Int>
     /// Tokens of valid string content, possibly none, then `"`,
     /// then only JSON structure and whitespace.
     let stringEnds: [Int: StringEnd]
@@ -84,6 +89,8 @@ struct StructuredGenerationTokenSets: Sendable {
     init<Backend: TokenBackend>(backend: Backend) {
         let allowedWhitespace: Set<Character> = [" ", "\t", "\n"]
         var strings = Set<Int>()
+        var escapeStarts = Set<Int>()
+        var escapeEnds = Set<Int>()
         var integers = Set<Int>()
         var decimals = Set<Int>()
         var decimalStarts = Set<Int>()
@@ -99,7 +106,8 @@ struct StructuredGenerationTokenSets: Sendable {
             if backend.isSpecialToken(token) { continue }
             guard let text = backend.tokenText(token), let first = text.first else { continue }
 
-            if text.allSatisfy({ $0.isValidJSONStringCharacter }) {
+            switch Self.stringContent(text) {
+            case .complete:
                 if !text.allSatisfy({ $0.isWhitespace })
                     || (text.count == 1 && allowedWhitespace.contains(first))
                 {
@@ -110,8 +118,13 @@ struct StructuredGenerationTokenSets: Sendable {
                         contentTokens[text, default: []].append(token)
                     }
                 }
-            } else if text.contains("\"") {
-                quoted.append(token)
+            case .startsEscape:
+                escapeStarts.insert(token)
+            case nil:
+                if text.contains("\"") { quoted.append(token) }
+            }
+            if text.count == 1, Self.escapedCharacters.contains(first), !backend.isByteToken(token) {
+                escapeEnds.insert(token)
             }
 
             let hasDigit = text.contains { Self.isASCIIDigit($0) }
@@ -139,6 +152,13 @@ struct StructuredGenerationTokenSets: Sendable {
         }
 
         self.stringContent = strings
+        // A space that a decoder drops, or that a vocabulary puts before each quotation mark,
+        // can't be between a backslash and its character.
+        if !escapeStarts.isEmpty, let quote = try? backend.tokenize("\"").first {
+            escapeEnds = escapeEnds.filter { backend.text(of: [$0], after: quote).count == 1 }
+        }
+        self.stringEscapeEnds = escapeEnds
+        self.stringEscapeStarts = escapeEnds.isEmpty ? [] : escapeStarts
         self.stringEnds = Self.stringEnds(among: quoted, contentTokens: contentTokens, backend: backend)
         self.integerContent = integers
         self.decimalContent = decimals
@@ -155,6 +175,32 @@ struct StructuredGenerationTokenSets: Sendable {
         structureStarts[character] ?? []
     }
 
+    /// The characters that can follow the backslash of an escape sequence.
+    ///
+    /// JSON also has escape sequences for the backspace, the form feed, and code points, which text doesn't need.
+    private static let escapedCharacters: Set<Character> = ["\"", "\\", "/", "n", "r", "t"]
+
+    private enum StringContent {
+        case complete
+        case startsEscape
+    }
+
+    /// Returns how `text` ends as the content of a JSON string, or `nil` when it isn't such content.
+    private static func stringContent(_ text: some StringProtocol) -> StringContent? {
+        var isEscaped = false
+        for character in text {
+            if isEscaped {
+                guard escapedCharacters.contains(character) else { return nil }
+                isEscaped = false
+            } else if character == "\\" {
+                isEscaped = true
+            } else if !character.isValidJSONStringCharacter {
+                return nil
+            }
+        }
+        return isEscaped ? .startsEscape : .complete
+    }
+
     private static func stringEnds<Backend: TokenBackend>(
         among tokens: [Int],
         contentTokens: [String: [Int]],
@@ -165,7 +211,9 @@ struct StructuredGenerationTokenSets: Sendable {
         for token in tokens where token != quote {
             // Decoders can drop the leading space of a token that they decode alone.
             let text = backend.text(of: [token], after: quote)
-            guard let mark = text.firstIndex(of: "\"") else { continue }
+            // The first quotation mark after complete content ends the string. Another one is escaped.
+            let mark = text.indices.first { text[$0] == "\"" && stringContent(text[..<$0]) == .complete }
+            guard let mark else { continue }
             let content = String(text[..<mark])
             let rest = text[mark...]
             guard rest.allSatisfy({ $0.isWhitespace || "\",:{}[]".contains($0) }) else { continue }
@@ -288,7 +336,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         self.numberTerminators = tokens.numberEnds.union(structuralTokens).subtracting(backend.endTokens)
         self.stringTerminators = Set(tokens.stringEnds.filter { $0.value.content == nil }.keys)
 
-        let stringContentTokens = tokens.stringContent.subtracting(backend.endTokens)
+        let stringContentTokens = tokens.stringContent.union(tokens.stringEscapeStarts).subtracting(backend.endTokens)
         self.stringInitialAllowedTokens = stringContentTokens
         self.stringContinuationAllowedTokens =
             stringContentTokens
@@ -375,12 +423,20 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         return min(max(limit, StructuredGenerationSizes.stringTokens), backend.remainingTokens - 1)
     }
 
+    /// Generates the content of a string, escaped for JSON, which is also the text that the model sees.
     private mutating func generateFreeString(maxTokens: Int) async throws -> String {
         var tokens: [Int] = []
         var end: StructuredGenerationTokenSets.StringEnd?
+        var isEscaped = false
 
         while backend.remainingTokens > 0, tokens.count < maxTokens {
-            let allowed = tokens.isEmpty ? stringInitialAllowedTokens : stringContinuationAllowedTokens
+            var allowed = tokens.isEmpty ? stringInitialAllowedTokens : stringContinuationAllowedTokens
+            if isEscaped {
+                allowed = self.tokens.stringEscapeEnds
+            } else if tokens.count == maxTokens - 1 {
+                // An escape sequence that starts here couldn't be complete.
+                allowed.subtract(self.tokens.stringEscapeStarts)
+            }
             let token = try await backend.sample(from: allowed)
             if backend.endTokens.contains(token) {
                 throw ConstrainedGenerationError.earlyTermination(
@@ -388,9 +444,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 )
             }
             // Only the content before the quotation mark is decoded. The caller writes the mark.
-            end = self.tokens.stringEnds[token]
+            end = isEscaped ? nil : self.tokens.stringEnds[token]
             guard let content = end == nil ? token : end?.content else { break }
             tokens.append(content)
+            isEscaped = !isEscaped && self.tokens.stringEscapeStarts.contains(content)
             try await backend.decode(content)
             if end != nil { break }
         }
@@ -1151,12 +1208,15 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             }
             output += try await generateStringChoice(choices).json
         } else {
-            // A free string has no characters that need escaping.
             let content = try await generateFreeString(maxTokens: maxFreeStringTokens())
-            if let pattern = node.pattern, let regex, !matchesPattern(content, regex: regex) {
-                throw ConstrainedGenerationError.patternMismatch(
-                    "Value '\(content)' does not match pattern '\(pattern)'"
-                )
+            if let pattern = node.pattern, let regex {
+                // The pattern describes the value, not its JSON text.
+                let value = try JSONDecoder().decode(String.self, from: Data("\"\(content)\"".utf8))
+                guard matchesPattern(value, regex: regex) else {
+                    throw ConstrainedGenerationError.patternMismatch(
+                        "Value '\(value)' does not match pattern '\(pattern)'"
+                    )
+                }
             }
             output += content
         }
