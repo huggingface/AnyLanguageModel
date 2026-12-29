@@ -17,9 +17,11 @@ extension GenerationSchema {
         return schema.schemaPrompt()
     }
 
-    /// The schema in words, with its JSON Schema: inlined, as a model reads it best, or, when it
+    /// The schema in words. One number or Boolean without a description or range needs no more,
+    /// also when it can be null. Any other schema comes with its JSON Schema: inlined, as a model reads it best, or, when it
     /// can't be, as a recursive schema can't, as it's encoded, with its definitions.
     func schemaPrompt() -> String {
+        if let valuePrompt = valuePrompt() { return valuePrompt }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let inlined = try? inlinedJSONSchema(constantsAsEnums: false)
@@ -48,6 +50,47 @@ extension GenerationSchema {
             header += ". Allowed values: \(enumString)"
         }
         return "\(header):\n\(schemaJSON)"
+    }
+
+    /// What to say of a schema for one number or Boolean: what to write, before any schema.
+    ///
+    /// A model that reads a schema and "valid JSON" can start its answer with a code fence.
+    /// Structured generation allows only the value, so the model then writes an unlikely one.
+    ///
+    /// - Returns: The text, or `nil` when the root is another kind of value.
+    private func valuePrompt() -> String? {
+        if case .anyOf(let choices) = resolvedRoot, choices.count == 2, choices.contains(.null),
+            let value = choices.first(where: { $0 != .null }),
+            // A union that refers to itself can't be inlined, and this would follow it without end.
+            (try? inlinedJSONSchema()) != nil,
+            let prompt = GenerationSchema(root: value, defs: defs).valuePrompt(), !prompt.contains("\n")
+        {
+            // The value can be such a union too.
+            let ending = ", or null if there is none."
+            return prompt.hasSuffix(ending) ? prompt : prompt.dropLast() + ending
+        }
+        let header: String
+        let isBare: Bool
+        switch resolvedRoot {
+        case .boolean:
+            return "Respond with only true or false."
+        case .number(.integer(let description, let bounds)):
+            header = "Respond with only the integer."
+            isBare = description?.isEmpty != false && bounds == .unbounded
+        case .number(.floatingPoint(let description, let bounds)):
+            header = "Respond with only the number."
+            isBare = description?.isEmpty != false && bounds == .unbounded
+        default:
+            return nil
+        }
+        if isBare { return header }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard let schema = try? inlinedJSONSchema(constantsAsEnums: false),
+            let data = try? encoder.encode(schema)
+        else { return header }
+        return "\(header) It must match this schema:\n\(String(decoding: data, as: UTF8.self))"
     }
 }
 
