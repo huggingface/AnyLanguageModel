@@ -1862,6 +1862,9 @@ import Foundation
             }
 
             mutating func decode(_ token: Int) async throws {
+                #if DEBUG
+                    LlamaTestHooks.beforeEvaluation.withLock { $0 }?()
+                #endif
                 try LlamaLifecycle.shared.stopIfExiting()
                 try Task.checkCancellation()
                 let llamaToken = llama_token(token)
@@ -2279,7 +2282,11 @@ import Foundation
                 let capacity = min(Int(batchSize), Int(llama_n_batch(context)))
                 var start = startIndex
                 while start < promptTokens.count {
+                    #if DEBUG
+                        LlamaTestHooks.beforeEvaluation.withLock { $0 }?()
+                    #endif
                     try LlamaLifecycle.shared.stopIfExiting()
+                    try Task.checkCancellation()
                     let count = min(capacity, promptTokens.count - start)
                     guard
                         Self.fillBatch(
