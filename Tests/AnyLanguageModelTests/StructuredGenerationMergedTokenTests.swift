@@ -164,6 +164,70 @@ struct StructuredGenerationMergedTokenTests {
         #expect(bare[1]?.content == 3)
     }
 
+    @Test(arguments: ["—", "…", "’", "“", "°", "€", "。", "。”", "\u{94D}"])
+    func stringHasPunctuationAndSymbols(text: String) async throws {
+        let samples = text.contains("”") ? ["a", "“", "b", text, "\""] : ["a", text, "b", "\""]
+        let run = try await generate(string, merged: Array(Set(["“", text])), samples: samples)
+        #expect(run.output == "\"" + samples.dropLast().joined() + "\"")
+        #expect(run.decoded == run.output)
+    }
+
+    /// Small models write `”` to end a string that starts with `"`, and the text then runs on.
+    @Test(arguments: [
+        ["a", "”"], ["a", ".”"], ["a", "”\""], ["“", "a", "”", "”"], ["”", "a", "”", "”"], ["1", "a", "”"],
+    ])
+    func quotationEndsOnlyAfterItStarts(samples: [String]) async throws {
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(string, merged: ["“", "”", ".”", "”\""], samples: samples + ["\""])
+        }
+    }
+
+    @Test(arguments: [["“", "a", "”"], ["a", "„", "b", "“"], ["“a", ".”"], ["“", "“", "a", "”", "”"], ["“a”"]])
+    func quotationsAreStringContent(samples: [String]) async throws {
+        let run = try await generate(string, merged: ["“", "”", "„", "“a", ".”", "“a”"], samples: samples + ["\""])
+        #expect(run.output == "\"" + samples.joined() + "\"")
+    }
+
+    /// Swedish and Finnish quotations start with `”` too.
+    @Test(arguments: [
+        ["”", "a", "”"], ["a", " ", "”", "b", "”"], ["a", " ”", "b", ".”"], ["a", "\\n", "”", "b", "”"],
+        ["”", "a", "”", " ", "”", "b", "”"],
+    ])
+    func quotationStartsWithItsClosingMark(samples: [String]) async throws {
+        let run = try await generate(string, merged: ["”", " ", " ”", ".”", "\\n"], samples: samples + ["\""])
+        #expect(run.output == "\"" + samples.joined() + "\"")
+    }
+
+    /// Llama 2 has a token for `▁”`, whose space its decoder drops.
+    @Test func quotationMarkKeepsItsSpace() {
+        let pieces = Self.bare + ["▁”"]
+        var backend = backend(pieces.map { $0.replacingOccurrences(of: "▁", with: "") })
+        backend.decodeTogether = { tokens in
+            let text = tokens.map { pieces[$0] }.joined().replacingOccurrences(of: "▁", with: " ")
+            return text.hasPrefix(" ") ? String(text.dropFirst()) : text
+        }
+        let tokens = StructuredGenerationTokenSets(backend: backend)
+        #expect(tokens.quotationTexts == [12: " ”"])
+        #expect(tokens.misplacedQuotationMarks(in: .other).isEmpty)
+    }
+
+    /// Without that mark, a model would write `’`, which stands for feet.
+    @Test(arguments: [["1", "2", "”"], ["1", "½", "”"], ["2”"], ["a", "2”", " ", "b"], ["1", "”.", "b"]])
+    func inchesFollowADigit(samples: [String]) async throws {
+        let run = try await generate(string, merged: ["”", "½", "2”", "”.", " "], samples: samples + ["\""])
+        #expect(run.output == "\"" + samples.joined() + "\"")
+    }
+
+    /// DeepSeek-R1 models mark the start of a turn with these tokens, which their tokenizers don't list as special.
+    @Test(arguments: ["<｜User｜>", "<｜Assistant｜>"])
+    func roleMarkerIsNotStringContent(marker: String) async throws {
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(string, merged: [marker], samples: ["a", marker, "\""])
+        }
+        let run = try await generate(string, merged: [marker, "｜"], samples: ["a", "｜", "b", "\""])
+        #expect(run.output == "\"a｜b\"")
+    }
+
     private func backend(_ texts: [String]) -> MockTokenBackend {
         MockTokenBackend(
             tokenToText: Dictionary(uniqueKeysWithValues: texts.enumerated().map { ($0.offset, $0.element) }),

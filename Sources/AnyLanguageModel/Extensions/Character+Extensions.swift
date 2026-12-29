@@ -1,25 +1,11 @@
 extension Character {
-    static let jsonQuoteScalars: Set<UInt32> = [0x22, 0x201C, 0x201D, 0x2018, 0x2019]
-    static let jsonAllowedWhitespaceCharacters: Set<Character> = [" ", "\t", "\n"]
-
-    var containsEmojiScalar: Bool {
-        unicodeScalars.contains { scalar in
-            scalar.properties.isEmojiPresentation || scalar.properties.isEmoji
-        }
-    }
-
+    /// Whether a JSON string that a model writes can have this character without an escape sequence.
+    ///
+    /// A replacement character marks a token that has only a part of a character.
     var isValidJSONStringCharacter: Bool {
-        guard self != "\\" else { return false }
-        guard let scalar = unicodeScalars.first, scalar.value >= 0x20 else { return false }
-        guard !Self.jsonQuoteScalars.contains(scalar.value) else { return false }
-
-        if let ascii = asciiValue {
-            let char = Character(UnicodeScalar(ascii))
-            if Self.jsonAllowedWhitespaceCharacters.contains(char) { return true }
-            return isLetter || isNumber || (isASCII && (isPunctuation || isSymbol))
+        // A combining mark joins the quotation mark or the backslash before it into one character.
+        unicodeScalars.allSatisfy { scalar in
+            scalar != "\"" && scalar != "\\" && scalar != "\u{FFFD}" && scalar.properties.generalCategory != .control
         }
-
-        // Allow non-ASCII letters/numbers and emoji, but disallow non-ASCII punctuation (e.g. "】")
-        return isLetter || isNumber || containsEmojiScalar
     }
 }

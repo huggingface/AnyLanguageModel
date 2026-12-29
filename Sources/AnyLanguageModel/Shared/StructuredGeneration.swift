@@ -73,6 +73,12 @@ struct StructuredGenerationTokenSets: Sendable {
     /// Tokens of valid string content, possibly none, then `"`,
     /// then only JSON structure and whitespace.
     let stringEnds: [Int: StringEnd]
+    /// The text of each token that starts or ends a curly quotation.
+    let quotationTexts: [Int: String]
+    /// Tokens of string content that end with a digit.
+    let digitEnds: Set<Int>
+    /// Tokens of string content that end with whitespace.
+    let whitespaceEnds: Set<Int>
     let integerContent: Set<Int>
     let decimalContent: Set<Int>
     /// The text of each token in ``decimalContent``, which has every token in ``integerContent`` too.
@@ -122,11 +128,16 @@ struct StructuredGenerationTokenSets: Sendable {
         var structures: [Character: Set<Int>] = ["\"": [], "{": [], "[": [], ",": [], "]": [], "}": []]
         var contentTokens: [String: [Int]] = [:]
         var quoted: [Int] = []
+        var quotationTexts: [Int: String] = [:]
+        var digitEnds = Set<Int>()
+        var whitespaceEnds = Set<Int>()
         strings.reserveCapacity(backend.vocabSize / 4)
 
         for token in 0 ..< backend.vocabSize {
             if backend.isSpecialToken(token) { continue }
             guard let text = backend.tokenText(token), let first = text.first else { continue }
+            // DeepSeek tokenizers don't list all their markers, such as `<｜User｜>`, as special.
+            if text.hasPrefix("<｜"), text.hasSuffix("｜>") { continue }
 
             switch Self.stringContent(text) {
             case .complete:
@@ -134,6 +145,11 @@ struct StructuredGenerationTokenSets: Sendable {
                     || (text.count == 1 && allowedWhitespace.contains(first))
                 {
                     strings.insert(token)
+                    switch QuotationContext(after: text) {
+                    case .digit: digitEnds.insert(token)
+                    case .whitespace: whitespaceEnds.insert(token)
+                    case .other: break
+                    }
                     // Models read a byte token only in a character without a token of its own.
                     // In place of the normal token, it makes them continue with unrelated text.
                     if text.utf8.count > 1 || !backend.isByteToken(token) {
@@ -147,6 +163,10 @@ struct StructuredGenerationTokenSets: Sendable {
             }
             if text.count == 1, Self.escapedCharacters.contains(first), !backend.isByteToken(token) {
                 escapeEnds.insert(token)
+            }
+
+            if text.unicodeScalars.contains(where: { $0 == "“" || $0 == "„" || $0 == "”" }) {
+                quotationTexts[token] = text
             }
 
             let hasDigit = text.contains { Self.isASCIIDigit($0) }
@@ -191,6 +211,15 @@ struct StructuredGenerationTokenSets: Sendable {
         }
         self.stringEscapeEnds = escapeEnds
         self.stringEscapeStarts = escapeEnds.isEmpty ? [] : escapeStarts
+        // Decoders can drop the leading space of a token that they decode alone.
+        if !quotationTexts.isEmpty, let quote = try? backend.tokenize("\"").first {
+            quotationTexts = Dictionary(
+                uniqueKeysWithValues: quotationTexts.keys.map { ($0, backend.text(of: [$0], after: quote)) }
+            )
+        }
+        self.quotationTexts = quotationTexts
+        self.digitEnds = digitEnds
+        self.whitespaceEnds = whitespaceEnds
         self.stringEnds = Self.stringEnds(among: quoted, contentTokens: contentTokens, backend: backend)
         self.integerContent = integers
         self.decimalContent = decimals
@@ -216,6 +245,54 @@ struct StructuredGenerationTokenSets: Sendable {
     ///
     /// JSON also has escape sequences for the backspace, the form feed, and code points, which text doesn't need.
     private static let escapedCharacters: Set<Character> = ["\"", "\\", "/", "n", "r", "t"]
+
+    /// What comes before a curly quotation mark, which shows what a `”` without an open quotation is.
+    enum QuotationContext: CaseIterable {
+        /// A `”` after a digit stands for inches or seconds.
+        case digit
+        /// A `”` after whitespace, or at the start of a string, starts a quotation, as in Swedish and Finnish.
+        case whitespace
+        case other
+
+        init(after text: String) {
+            // In JSON, a line break is an escape sequence. Most vocabularies have a token for it.
+            self = text.hasSuffix("\\n") ? .whitespace : text.unicodeScalars.last.map(Self.init) ?? .other
+        }
+
+        init(after scalar: Unicode.Scalar) {
+            switch scalar.properties.generalCategory {
+            case .decimalNumber, .otherNumber: self = .digit
+            default: self = scalar.properties.isWhitespace ? .whitespace : .other
+            }
+        }
+    }
+
+    /// Returns how many curly quotations are open after `text`, when `count` are open before it.
+    ///
+    /// The result is negative if a quotation ends that didn't start.
+    /// German quotations start with `„` and end with `“`, which counts as the start of another one,
+    /// so `”` stays possible after them.
+    static func openQuotations(after text: String, count: Int = 0, in context: QuotationContext) -> Int {
+        var count = count
+        var context = context
+        for scalar in text.unicodeScalars {
+            switch (scalar, context) {
+            case ("“", _), ("„", _): count += 1
+            case ("”", _) where count > 0: count -= 1
+            case ("”", .digit): break
+            case ("”", .whitespace): count += 1
+            case ("”", .other): return -1
+            default: break
+            }
+            context = QuotationContext(after: scalar)
+        }
+        return count
+    }
+
+    /// Tokens with a `”` that neither ends a quotation nor can follow `context`.
+    func misplacedQuotationMarks(in context: QuotationContext) -> Set<Int> {
+        Set(quotationTexts.filter { Self.openQuotations(after: $0.value, in: context) < 0 }.keys)
+    }
 
     private enum StringContent {
         case complete
@@ -326,7 +403,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
     private let tokens: StructuredGenerationTokenSets
     private let stringInitialAllowedTokens: Set<Int>
-    private let stringContinuationAllowedTokens: Set<Int>
+    /// The tokens that can continue a string while no curly quotation is open in it.
+    private let stringContinuationAllowedTokens: [StructuredGenerationTokenSets.QuotationContext: Set<Int>]
+    /// The tokens that can continue a string while a curly quotation is open in it.
+    private let quotationAllowedTokens: Set<Int>
     /// Tokens that end a string without adding content to it.
     private let stringTerminators: Set<Int>
     private let numberTerminators: Set<Int>
@@ -374,11 +454,19 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         self.stringTerminators = Set(tokens.stringEnds.filter { $0.value.content == nil }.keys)
 
         let stringContentTokens = tokens.stringContent.union(tokens.stringEscapeStarts).subtracting(backend.endTokens)
-        self.stringInitialAllowedTokens = stringContentTokens
-        self.stringContinuationAllowedTokens =
+        self.stringInitialAllowedTokens = stringContentTokens.subtracting(
+            tokens.misplacedQuotationMarks(in: .whitespace)
+        )
+        let quotationAllowedTokens =
             stringContentTokens
             .union(tokens.stringEnds.keys)
             .union(backend.endTokens)
+        self.quotationAllowedTokens = quotationAllowedTokens
+        self.stringContinuationAllowedTokens = Dictionary(
+            uniqueKeysWithValues: StructuredGenerationTokenSets.QuotationContext.allCases.map { context in
+                (context, quotationAllowedTokens.subtracting(tokens.misplacedQuotationMarks(in: context)))
+            }
+        )
 
         let longestNumber = schema.numbers.map(Self.tokenLimit).max() ?? 0
         self.numberMargin = min(
@@ -461,13 +549,26 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     }
 
     /// Generates the content of a string, escaped for JSON, which is also the text that the model sees.
+    ///
+    /// A small model can write `”` where it means to end the string, and then the rest of the JSON as text.
+    /// So the string can have that mark only where text has it: at the end of a quotation, after a digit,
+    /// and before a word.
     private mutating func generateFreeString(maxTokens: Int) async throws -> String {
         var tokens: [Int] = []
         var end: StructuredGenerationTokenSets.StringEnd?
         var isEscaped = false
+        var openQuotations = 0
+        var context = StructuredGenerationTokenSets.QuotationContext.whitespace
 
         while backend.remainingTokens > 0, tokens.count < maxTokens {
-            var allowed = tokens.isEmpty ? stringInitialAllowedTokens : stringContinuationAllowedTokens
+            var allowed =
+                if tokens.isEmpty {
+                    stringInitialAllowedTokens
+                } else if openQuotations > 0 {
+                    quotationAllowedTokens
+                } else {
+                    stringContinuationAllowedTokens[context] ?? []
+                }
             if isEscaped {
                 allowed = self.tokens.stringEscapeEnds
             } else if tokens.count == maxTokens - 1 {
@@ -484,6 +585,20 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             end = isEscaped ? nil : self.tokens.stringEnds[token]
             guard let content = end == nil ? token : end?.content else { break }
             tokens.append(content)
+            if let text = self.tokens.quotationTexts[content] {
+                openQuotations = max(
+                    0,
+                    StructuredGenerationTokenSets.openQuotations(after: text, count: openQuotations, in: context)
+                )
+            }
+            context =
+                if self.tokens.digitEnds.contains(content) {
+                    .digit
+                } else if self.tokens.whitespaceEnds.contains(content) {
+                    .whitespace
+                } else {
+                    .other
+                }
             isEscaped = !isEscaped && self.tokens.stringEscapeStarts.contains(content)
             try await backend.decode(content)
             if end != nil { break }
