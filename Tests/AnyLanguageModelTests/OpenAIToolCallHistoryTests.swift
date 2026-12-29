@@ -988,6 +988,62 @@ import Testing
             #expect(try calls.map { try $0.arguments.value(String.self, forProperty: "city") } == ["Paris", "London"])
         }
 
+        // An index that differs decides, even if the name or the ID of the second call comes later.
+        @Test(arguments: [
+            [
+                #"{"index": 0, "id": "X", "function": {"name": "getWeather", "arguments": "<Paris>"}}"#,
+                #"{"index": 1, "id": "X", "function": {"arguments": ""}}"#,
+                #"{"index": 1, "function": {"name": "getWeather", "arguments": "<London>"}}"#,
+            ],
+            [
+                #"{"index": 0, "function": {"name": "getWeather", "arguments": ""}}"#,
+                #"{"index": 1, "function": {"name": "getWeather", "arguments": ""}}"#,
+                #"{"index": 0, "id": "X", "function": {"arguments": "<Paris>"}}"#,
+                #"{"index": 1, "id": "X", "function": {"arguments": "<London>"}}"#,
+            ],
+        ])
+        func streamedToolCallsWithOneIDStaySeparateWhenAPartComesLater(deltas: [String]) async throws {
+            let calls = try await streamedWeatherCalls(deltas)
+            #expect(calls.map(\.toolName) == ["getWeather", "getWeather"])
+            #expect(try calls.map { try $0.arguments.value(String.self, forProperty: "city") } == ["Paris", "London"])
+        }
+
+        // Some servers send every call at index 0, so there the ID decides.
+        @Test func streamedPartsOfCallsAtOneIndexFollowTheirIDs() async throws {
+            let calls = try await streamedWeatherCalls([
+                #"{"index": 0, "id": "X", "function": {"arguments": ""}}"#,
+                #"{"index": 0, "function": {"name": "getWeather", "arguments": ""}}"#,
+                #"{"index": 0, "id": "Y", "function": {"name": "getWeather", "arguments": ""}}"#,
+                #"{"index": 0, "id": "X", "function": {"arguments": "<Paris>"}}"#,
+                #"{"index": 0, "id": "Y", "function": {"arguments": "<London>"}}"#,
+            ])
+            #expect(calls.map(\.id) == ["X", "Y"])
+            #expect(try calls.map { try $0.arguments.value(String.self, forProperty: "city") } == ["Paris", "London"])
+        }
+
+        /// Returns the calls that a session records from streamed parts,
+        /// where `<City>` stands for the arguments for that city.
+        private func streamedWeatherCalls(_ deltas: [String]) async throws -> [Transcript.ToolCall] {
+            let stream = deltas.map { delta in
+                let delta = ["Paris", "London"].reduce(delta) { delta, city in
+                    delta.replacingOccurrences(of: "<\(city)>", with: weatherArguments(city))
+                }
+                return chunk(#"{"tool_calls": [\#(delta)]}"#)
+            }
+            ToolCallHistoryURLProtocol.reset(responses: [
+                stream.joined() + chunk("{}", finish: #""tool_calls""#) + "data: [DONE]\n\n",
+                textStream("Sunny in both."),
+            ])
+            let model = OpenAILanguageModel(
+                apiKey: "test",
+                model: "test",
+                transport: ToolCallHistoryURLProtocol.makeSession()
+            )
+            let session = LanguageModelSession(model: model, tools: [ReorderedWeatherTool()])
+            for try await _ in session.streamResponse(to: "Weather in Paris and London?") {}
+            return transcriptToolCalls(in: session)
+        }
+
         private func weatherArguments(_ city: String) -> String {
             #"{\"unit\": \"celsius\", \"city\": \"\#(city)\"}"#
         }
