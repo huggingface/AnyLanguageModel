@@ -455,13 +455,27 @@
             let maxNewTokens = config.maxNewTokens
             config.maxNewTokens = 1
             config.eosTokenId = nil
+            // `likelyTokens` applies these steps, and swift-transformers then draws the token.
+            let nucleusConfig = config.topP < 1 ? config : nil
+            if nucleusConfig != nil {
+                config.temperature = 1
+                config.topK = 0
+                config.topP = 1
+            }
             for _ in 0 ..< max(0, maxNewTokens) {
                 try Task.checkCancellation()
                 config.maxLength = tokens.count + 1
                 let output = await generation.generate(config: config, tokens: tokens) { tokens, config in
                     // A Float16 sum of many small probabilities stops growing,
                     // so swift-transformers could never sample the tokens after that point.
-                    await model(tokens, config).cast(to: Float.self)
+                    let scores = await model(tokens, config).cast(to: Float.self)
+                    guard let nucleusConfig else { return scores }
+                    let values = await scores.shapedArray(of: Float.self).scalars
+                    var likelyScores = [Float](repeating: -.infinity, count: values.count)
+                    for (token, score) in likelyTokens(from: values, among: values.indices, config: nucleusConfig) {
+                        likelyScores[token] = score
+                    }
+                    return MLTensor(shape: scores.shape, scalars: likelyScores)
                 }
                 guard let token = output.last, !endTokens.contains(token) else { break }
                 tokens = output

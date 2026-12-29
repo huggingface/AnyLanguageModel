@@ -239,6 +239,38 @@ import Testing
             #expect(CoreMLLanguageModel.chooseToken(from: scores, among: [6, -1], config: config) == nil)
         }
 
+        @Test("A text response with nucleus sampling draws only likely tokens")
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func textNucleusSamplingDrawsLikelyTokens() async throws {
+            var scores = [Float](repeating: -.infinity, count: 1_000)
+            // At a temperature of 0.5, these have probabilities of 0.64, 0.33, and 0.03.
+            for (token, probability) in [(900, 0.5), (20, 0.36), (500, 0.11)] {
+                scores[token] = Float(log(probability))
+            }
+            let logits = MLTensor(shape: [1, 1, 1_000], scalars: scores)
+            let options = GenerationOptions(
+                sampling: .random(probabilityThreshold: 0.9),
+                temperature: 0.5,
+                maximumResponseTokens: 200
+            )
+            let tokens = try await CoreMLLanguageModel.generateTokens(
+                after: [1],
+                config: CoreMLLanguageModel.toGenerationConfig(options),
+                endTokens: [],
+                using: ScriptedGeneration(),
+                model: { _, config in
+                    // swift-transformers must not repeat these steps,
+                    // because its top-p step can stop the process for a large vocabulary.
+                    #expect(config.topP == 1)
+                    #expect(config.temperature == 1)
+                    return logits
+                }
+            ).dropFirst()
+            #expect(tokens.count == 200)
+            #expect(Set(tokens) == [900, 20])
+            #expect((100 ... 160).contains(tokens.count { $0 == 900 }))
+        }
+
         @Test(
             "A draw never selects a token without probability",
             arguments: [(Float(0), 2), (0.49, 2), (0.5, 4), (Float(1).nextDown, 4)]
