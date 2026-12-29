@@ -1225,6 +1225,25 @@ import Foundation
                 throw Self.concurrentSessionError()
             }
             defer { Self.releaseGenerationSlot(for: session) }
+            return try await respondInGenerationSlot(
+                within: session,
+                to: prompt,
+                generating: type,
+                schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt,
+                options: options
+            )
+        }
+
+        /// Responds to a request that has the session's generation slot.
+        private func respondInGenerationSlot<Content>(
+            within session: LanguageModelSession,
+            to prompt: Prompt,
+            generating type: Content.Type,
+            schema: GenerationSchema,
+            includeSchemaInPrompt: Bool,
+            options: GenerationOptions
+        ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
             try await Self.sessionGenerationGate.waitForPrewarm(session: session)
 
             // Get cached or load fresh ModelContext
@@ -1276,6 +1295,9 @@ import Foundation
                     additionalContext: additionalContext
                 )
                 let lmInput = try await context.processor.prepare(input: userInput)
+                // After a stream is cancelled, such as while a tool ran,
+                // the session's cache belongs to the next request.
+                try Task.checkCancellation()
                 // Generate
                 let resolved = try startGeneration(
                     session: session,
@@ -1472,14 +1494,35 @@ import Foundation
         ) -> sending LanguageModelSession.ResponseStream<Content> where Content: Generable {
             guard type == String.self else {
                 return streamStructuredResponse(within: session) {
-                    try await self.respond(
-                        within: session,
-                        to: prompt,
-                        generating: type,
-                        schema: schema,
-                        includeSchemaInPrompt: includeSchemaInPrompt,
-                        options: options
-                    )
+                    try validatePresencePenalty(options)
+                    try Task.checkCancellation()
+                    guard Self.acquireGenerationSlot(for: session) else {
+                        throw Self.concurrentSessionError()
+                    }
+                    let didReleaseGenerationSlot = Locked(false)
+                    @Sendable func finishGenerationSlot() {
+                        didReleaseGenerationSlot.withLock { done in
+                            if !done {
+                                Self.releaseGenerationSlot(for: session)
+                                done = true
+                            }
+                        }
+                    }
+                    defer { finishGenerationSlot() }
+                    // The consumer of a cancelled stream can start another request
+                    // before the model stops.
+                    return try await withTaskCancellationHandler {
+                        try await self.respondInGenerationSlot(
+                            within: session,
+                            to: prompt,
+                            generating: type,
+                            schema: schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt,
+                            options: options
+                        )
+                    } onCancel: {
+                        finishGenerationSlot()
+                    }
                 }
             }
             do {
@@ -2498,6 +2541,7 @@ import Foundation
         }
 
         mutating func decode(_ token: Int) async throws {
+            try Task.checkCancellation()
             let inputText = MLXLMCommon.LMInput.Text(tokens: MLXArray([Int32(token)]))
             let output = model(
                 inputText[text: .newAxis],
