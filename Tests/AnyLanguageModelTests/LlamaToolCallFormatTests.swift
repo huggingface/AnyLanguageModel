@@ -203,6 +203,30 @@ import Testing
             #expect(streamed == text)
         }
 
+        @Test(arguments: [
+            "surname=\"x\" name=\"f\"",
+            "title=\"a name='x'\" name=\"f\"",
+            "name='f'",
+            "name = \"f\" id=\"1\"",
+        ])
+        func functionXMLReadsExactNameAttribute(attributes: String) {
+            let text = "<function \(attributes)><param \(attributes)>1</param></function>"
+            let (visible, calls) = LlamaToolCallFormat.functionXML.parseToolCalls(in: text)
+            #expect(visible.isEmpty)
+            #expect(calls == [LlamaParsedToolCall(name: "f", argumentsJSON: "{\"f\":\"1\"}")])
+        }
+
+        @Test(arguments: ["surname=\"x\"", "name=f", "name=\"f'", "name"])
+        func functionXMLRejectsMissingNameAttribute(attributes: String) {
+            let text = "<function \(attributes)></function>"
+            #expect(LlamaToolCallFormat.functionXML.parseToolCalls(in: text).calls.isEmpty)
+        }
+
+        @Test func detectsQwenXMLWhenBothMarkersAppear() {
+            let template = "Don't write <function name=\"f\">. {{- '<function=' + tool_call.name + '>' }}"
+            #expect(LlamaToolCallFormat.detect(template: template) == .qwenXML)
+        }
+
         @Test func detectsQwenXMLFromFunctionMarker() {
             let template = "{{- '<tool_call>\\n<function=' + tool_call.name + '>\\n' }}"
             #expect(LlamaToolCallFormat.detect(template: template) == .qwenXML)

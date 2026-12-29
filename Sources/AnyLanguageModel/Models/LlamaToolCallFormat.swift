@@ -29,8 +29,8 @@ enum LlamaToolCallFormat: Sendable, Equatable {
     static func detect(template: String?) -> LlamaToolCallFormat {
         guard let template else { return .hermesJSON }
         if template.contains("<|turn>") { return .gemma }
-        if template.contains("<function name=") { return .functionXML }
         if template.contains("<function=") { return .qwenXML }
+        if template.contains("<function name=") { return .functionXML }
         return .hermesJSON
     }
 
@@ -716,12 +716,20 @@ extension LlamaToolCallFormat {
         return parts.joined()
     }
 
-    /// Reads the value of a `name="..."` attribute from a tag's attribute text.
+    /// Reads the value of the `name` attribute, in double or single quotes,
+    /// from a tag's attribute text.
     private static func xmlNameAttribute(in attributes: Substring) -> String? {
-        guard let start = attributes.range(of: "name=\"") else { return nil }
-        let afterStart = attributes[start.upperBound...]
-        guard let end = afterStart.firstIndex(of: "\"") else { return nil }
-        return String(afterStart[..<end])
+        var remainder = attributes
+        while let equals = remainder.firstIndex(of: "=") {
+            let key = remainder[..<equals].trimmingCharacters(in: .whitespacesAndNewlines)
+            let quoted = remainder[remainder.index(after: equals)...].drop(while: \.isWhitespace)
+            guard let quote = quoted.first, quote == "\"" || quote == "'" else { return nil }
+            let value = quoted.dropFirst()
+            guard let end = value.firstIndex(of: quote) else { return nil }
+            if key == "name" { return String(value[..<end]) }
+            remainder = value[value.index(after: end)...]
+        }
+        return nil
     }
 
     private func parseMarkedBlocks(
