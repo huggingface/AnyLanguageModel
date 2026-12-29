@@ -177,6 +177,9 @@ public struct GenerationOptions: Sendable, Equatable {
     /// if the part that arrived isn't usable:
     /// a structured response that isn't complete, a reply without text, or a tool call.
     /// Gemini sends each tool call whole, so its tool calls still run.
+    /// The MLX, llama.cpp, and Core ML models shorten strings and arrays
+    /// to fit a structured response in the limit,
+    /// and throw an error if it still isn't complete.
     /// This property can be used to protect against unexpectedly verbose responses and runaway generations.
     ///
     /// If no value is specified, then the model is allowed to produce the longest answer
@@ -187,6 +190,8 @@ public struct GenerationOptions: Sendable, Equatable {
     /// and return the text that arrived before it.
     /// The Anthropic model asks for at most 1024 tokens, and throws
     /// ``LanguageModelSession/GenerationError/decodingFailure(_:)`` if that cuts off the response.
+    /// The MLX, llama.cpp, and Core ML models limit a structured response to 512 tokens,
+    /// so set a higher limit for a longer one.
     public var maximumResponseTokens: Int?
 
     /// The tool calling requirements.
