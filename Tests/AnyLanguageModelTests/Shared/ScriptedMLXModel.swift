@@ -60,18 +60,38 @@
     /// The tokens that came before the pause reach the response.
     final class ScriptedMLXPause: Sendable {
         private let semaphore = DispatchSemaphore(value: 0)
-        private let (reached, reachedContinuation) = AsyncStream<Void>.makeStream()
+        /// Whether the model paused, or the request ended first.
+        private let (reached, reachedContinuation) = AsyncStream<Bool>.makeStream()
+
+        struct RequestEndedError: Error {
+            let result: String
+        }
 
         /// Waits until the model pauses.
+        ///
+        /// Pass the request if the test has it, so that the test can't wait forever.
         func waitUntilReached() async {
             for await _ in reached { break }
+        }
+
+        /// Waits until the model pauses, and throws if the request ends before that.
+        func waitUntilReached(by request: Task<Void, any Error>) async throws {
+            let watcher = Task { [reachedContinuation] in
+                _ = await request.result
+                reachedContinuation.yield(false)
+            }
+            defer { watcher.cancel() }
+            for await isPaused in reached {
+                guard isPaused else { throw RequestEndedError(result: "\(await request.result)") }
+                return
+            }
         }
 
         /// Lets the model go on.
         func resume() { semaphore.signal() }
 
         fileprivate func pause() {
-            reachedContinuation.yield()
+            reachedContinuation.yield(true)
             semaphore.wait()
         }
     }
@@ -122,7 +142,7 @@
             processor: ScriptedTemplate(generationPrompt: generationPrompt, seesImages: seesImages, log: log),
             tokenizer: ScriptedTokenizer()
         )
-        let model = replaced ?? MLXLanguageModel(modelId: "scripted-\(UUID().uuidString)")
+        let model = replaced ?? MLXLanguageModel(modelId: "scripted-\(UUID().uuidString)", memoryManager: .shared)
         model.insertIntoCache(context)
         return (model, log)
     }

@@ -94,7 +94,7 @@ import Foundation
     }
 
     /// Coordinates a bounded in-memory cache with structured, coalesced loading.
-    private final class ModelContextCache {
+    private final class ModelContextCache: @unchecked Sendable {
         private let cache: NSCache<NSString, CachedModelState>
         private let inFlight = Locked<[String: Task<CachedModelState, Error>]>([:])
 
@@ -236,7 +236,7 @@ import Foundation
     }
 
     /// Shared cache across MLXLanguageModel instances.
-    private nonisolated(unsafe) let modelCache = ModelContextCache(countLimit: 3)
+    private let sharedModelCache = ModelContextCache(countLimit: 3)
 
     // MARK: - MLXLanguageModel
 
@@ -757,15 +757,31 @@ import Foundation
             }
         }
 
-        private final class GPUMemoryManager: @unchecked Sendable {
-            static let shared = GPUMemoryManager()
+        /// Sets MLX's cache limit for the generations of every model in the process.
+        ///
+        /// See ``GPUMemoryConfiguration`` for the rules.
+        final class GPUMemoryManager: @unchecked Sendable {
+            /// The manager that models share, because MLX has one cache for the process.
+            static let shared = GPUMemoryManager(
+                setCacheLimit: { MLX.Memory.cacheLimit = $0 },
+                clearCache: { MLX.Memory.clearCache() }
+            )
 
+            private let setCacheLimit: @Sendable (Int) -> Void
+            private let clearCache: @Sendable () -> Void
             private let lock = NSLock()
             private var knownConfigs: Set<GPUMemoryConfiguration> = []
             private var activeScopes: [UUID: GPUMemoryConfiguration] = [:]
 
-            private init() {
-                MLX.Memory.cacheLimit = GPUMemoryConfiguration.automatic.idleCacheLimit
+            /// Creates a manager.
+            ///
+            /// Tests pass functions that record the calls and don't change MLX's settings.
+            init(
+                setCacheLimit: @escaping @Sendable (Int) -> Void,
+                clearCache: @escaping @Sendable () -> Void
+            ) {
+                self.setCacheLimit = setCacheLimit
+                self.clearCache = clearCache
             }
 
             func register(_ configuration: GPUMemoryConfiguration) {
@@ -777,7 +793,7 @@ import Foundation
                     }
                 }
                 if let cacheLimitToSet {
-                    MLX.Memory.cacheLimit = cacheLimitToSet
+                    setCacheLimit(cacheLimitToSet)
                 }
             }
 
@@ -788,7 +804,7 @@ import Foundation
                     activeScopes[id] = configuration
                     return effectiveActiveLimit()
                 }
-                MLX.Memory.cacheLimit = cacheLimitToSet
+                setCacheLimit(cacheLimitToSet)
                 return id
             }
 
@@ -800,7 +816,7 @@ import Foundation
                     }
                     return effectiveActiveLimit()
                 }
-                MLX.Memory.cacheLimit = cacheLimitToSet
+                setCacheLimit(cacheLimitToSet)
             }
 
             func evictIfSafe() {
@@ -814,9 +830,9 @@ import Foundation
                     shouldClearCache = shouldClearOnEviction()
                 }
                 guard shouldUpdateCacheLimit else { return }
-                MLX.Memory.cacheLimit = cacheLimitToSet
+                setCacheLimit(cacheLimitToSet)
                 if shouldClearCache {
-                    MLX.Memory.clearCache()
+                    clearCache()
                 }
             }
 
@@ -858,6 +874,12 @@ import Foundation
         /// See ``GPUMemoryConfiguration`` for when the model changes the limit.
         public let gpuMemory: GPUMemoryConfiguration
 
+        /// The manager that applies `gpuMemory`.
+        private let memoryManager: GPUMemoryManager
+
+        /// The cache that keeps the loaded model.
+        private let modelCache: ModelContextCache
+
         /// Creates an MLX language model.
         ///
         /// - Parameters:
@@ -871,11 +893,50 @@ import Foundation
             directory: URL? = nil,
             gpuMemory: GPUMemoryConfiguration = .automatic
         ) {
+            self.init(
+                modelId: modelId,
+                hub: hub,
+                directory: directory,
+                gpuMemory: gpuMemory,
+                memoryManager: .shared,
+                modelCache: sharedModelCache
+            )
+        }
+
+        /// Creates a model with its own model cache, for tests.
+        ///
+        /// Tests run at the same time, and models in other tests could evict this one from the shared cache.
+        init(
+            modelId: String,
+            directory: URL? = nil,
+            gpuMemory: GPUMemoryConfiguration = .automatic,
+            memoryManager: GPUMemoryManager
+        ) {
+            self.init(
+                modelId: modelId,
+                hub: nil,
+                directory: directory,
+                gpuMemory: gpuMemory,
+                memoryManager: memoryManager,
+                modelCache: ModelContextCache(countLimit: 1)
+            )
+        }
+
+        private init(
+            modelId: String,
+            hub: HubClient?,
+            directory: URL?,
+            gpuMemory: GPUMemoryConfiguration,
+            memoryManager: GPUMemoryManager,
+            modelCache: ModelContextCache
+        ) {
             self.modelId = modelId
             self.hub = hub
             self.directory = directory
             self.gpuMemory = gpuMemory
-            GPUMemoryManager.shared.register(gpuMemory)
+            self.memoryManager = memoryManager
+            self.modelCache = modelCache
+            memoryManager.register(gpuMemory)
         }
 
         /// The current availability of this model in memory.
@@ -900,12 +961,12 @@ import Foundation
             let key = directory?.absoluteString ?? modelId
             await modelCache.removeAndCancel(for: key)
             Self.removeSessionCaches(forModelKey: modelSessionCacheKey())
-            GPUMemoryManager.shared.evictIfSafe()
+            memoryManager.evictIfSafe()
         }
 
         /// Removes all MLX models from the shared cache and cancels in-flight loads.
         public static func removeAllFromCache() async {
-            await modelCache.removeAllAndCancel()
+            await sharedModelCache.removeAllAndCancel()
             sessionKVCache.removeAll()
             GPUMemoryManager.shared.evictIfSafe()
         }
@@ -1209,11 +1270,11 @@ import Foundation
         }
 
         private func beginGenerationScope() -> UUID {
-            GPUMemoryManager.shared.markActive(gpuMemory)
+            memoryManager.markActive(gpuMemory)
         }
 
         private func endGenerationScope(_ id: UUID) {
-            GPUMemoryManager.shared.markIdle(scope: id)
+            memoryManager.markIdle(scope: id)
         }
 
         private func mlxToolSpecs(for tools: [any Tool]) -> [ToolSpec]? {
@@ -1606,18 +1667,19 @@ import Foundation
             let hub = self.hub
             let directory = self.directory
             let gpuMemory = self.gpuMemory
+            let memoryManager = self.memoryManager
 
             let stream: AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> = .init {
                 continuation in
                 let didEndScope = Locked(false)
                 let didReleaseGenerationSlot = Locked(false)
-                let generationScope = GPUMemoryManager.shared.markActive(gpuMemory)
+                let generationScope = memoryManager.markActive(gpuMemory)
 
                 let task = Task { @Sendable in
                     func finishScope() {
                         didEndScope.withLock { done in
                             if !done {
-                                GPUMemoryManager.shared.markIdle(scope: generationScope)
+                                memoryManager.markIdle(scope: generationScope)
                                 done = true
                             }
                         }
@@ -1824,7 +1886,7 @@ import Foundation
                     task.cancel()
                     didEndScope.withLock { done in
                         if !done {
-                            GPUMemoryManager.shared.markIdle(scope: generationScope)
+                            memoryManager.markIdle(scope: generationScope)
                             done = true
                         }
                     }

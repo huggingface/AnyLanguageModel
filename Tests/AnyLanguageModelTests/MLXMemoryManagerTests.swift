@@ -1,0 +1,91 @@
+import Foundation
+import Testing
+
+@testable import AnyLanguageModel
+
+#if MLX
+    // MLX's cache limit is one setting for the process, and tests run at the same time.
+    // So these tests give each manager functions that record its calls,
+    // and no test here reads or changes MLX's settings.
+
+    private typealias Configuration = MLXLanguageModel.GPUMemoryConfiguration
+
+    private enum Event: Equatable {
+        case limit(Int)
+        case clear
+    }
+
+    /// A manager that records what it would do to MLX's cache.
+    private final class RecordingManager: Sendable {
+        private let recorded: Locked<[Event]>
+        let manager: MLXLanguageModel.GPUMemoryManager
+
+        init() {
+            let events = Locked<[Event]>([])
+            recorded = events
+            manager = .init(
+                setCacheLimit: { limit in events.withLock { $0.append(.limit(limit)) } },
+                clearCache: { events.withLock { $0.append(.clear) } }
+            )
+        }
+
+        var events: [Event] { recorded.withLock { $0 } }
+
+        /// The limits that the manager set.
+        var limits: [Int] {
+            events.compactMap { event in
+                if case .limit(let limit) = event { limit } else { nil }
+            }
+        }
+    }
+
+    private let small = Configuration(activeCacheLimit: 100, idleCacheLimit: 10)
+    private let large = Configuration(activeCacheLimit: 200, idleCacheLimit: 20)
+
+    @Suite("MLXLanguageModel GPU memory manager")
+    struct MLXMemoryManagerTests {
+        private let recording = RecordingManager()
+        private var manager: MLXLanguageModel.GPUMemoryManager { recording.manager }
+
+        @Test func overlappingScopesUseTheLargestLimits() {
+            manager.register(small)
+            let first = manager.markActive(small)
+            let second = manager.markActive(large)
+            let third = manager.markActive(small)
+            manager.markIdle(scope: first)
+            manager.markIdle(scope: second)
+            manager.markIdle(scope: third)
+            // The idle limit is the largest of all configurations, not only of the last scope's.
+            let limits = [10, 100, 200, 200, 200, 100, 20]
+            #expect(recording.events == limits.map { .limit($0) })
+        }
+
+        /// The app can have set its own limit during the scope.
+        @Test func changesOutsideAScopeLeaveTheActiveLimit() {
+            let scope = manager.markActive(small)
+            manager.register(large)
+            manager.evictIfSafe()
+            #expect(recording.events == [.limit(100)])
+            manager.markIdle(scope: scope)
+            #expect(recording.limits == [100, 20])
+        }
+
+        @Test func evictionWhenIdleClearsTheCache() {
+            manager.register(small)
+            manager.evictIfSafe()
+            #expect(recording.events == [.limit(10), .limit(10), .clear])
+        }
+
+        @Test func evictionBeforeAnyModelUsesTheAutomaticConfiguration() {
+            manager.evictIfSafe()
+            #expect(recording.events == [.limit(Configuration.automatic.idleCacheLimit), .clear])
+        }
+
+        @Test func evictionFollowsTheConfigurationWithTheLargestIdleLimit() {
+            manager.register(small)
+            manager.register(.unconstrained)
+            manager.evictIfSafe()
+            #expect(recording.events.last == .limit(.max))
+        }
+    }
+#endif
