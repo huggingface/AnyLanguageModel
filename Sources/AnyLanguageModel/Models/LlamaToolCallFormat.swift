@@ -56,7 +56,7 @@ enum LlamaToolCallFormat: Sendable, Equatable {
         guard text.suffix(callTerminator.count + 8).contains(callTerminator) else { return false }
         guard self == .functionXML else { return true }
         // The terminator can also be part of a CDATA value.
-        return Self.functionXMLBlock(in: text[...]) != nil
+        return functionXMLBlock(in: text[...]) != nil
     }
 
     /// The marker that starts a tool-call block in generated text.
@@ -66,6 +66,24 @@ enum LlamaToolCallFormat: Sendable, Equatable {
         case .gemma: return "<|tool_call>"
         case .functionXML: return "<function"
         }
+    }
+
+    /// Finds the first marker that starts a tool-call block.
+    private func callStartRange(in text: Substring) -> Range<Substring.Index>? {
+        guard self == .functionXML else { return text.range(of: callStartMarker) }
+        var remainder = text
+        while let start = remainder.range(of: callStartMarker) {
+            remainder = remainder[start.upperBound...]
+            if Self.startsAtTagBoundary(remainder) { return start }
+        }
+        return nil
+    }
+
+    /// Whether a tag name ends where the text starts,
+    /// so that `<function` doesn't match `<functional>`.
+    private static func startsAtTagBoundary(_ text: Substring) -> Bool {
+        guard let next = text.first else { return false }
+        return next.isWhitespace || next == ">" || next == "/"
     }
 
     /// The call markup to keep in generated text while tools are active
@@ -128,6 +146,9 @@ enum LlamaToolCallFormat: Sendable, Equatable {
     /// from a tool-call start onward is withheld when tools are active, and a
     /// trailing partial match of either marker is held back until the next
     /// token confirms or breaks it.
+    ///
+    /// At the end of a round, function XML text that turned out not to be
+    /// a call is shown, as ``parseToolCalls(in:)`` returns it.
     func streamingVisibleText(
         in raw: String,
         withholdToolCalls: Bool,
@@ -137,7 +158,10 @@ enum LlamaToolCallFormat: Sendable, Equatable {
         if self == .gemma {
             text = Self.stripGemmaThoughtChannels(from: text)
         }
-        if withholdToolCalls, let range = text.range(of: callStartMarker) {
+        if withholdToolCalls, !holdPartialMarkers, self == .functionXML {
+            return parseToolCalls(in: text).visibleText
+        }
+        if withholdToolCalls, let range = callStartRange(in: text[...]) {
             text = String(text[..<range.lowerBound])
         }
         // Once a round has ended, a trailing marker prefix is real output,
@@ -152,7 +176,8 @@ enum LlamaToolCallFormat: Sendable, Equatable {
         }
         var cut = 0
         for marker in candidates {
-            let maxLength = min(marker.count - 1, text.count)
+            // A complete marker can still be here, waiting for its tag boundary.
+            let maxLength = min(marker.count, text.count)
             guard maxLength > 0 else { continue }
             for length in stride(from: maxLength, through: 1, by: -1)
             where text.hasSuffix(String(marker.prefix(length))) {
@@ -610,10 +635,12 @@ extension LlamaToolCallFormat {
         var visible = ""
         var calls: [LlamaParsedToolCall] = []
         var remainder = Substring(text)
-        while let (block, body) = Self.functionXMLBlock(in: remainder) {
-            visible += remainder[..<block.lowerBound]
+        while let (block, body) = functionXMLBlock(in: remainder) {
             if let call = parseFunctionXMLCall(remainder[body]) {
+                visible += remainder[..<block.lowerBound]
                 calls.append(call)
+            } else {
+                visible += remainder[..<block.upperBound]
             }
             remainder = remainder[block.upperBound...]
         }
@@ -622,11 +649,11 @@ extension LlamaToolCallFormat {
     }
 
     /// Finds the first complete call, and its body between `<function` and `</function>`.
-    private static func functionXMLBlock(
+    private func functionXMLBlock(
         in text: Substring
     ) -> (block: Range<Substring.Index>, body: Range<Substring.Index>)? {
-        guard let start = text.range(of: "<function"),
-            let end = rangeOutsideCDATA(of: "</function>", in: text[start.upperBound...])
+        guard let start = callStartRange(in: text),
+            let end = Self.rangeOutsideCDATA(of: "</function>", in: text[start.upperBound...])
         else { return nil }
         return (start.lowerBound ..< end.upperBound, start.upperBound ..< end.lowerBound)
     }
@@ -655,7 +682,7 @@ extension LlamaToolCallFormat {
         while !remainder.isEmpty {
             guard remainder.hasPrefix("<param") else { return nil }
             let afterOpen = remainder.dropFirst("<param".count)
-            guard let keyEnd = afterOpen.firstIndex(of: ">"),
+            guard Self.startsAtTagBoundary(afterOpen), let keyEnd = afterOpen.firstIndex(of: ">"),
                 let key = Self.xmlNameAttribute(in: afterOpen[..<keyEnd]), !key.isEmpty
             else { return nil }
             let valueStart = afterOpen.index(after: keyEnd)

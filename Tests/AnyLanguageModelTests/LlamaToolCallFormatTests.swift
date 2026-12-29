@@ -165,6 +165,44 @@ import Testing
             #expect(llamaJSONValue(calls.first?.argumentsJSON ?? "")?.objectValue == ["text": .string(value)])
         }
 
+        @Test func functionXMLMarkersNeedATagBoundary() {
+            let format = LlamaToolCallFormat.functionXML
+            let prose = "Use <functional> code.</function> Then "
+            #expect(format.streamingVisibleText(in: prose, withholdToolCalls: true) == prose)
+            #expect(!format.endsCall(in: "Use <functional> code.</function>"))
+
+            let call = "<function\nname=\"f\"><param\nname=\"a\">1</param></function>"
+            #expect(format.streamingVisibleText(in: prose + call, withholdToolCalls: true) == prose)
+            let (visible, calls) = format.parseToolCalls(in: prose + call)
+            #expect(visible == prose)
+            #expect(calls == [LlamaParsedToolCall(name: "f", argumentsJSON: "{\"a\":\"1\"}")])
+
+            let parameters = "<function name=\"f\"><params name=\"a\">1</param></function>"
+            #expect(format.parseToolCalls(in: parameters).calls.isEmpty)
+        }
+
+        @Test func functionXMLHoldsStartMarkerUntilItsBoundary() {
+            let format = LlamaToolCallFormat.functionXML
+            #expect(format.streamingVisibleText(in: "Use <function", withholdToolCalls: true) == "Use ")
+            #expect(format.streamingVisibleText(in: "Use <function ", withholdToolCalls: true) == "Use ")
+            #expect(format.streamingVisibleText(in: "Use <functions", withholdToolCalls: true) == "Use <functions")
+        }
+
+        @Test(arguments: [
+            "Use <function",
+            "The <function name> tag is new.",
+            "Checking.<function name=\"f\"><param name=\"a\"><![CDATA[1</param></function>",
+            "Checking.<function id=\"f\"></function>",
+        ])
+        func functionXMLReleasesTextWithoutACallAtEndOfRound(text: String) {
+            let format = LlamaToolCallFormat.functionXML
+            let (visible, calls) = format.parseToolCalls(in: text)
+            #expect(calls.isEmpty)
+            #expect(visible == text)
+            let streamed = format.streamingVisibleText(in: text, withholdToolCalls: true, holdPartialMarkers: false)
+            #expect(streamed == text)
+        }
+
         @Test func detectsQwenXMLFromFunctionMarker() {
             let template = "{{- '<tool_call>\\n<function=' + tool_call.name + '>\\n' }}"
             #expect(LlamaToolCallFormat.detect(template: template) == .qwenXML)
@@ -701,7 +739,7 @@ import Testing
         }
 
         @Test(
-            arguments: [LlamaToolCallFormat.hermesJSON, .qwenXML, .gemma],
+            arguments: [LlamaToolCallFormat.hermesJSON, .qwenXML, .gemma, .functionXML],
             [" ", "\n", "\n\n", "\t"]
         )
         func preservesWhitespaceBetweenToolRounds(format: LlamaToolCallFormat, separator: String) {
