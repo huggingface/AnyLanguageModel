@@ -143,8 +143,8 @@ struct StructuredGenerationTokenCacheTests {
         for pass in 1 ... 2 {
             var generator = try ConstrainedJSONGenerator(backend: backend, schema: Int.generationSchema)
             #expect(backend.observations.withLock { $0.specialCalls.values.reduce(0, +) } == pass * 64)
-            // Each preceding generation reads the numeric token and the token that ends it once.
-            #expect(backend.observations.withLock { $0.textCalls.values.reduce(0, +) } == pass * 64 + (pass - 1) * 2)
+            // Each preceding generation reads the token that ends the number once.
+            #expect(backend.observations.withLock { $0.textCalls.values.reduce(0, +) } == pass * 64 + (pass - 1))
             #expect(try await generator.generate() == "1")
         }
     }
@@ -230,7 +230,7 @@ struct StructuredGenerationTokenCacheTests {
             }
         }
         #expect(original.observations.withLock { $0.specialCalls.values.reduce(0, +) } == 64)
-        #expect(original.observations.withLock { $0.textCalls.values.reduce(0, +) } == 73)
+        #expect(original.observations.withLock { $0.textCalls.values.reduce(0, +) } == 69)
     }
 
     @Test func vocabularySizesHaveSeparateEntries() {

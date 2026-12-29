@@ -70,6 +70,8 @@ struct StructuredGenerationTokenSets: Sendable {
     let stringEnds: [Int: StringEnd]
     let integerContent: Set<Int>
     let decimalContent: Set<Int>
+    /// The text of each token in ``decimalContent``, which has every token in ``integerContent`` too.
+    let numberTexts: [Int: String]
     /// Tokens that start with a comma, a closing bracket or brace, or whitespace.
     let numberEnds: Set<Int>
     /// Decimal content that can start a number, which a decimal point can't.
@@ -86,6 +88,7 @@ struct StructuredGenerationTokenSets: Sendable {
         var strings = Set<Int>()
         var integers = Set<Int>()
         var decimals = Set<Int>()
+        var numberTexts: [Int: String] = [:]
         var decimalStarts = Set<Int>()
         var numberEnds = Set<Int>()
         var booleans = Set<Int>()
@@ -125,6 +128,7 @@ struct StructuredGenerationTokenSets: Sendable {
                 hasDigit || text == "-" || text == "."
             {
                 decimals.insert(token)
+                numberTexts[token] = text
                 if first != "." { decimalStarts.insert(token) }
             }
             if first == "," || first == "}" || first == "]" || first.isWhitespace {
@@ -142,6 +146,7 @@ struct StructuredGenerationTokenSets: Sendable {
         self.stringEnds = Self.stringEnds(among: quoted, contentTokens: contentTokens, backend: backend)
         self.integerContent = integers
         self.decimalContent = decimals
+        self.numberTexts = numberTexts
         self.numberEnds = numberEnds
         self.decimalStarts = decimalStarts
         self.booleanStarts = booleans
@@ -498,26 +503,40 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         return limit
     }
 
+    /// Generates a number that is valid wherever the model ends it.
+    ///
+    /// The model can write only what leads to a number within the bounds of `node`,
+    /// and it can end only such a number.
     private mutating func generateNumber(_ node: GenerationSchema.NumberNode) async throws -> String {
+        let number = StructuredGenerationNumber(node: node)
         let numericTokens = node.isInteger ? tokens.integerContent : tokens.decimalContent
-        let allowedTokens = numericTokens.union(numberTerminators)
         var result = ""
-        let maxTokens = min(backend.remainingTokens, Self.tokenLimit(for: node))
+        let maxTokens = Self.tokenLimit(for: node)
         var generatedTokens = 0
         var structure = ""
 
-        while backend.remainingTokens > 0, generatedTokens < maxTokens {
-            let candidates = result.isEmpty ? numericTokens : allowedTokens
+        while generatedTokens < maxTokens {
+            guard backend.remainingTokens > 0 else {
+                if number.isComplete(result) { break }
+                throw ConstrainedGenerationError.tokenBudgetExceeded
+            }
+            let isLast = generatedTokens == maxTokens - 1
+            var candidates = numericTokens.filter { token in
+                let text = result + (tokens.numberTexts[token] ?? "")
+                return isLast ? number.isComplete(text) : number.canStart(with: text)
+            }
+            if number.isComplete(result) { candidates.formUnion(numberTerminators) }
             guard !candidates.isEmpty else {
-                throw ConstrainedGenerationError.tokenizationFailed
+                throw ConstrainedGenerationError.numberOutOfRange(
+                    "No number that the schema allows starts with '\(result)'"
+                )
             }
             let token = try await backend.sample(from: candidates)
             if backend.endTokens.contains(token) {
                 throw ConstrainedGenerationError.earlyTermination(emittedText)
             }
-            guard let text = backend.tokenText(token) else { break }
-            if !numericTokens.contains(token) {
-                structure = text.filter { !$0.isWhitespace }
+            guard let text = tokens.numberTexts[token] else {
+                structure = backend.tokenText(token)?.filter { !$0.isWhitespace } ?? ""
                 break
             }
 
@@ -529,38 +548,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
         sampledStructure = structure
         extraNumberTokens += max(0, generatedTokens - StructuredGenerationSizes.numberTokens)
-
-        guard !result.isEmpty else {
-            throw ConstrainedGenerationError.numberOutOfRange("Missing number value")
-        }
-        return try validateNumberString(result, node: node)
-    }
-
-    private func validateNumberString(_ text: String, node: GenerationSchema.NumberNode) throws -> String {
-        switch node {
-        case .integer(_, let bounds):
-            guard let value = Int(text) else {
-                throw ConstrainedGenerationError.numberOutOfRange("Invalid integer: \(text)")
-            }
-            if let minimum = bounds.minimum, value < minimum {
-                throw ConstrainedGenerationError.numberOutOfRange("Integer \(value) is below minimum \(minimum)")
-            }
-            if let maximum = bounds.maximum, value > maximum {
-                throw ConstrainedGenerationError.numberOutOfRange("Integer \(value) exceeds maximum \(maximum)")
-            }
-            return text
-        case .floatingPoint(_, let bounds):
-            guard let value = Double(text), !value.isNaN, value.isFinite else {
-                throw ConstrainedGenerationError.numberOutOfRange("Invalid number: \(text)")
-            }
-            if let minimum = bounds.minimum, value < minimum {
-                throw ConstrainedGenerationError.numberOutOfRange("Number \(value) is below minimum \(minimum)")
-            }
-            if let maximum = bounds.maximum, value > maximum {
-                throw ConstrainedGenerationError.numberOutOfRange("Number \(value) exceeds maximum \(maximum)")
-            }
-            return text
-        }
+        return result
     }
 
     private mutating func generateNode(_ node: GenerationSchema.Node) async throws -> String {
