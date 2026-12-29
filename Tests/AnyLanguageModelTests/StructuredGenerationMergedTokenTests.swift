@@ -334,6 +334,25 @@ struct StructuredGenerationMergedTokenTests {
         }
     }
 
+    /// The model can end the number after any of its digits.
+    @Test(arguments: ["-0.0", "-0"], [Bounds<Double>.unbounded, .closed(-1 ... 1)])
+    func negativeZeroCanEnd(text: String, bounds: Bounds<Double>) async throws {
+        let run = try await generate(
+            array(of: .number(.floatingPoint(description: nil, bounds: bounds)), minItems: 1, maxItems: 1),
+            merged: ["-", "0", "5"],
+            samples: text.map(String.init) + ["]"]
+        )
+        #expect(run.output == "[\(text)]")
+
+        let integers = try await generate(
+            array(of: integer, minItems: 1, maxItems: 1),
+            merged: ["-", "0"],
+            samples: ["-", "0", "]"]
+        )
+        #expect(integers.output == "[-0]")
+        #expect(try [Int](GeneratedContent(json: integers.output)) == [0])
+    }
+
     /// Samples any allowed token, and encodes text with the longest token at each position.
     private struct RandomBackend: TokenBackend {
         let texts: [String]

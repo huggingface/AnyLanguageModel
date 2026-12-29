@@ -6,16 +6,18 @@ import Foundation
 struct StructuredGenerationNumber {
     let node: GenerationSchema.NumberNode
 
-    /// Whether `text` is a number that JSON and the schema allow. A zero has no sign.
+    /// Whether `text` is a number that JSON and the schema allow.
+    ///
+    /// Bounds that start at zero allow no sign, so they don't allow a negative zero either.
     func isComplete(_ text: String) -> Bool {
         guard let parts = Parts(text), !parts.digits.isEmpty, parts.fraction?.isEmpty != true else { return false }
         switch node {
         case .integer(_, let bounds):
             guard parts.fraction == nil, let value = Int(text) else { return false }
-            return bounds.contains(value) && !(parts.isNegative && value == 0)
+            return bounds.contains(value) && !(parts.isNegative && bounds.minimum == 0)
         case .floatingPoint(_, let bounds):
             guard let value = Double(text), value.isFinite else { return false }
-            return bounds.contains(value) && !(parts.isNegative && value == 0)
+            return bounds.contains(value) && !(parts.isNegative && bounds.minimum == 0)
         }
     }
 
@@ -35,7 +37,7 @@ struct StructuredGenerationNumber {
     private func canStartInteger(_ parts: Parts, _ bounds: Bounds<Int>) -> Bool {
         let minimum = bounds.minimum ?? .min
         let maximum = bounds.maximum ?? .max
-        // The magnitudes that the bounds allow with this sign, which zero doesn't have
+        // The magnitudes that the bounds allow with this sign. A negative zero is complete, so it doesn't get here.
         guard parts.isNegative ? minimum < 0 : maximum >= 0 else { return false }
         let smallest = parts.isNegative ? (maximum < 0 ? maximum.magnitude : 1) : max(minimum, 0).magnitude
         let largest = parts.isNegative ? minimum.magnitude : maximum.magnitude
