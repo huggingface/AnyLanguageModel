@@ -68,6 +68,13 @@ public final class LanguageModelSession: @unchecked Sendable {
     @ObservationIgnored private let responseRelays = Locked<[UUID: Task<Void, Never>]>([:])
     @ObservationIgnored private let lastResponseModel = Locked<(any LanguageModel)?>(nil)
 
+    #if MLX
+        /// The web images in the session's last MLX prompt, by address.
+        ///
+        /// Each turn and each tool round builds the whole prompt again.
+        @ObservationIgnored let webImages = Locked<[URL: Data]>([:])
+    #endif
+
     /// Waits for transcript cleanup of all streaming relays registered when this call begins.
     ///
     /// Relays started later are excluded.

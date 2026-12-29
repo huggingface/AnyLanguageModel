@@ -45,7 +45,7 @@
                 #if MLX
                     case .mlx:
                         let input = MLXLMCommon.UserInput(chat: [.user("Look.", images: [.url(url)])])
-                        let image = try #require(try await input.loadingWebImages().images.first)
+                        let image = try #require(try await input.loadingWebImages(keepingIn: Locked([:])).images.first)
                         guard case .ciImage(let loaded) = image.source else {
                             throw CocoaError(.coderInvalidValue)
                         }
@@ -236,13 +236,65 @@
                     .init(source: .url(file), label: "file"), .init(source: .url(server.url), label: "web"),
                 ]
 
-                let images = try await input.loadingWebImages().images
+                let images = try await input.loadingWebImages(keepingIn: Locked([:])).images
 
                 #expect(images.map(\.label) == ["file", "web"])
                 guard case .url(file) = images[0].source, case .ciImage = images[1].source else {
                     Issue.record("Unexpected images: \(images)")
                     return
                 }
+            }
+
+            private func load(_ urls: [URL], keepingIn store: Locked<[URL: Data]>, limit: Int = 1_000) async throws {
+                let input = MLXLMCommon.UserInput(chat: [.user("Look.", images: urls.map { .url($0) })])
+                let images = try await input.loadingWebImages(keepingIn: store, limit: limit).images
+                #expect(images.count == urls.count)
+            }
+
+            @Test func anAddressIsLoadedOnceWhileThePromptHasIt() async throws {
+                let server = try LoopbackServer(Self.found)
+                defer { server.stop() }
+                let (first, second) = (server.url.appendingPathComponent("1"), server.url.appendingPathComponent("2"))
+                let store = Locked<[URL: Data]>([:])
+
+                try await load([first, first], keepingIn: store)
+                try await load([first, second], keepingIn: store)
+                #expect(server.requests.map(\.path) == ["/1", "/2"])
+
+                // The first image has left the conversation.
+                try await load([second], keepingIn: store)
+                #expect(store.withLock { Array($0.keys) } == [second])
+                try await load([first, second], keepingIn: store)
+                #expect(server.requests.map(\.path) == ["/1", "/2", "/1"])
+            }
+
+            @Test func anotherAttemptLoadsOnlyWhatIsMissing() async throws {
+                let server = try LoopbackServer(Self.found)
+                defer { server.stop() }
+                let missing = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
+                defer { missing.stop() }
+                let store = Locked<[URL: Data]>([:])
+
+                for _ in 0 ..< 2 {
+                    await #expect(throws: (any Error).self) {
+                        try await load([server.url, missing.url], keepingIn: store)
+                    }
+                }
+
+                #expect(server.requests.count == 1)
+                #expect(missing.requests.count == 2)
+            }
+
+            @Test func imagesPastTheLimitArentKept() async throws {
+                let server = try LoopbackServer(Self.found)
+                defer { server.stop() }
+                let (first, second) = (server.url.appendingPathComponent("1"), server.url.appendingPathComponent("2"))
+                let store = Locked<[URL: Data]>([:])
+
+                for _ in 0 ..< 2 { try await load([first, second], keepingIn: store, limit: Self.gif.utf8.count) }
+
+                #expect(store.withLock { Array($0.keys) } == [first])
+                #expect(server.requests.map(\.path) == ["/1", "/2", "/2"])
             }
         #endif
     }

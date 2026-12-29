@@ -24,21 +24,39 @@ import Foundation
         /// Loads the web images that this context's processor would load with a URL cache.
         ///
         /// Only the processor of a vision model reads images.
-        fileprivate func loadingWebImages(in input: MLXLMCommon.UserInput) async throws -> MLXLMCommon.UserInput {
-            model is any VLMModel ? try await input.loadingWebImages() : input
+        fileprivate func loadingWebImages(
+            in input: MLXLMCommon.UserInput,
+            for session: LanguageModelSession
+        ) async throws -> MLXLMCommon.UserInput {
+            model is any VLMModel ? try await input.loadingWebImages(keepingIn: session.webImages) : input
         }
     }
 
     extension MLXLMCommon.UserInput {
         /// Returns this input with each web image loaded, without a URL cache.
-        func loadingWebImages() async throws -> Self {
+        ///
+        /// An image that `store` has isn't loaded again.
+        /// Afterward, `store` has only images of this input,
+        /// so one that has left the conversation is released.
+        /// The first ones that fit in `limit` bytes are kept, in the form in which they were loaded.
+        func loadingWebImages(
+            keepingIn store: Locked<[URL: Data]>,
+            limit: Int = 64 * 1024 * 1024
+        ) async throws -> Self {
             var input = self
+            var known = store.withLock { $0 }
+            var kept: [URL: Data] = [:]
+            // After an error too, so another attempt doesn't load the same images again.
+            defer { store.withLock { $0 = kept } }
             for (index, image) in images.enumerated() {
                 guard case .url(let url) = image.source, WebImage.isWebURL(url) else { continue }
-                guard let loaded = try await WebImage.data(at: url).flatMap({ CIImage(data: $0) }) else {
+                let address = url.absoluteURL
+                if known[address] == nil { known[address] = try await WebImage.data(at: url) }
+                guard let data = known[address], let loaded = CIImage(data: data) else {
                     throw WebImageError(url: url)
                 }
                 input.images[index].source = .ciImage(loaded)
+                if kept.values.reduce(data.count, { $0 + $1.count }) <= limit { kept[address] = data }
             }
             return input
         }
@@ -1306,7 +1324,9 @@ import Foundation
                     processing: userInputProcessing,
                     additionalContext: additionalContext
                 )
-                let lmInput = try await context.processor.prepare(input: context.loadingWebImages(in: userInput))
+                let lmInput = try await context.processor.prepare(
+                    input: context.loadingWebImages(in: userInput, for: session)
+                )
                 // Generate
                 let resolved = try startGeneration(
                     session: session,
@@ -1445,7 +1465,8 @@ import Foundation
                 prompt: prompt,
                 schema: schema,
                 options: options,
-                includeSchemaInPrompt: includeSchemaInPrompt
+                includeSchemaInPrompt: includeSchemaInPrompt,
+                session: session
             )
             try Task.checkCancellation()
             usage.add(structuredUsage)
@@ -1618,7 +1639,7 @@ import Foundation
                                 additionalContext: additionalContext
                             )
                             let lmInput = try await context.processor.prepare(
-                                input: context.loadingWebImages(in: userInput)
+                                input: context.loadingWebImages(in: userInput, for: session)
                             )
                             // After cancellation, such as while a tool ran,
                             // the session's cache belongs to the next request.
@@ -2282,7 +2303,8 @@ import Foundation
         prompt: Prompt,
         schema: GenerationSchema,
         options: GenerationOptions,
-        includeSchemaInPrompt: Bool
+        includeSchemaInPrompt: Bool,
+        session: LanguageModelSession
     ) async throws -> (String, LanguageModelSession.Usage) {
         let maxTokens = options.maximumResponseTokens ?? 512
         let generateParameters = toStructuredGenerateParameters(options)
@@ -2306,7 +2328,7 @@ import Foundation
             tools: nil,
             additionalContext: additionalContext,
         )
-        let lmInput = try await context.processor.prepare(input: context.loadingWebImages(in: userInput))
+        let lmInput = try await context.processor.prepare(input: context.loadingWebImages(in: userInput, for: session))
 
         let backend = try MLXTokenBackend(
             context: context,
