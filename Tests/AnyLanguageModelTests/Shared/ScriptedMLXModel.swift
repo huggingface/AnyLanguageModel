@@ -18,11 +18,17 @@
 
         private let lock = NSLock()
         private var _prompts: [[Int]] = []
+        private var _templateVariables: [[String: any Sendable]] = []
+        private var _imageCounts: [Int] = []
         private var _passes: [Pass] = []
         private var _evaluationCount = 0
 
         /// The full prompt of each pass, one token for each UTF-8 byte.
         var prompts: [[Int]] { lock.withLock { _prompts } }
+        /// The additional variables that the chat template got for each pass.
+        var templateVariables: [[String: any Sendable]] { lock.withLock { _templateVariables } }
+        /// The number of images in the prompt of each pass.
+        var imageCounts: [Int] { lock.withLock { _imageCounts } }
         var passes: [Pass] { lock.withLock { _passes } }
 
         /// The number of times the model ran, for a prompt or for one token.
@@ -31,8 +37,12 @@
         /// The full prompt of each pass, as text.
         var promptTexts: [String] { prompts.map(scriptedText) }
 
-        func record(prompt: [Int]) {
-            lock.withLock { _prompts.append(prompt) }
+        func record(prompt: [Int], templateVariables: [String: any Sendable], imageCount: Int) {
+            lock.withLock {
+                _prompts.append(prompt)
+                _templateVariables.append(templateVariables)
+                _imageCounts.append(imageCount)
+            }
         }
 
         func record(_ pass: Pass) {
@@ -144,7 +154,11 @@
                 tokens += scriptedTokens("\n")
             }
             tokens += scriptedTokens(generationPrompt)
-            log.record(prompt: tokens)
+            log.record(
+                prompt: tokens,
+                templateVariables: input.additionalContext ?? [:],
+                imageCount: input.images.count
+            )
             return LMInput(tokens: MLXArray(tokens.map(Int32.init)))
         }
     }

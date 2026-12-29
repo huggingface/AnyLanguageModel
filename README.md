@@ -1582,6 +1582,9 @@ By default, images are passed through without an explicit resize override
 
 You can also set `additionalContext` to provide extra JSON template variables
 for model-specific chat templates.
+When a model writes the JSON of a structured response,
+`enable_thinking` is `false` unless you set it yourself,
+because a model such as Qwen3 can't write its thought before the JSON.
 
 The `topP` and `topK` fields
 override the matching values from `GenerationOptions.sampling`.
