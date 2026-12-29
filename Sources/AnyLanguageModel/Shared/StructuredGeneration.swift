@@ -718,7 +718,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         // Like Foundation Models, the object of an enumeration case starts with its `type`,
         // whose value chooses the case. Other unions follow the keys the model writes.
         if variants.count > 1, let key = try caseTypeKey(of: variants) {
-            output += try await emit("\"\(key)\":")
+            output += try await emit("\(try GenerationSchema.jsonString(key)):")
             emittedKeys.insert(key)
             output += try await generateValue(
                 forKey: key,
@@ -754,9 +754,9 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             // Required keys are always offered, so every live variant is complete.
             if keysToOffer.isEmpty { break }
 
-            var candidates: [String] = keysToOffer.map { key in
+            var candidates: [String] = try keysToOffer.map { key in
                 let prefix = emittedAnyProperty ? "," : ""
-                return "\(prefix)\"\(key)\":"
+                return try "\(prefix)\(GenerationSchema.jsonString(key)):"
             }
             // Closing is legal once some live variant has all of its required properties.
             // The model may leave remaining optionals out; that is schema-valid JSON.
@@ -1180,12 +1180,16 @@ extension GenerationSchema {
         return ([root] + defs.values).flatMap(numbers)
     }
 
-    /// Returns `text` as it appears between the quotation marks of a JSON string.
-    static func escapedForJSON(_ text: String) throws -> String {
+    /// Returns `text` as a JSON string, with its quotation marks.
+    static func jsonString(_ text: String) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
-        let json = String(decoding: try encoder.encode(text), as: UTF8.self)
-        return String(json.dropFirst().dropLast())
+        return String(decoding: try encoder.encode(text), as: UTF8.self)
+    }
+
+    /// Returns `text` as it appears between the quotation marks of a JSON string.
+    static func escapedForJSON(_ text: String) throws -> String {
+        String(try jsonString(text).dropFirst().dropLast())
     }
 }
 
