@@ -119,7 +119,9 @@ struct StructuredGenerationTokenCacheTests {
         ClassificationCase(text: "“"),
         ClassificationCase(text: "’"),
         ClassificationCase(text: "\\"),
-        ClassificationCase(text: "\\n"),
+        ClassificationCase(text: "\\n", string: true),
+        ClassificationCase(text: " \\\"a", string: true),
+        ClassificationCase(text: "\\u"),
         ClassificationCase(text: "】"),
         ClassificationCase(text: "hello", string: true),
         ClassificationCase(text: "é", string: true),
@@ -143,8 +145,8 @@ struct StructuredGenerationTokenCacheTests {
         for pass in 1 ... 2 {
             var generator = try ConstrainedJSONGenerator(backend: backend, schema: Int.generationSchema)
             #expect(backend.observations.withLock { $0.specialCalls.values.reduce(0, +) } == pass * 64)
-            // Each preceding generation reads the numeric token and the token that ends it once.
-            #expect(backend.observations.withLock { $0.textCalls.values.reduce(0, +) } == pass * 64 + (pass - 1) * 2)
+            // Each preceding generation reads the token that ends the number once.
+            #expect(backend.observations.withLock { $0.textCalls.values.reduce(0, +) } == pass * 64 + (pass - 1))
             #expect(try await generator.generate() == "1")
         }
     }
@@ -174,7 +176,7 @@ struct StructuredGenerationTokenCacheTests {
     func unsampledStringDifferenceIsIndependent(reverse: Bool) async throws {
         for valid in (reverse ? [true, false] : [false, true]) {
             var texts = baseTexts
-            texts[20] = valid ? "word" : "\\"
+            texts[20] = valid ? "word" : "\n"
             var backend = VocabularyBackend(texts: texts, specialTokens: [63])
             backend.queue = [6, 0]
             let cache = StructuredGenerationTokenCache()
@@ -230,7 +232,7 @@ struct StructuredGenerationTokenCacheTests {
             }
         }
         #expect(original.observations.withLock { $0.specialCalls.values.reduce(0, +) } == 64)
-        #expect(original.observations.withLock { $0.textCalls.values.reduce(0, +) } == 73)
+        #expect(original.observations.withLock { $0.textCalls.values.reduce(0, +) } == 69)
     }
 
     @Test func vocabularySizesHaveSeparateEntries() {

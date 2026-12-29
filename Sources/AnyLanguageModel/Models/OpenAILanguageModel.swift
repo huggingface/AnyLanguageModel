@@ -586,6 +586,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 host: baseURL.host
             )
             let params = try ChatCompletions.createRequestBody(
+                baseURL: baseURL,
                 model: model,
                 messages: messages,
                 tools: tools,
@@ -763,6 +764,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 host: baseURL.host
             )
             let params = try Responses.createRequestBody(
+                baseURL: baseURL,
                 model: model,
                 messages: messages,
                 tools: tools,
@@ -971,6 +973,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         case .responses:
                             path = "responses"
                             params = try Responses.createRequestBody(
+                                baseURL: baseURL,
                                 model: model,
                                 messages: messages,
                                 tools: tools,
@@ -982,6 +985,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         case .chatCompletions:
                             path = "chat/completions"
                             params = try ChatCompletions.createRequestBody(
+                                baseURL: baseURL,
                                 model: model,
                                 messages: messages,
                                 tools: tools,
@@ -1212,6 +1216,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
 private enum ChatCompletions {
     static func createRequestBody<Content: Generable>(
+        baseURL: URL,
         model: String,
         messages: [OpenAIMessage],
         tools: [OpenAITool]?,
@@ -1223,7 +1228,9 @@ private enum ChatCompletions {
     ) throws -> JSONValue {
         var body: [String: JSONValue] = [
             "model": .string(model),
-            "messages": .array(try messages.map { try $0.readingLocalImages().jsonValue(for: .chatCompletions) }),
+            "messages": .array(
+                try messages.map { try $0.readingLocalImages(sentTo: baseURL).jsonValue(for: .chatCompletions) }
+            ),
             "stream": .bool(stream),
         ]
 
@@ -1388,6 +1395,7 @@ private enum ChatCompletions {
 
 private enum Responses {
     static func createRequestBody<Content: Generable>(
+        baseURL: URL,
         model: String,
         messages: [OpenAIMessage],
         tools: [OpenAITool]?,
@@ -1409,7 +1417,7 @@ private enum Responses {
             switch msg.role {
             case .user:
 
-                let userMessage = try msg.readingLocalImages()
+                let userMessage = try msg.readingLocalImages(sentTo: baseURL)
                 // Wrap user content into a single top-level message as required by Responses API
                 let contentBlocks: [JSONValue]
                 switch userMessage.content {
@@ -1892,12 +1900,12 @@ private struct OpenAIMessage: Hashable, Codable, Sendable {
     var reasoning: [String: JSONValue] = [:]
 
     /// This message with the data of its local image files in place of their URLs,
-    /// for a request that sends the message's images.
-    func readingLocalImages() throws -> OpenAIMessage {
+    /// for a request to `baseURL` that sends the message's images.
+    func readingLocalImages(sentTo baseURL: URL) throws -> OpenAIMessage {
         guard case .blocks(let blocks) = content else { return self }
         let readBlocks = try blocks.map { block in
             guard case .imageURL(let url) = block else { return block }
-            return .imageURL(try LocalImageFile.sendableURL(for: url, provider: "OpenAI"))
+            return .imageURL(try LocalImageFile.sendableURL(for: url, provider: "OpenAI", baseURL: baseURL))
         }
         return OpenAIMessage(role: role, content: .blocks(readBlocks), reasoning: reasoning)
     }
@@ -2247,7 +2255,8 @@ private struct OpenAIStreamedToolCall {
 
 /// Accumulates streamed Chat Completions tool call deltas across OpenAI-compatible servers,
 /// preserving non-empty IDs on continuation deltas, handling omitted indices, and keeping
-/// distinct IDs separate when a server reuses an index.
+/// distinct IDs separate when a server reuses an index,
+/// and distinct indexes separate when a server reuses an ID.
 ///
 /// A nameless, indexless delta that first supplies an ID continues
 /// the one open call that has no ID yet.
@@ -2316,17 +2325,25 @@ private struct OpenAIStreamedToolCalls {
     }
 
     private mutating func resolveSlot(index: Int?, id: String?, startsNamedCall: Bool) -> Int {
+        // Calls at different indexes can share an ID, so an index that differs decides.
+        // Some servers send every call at one index, so there the ID decides.
+        if let index {
+            let active = activeSlotByIndex[index]
+            // A name at an index without a call starts one.
+            if let id, active != nil || !startsNamedCall,
+                let existing = entries.lastIndex(where: {
+                    $0.call.id == id && ($0.index == nil || $0.index == index)
+                })
+            {
+                return existing
+            }
+            if let active, id == nil || entries[active].call.id == nil {
+                return active
+            }
+            return createSlot(index: index)
+        }
         if let id, let existing = slotByID[id] {
             return existing
-        }
-        if let index, let existing = activeSlotByIndex[index] {
-            if let id, let existingID = entries[existing].call.id, existingID != id {
-                return createSlot(index: index)
-            }
-            return existing
-        }
-        if let index {
-            return createSlot(index: index)
         }
         if let id {
             if !startsNamedCall {

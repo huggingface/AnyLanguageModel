@@ -136,6 +136,19 @@ struct ToolContinuationTests {
         #expect(remaining == previous + (edited ? [inserted, kept] : [inserted]))
     }
 
+    // A callback can add another output with the same ID to an appended round.
+    @Test func rollbackRemovesEveryOutputOfAnAppendedRound() {
+        let previous = Self.round("previous")
+        let current = Self.round("current")
+        let history = previous + current
+        let appended = AppendedTranscriptEntries(
+            keys: Set(keyedTranscriptEntries(history).suffix(current.count).map(\.key)),
+            history: history
+        )
+        let remaining = removingAppendedTranscriptEntries(appended, from: history + [Self.round("added")[1]])
+        #expect(remaining == previous)
+    }
+
     // A later round's output that equals an appended output
     // belongs to the later response while the appended output keeps its key.
     @Test func rollbackKeepsALaterOutputThatEqualsAnAppendedOutput() {
