@@ -212,18 +212,19 @@
         #endif
 
         /// A completion handler of the shared session holds the queue of that session.
-        @Test func anAttachmentLoadsWhileTheQueueOfTheSharedSessionIsBusy() async throws {
+        @Test(arguments: Loader.allCases)
+        func anImageLoadsWhileTheQueueOfTheSharedSessionIsBusy(loader: Loader) async throws {
             let server = try LoopbackServer(Self.found)
             defer { server.stop() }
             let url = server.url
-            let segments = Locked(0)
+            let size = Locked<CGSize?>(nil)
             let isLoadedInTime = Locked<Bool?>(nil)
 
             URLSession.shared.dataTask(with: url) { _, _, _ in
                 let isLoaded = DispatchSemaphore(value: 0)
-                Thread.detachNewThread {
-                    let loaded = try? Prompt { Attachment(imageURL: url, orientation: .right) }.makeTranscriptSegments()
-                    segments.withLock { $0 = loaded?.count ?? 0 }
+                Task.detached {
+                    let loaded = try? await loader.load(url)
+                    size.withLock { $0 = loaded }
                     isLoaded.signal()
                 }
                 // A load that needs the queue can't end before this wait does.
@@ -233,7 +234,7 @@
 
             try await waitUntil { isLoadedInTime.withLock { $0 } != nil }
             #expect(isLoadedInTime.withLock { $0 } == true)
-            #expect(segments.withLock { $0 } == 1)
+            #expect(size.withLock { $0 } == CGSize(width: 1, height: 1))
         }
 
         @Test func cancellingStopsTheRequest() async throws {

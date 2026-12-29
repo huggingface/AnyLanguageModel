@@ -20,11 +20,11 @@
         /// Cancelling the calling task cancels the request, and this method throws `CancellationError`.
         static func data(at url: URL) async throws -> Data? {
             let (results, continuation) = AsyncStream<Data?>.makeStream()
-            let task = start(url, in: .shared) {
+            let cancel = start(url) {
                 continuation.yield($0)
                 continuation.finish()
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { _ in cancel() }
             var data: Data?
             for await result in results { data = result }
             try Task.checkCancellation()
@@ -32,27 +32,13 @@
         }
 
         /// Returns the data at a web URL, or `nil` if it can't be loaded, and blocks the calling thread until then.
-        ///
-        /// The shared session gives all its results on one serial queue.
-        /// A completion handler of the app can hold that queue while it waits for the calling thread,
-        /// so a load that blocks needs a queue of its own.
-        /// Of the ways to have one, only `NSURLConnection` asks the classes that the app registers,
-        /// and watchOS doesn't have it.
         static func dataBlocking(at url: URL) -> Data? {
             let result = Locked<Data?>(nil)
             let semaphore = DispatchSemaphore(value: 0)
-            let completion: @Sendable (Data?) -> Void = { data in
+            _ = start(url) { data in
                 result.withLock { $0 = data }
                 semaphore.signal()
             }
-            #if os(watchOS)
-                _ = start(url, in: session, completion: completion)
-            #else
-                let load = ConnectionLoad(completion: completion)
-                let connection = NSURLConnection(request: request(for: url), delegate: load, startImmediately: false)
-                connection?.setDelegateQueue(connectionQueue)
-                connection?.start()
-            #endif
             semaphore.wait()
             return result.withLock { $0 }
         }
@@ -76,37 +62,74 @@
             private static let dispatchQueue = DispatchQueue(label: "AnyLanguageModel.WebImage")
         #endif
 
-        private static func request(for url: URL) -> URLRequest {
+        /// Starts a load, and returns a function that cancels it.
+        ///
+        /// The shared session gives all its results on one serial queue.
+        /// A completion handler of the app can hold that queue while it waits for an image,
+        /// so a load needs a queue of its own.
+        /// Of the ways to have one, only `NSURLConnection` asks the classes that the app registers,
+        /// and watchOS doesn't have it.
+        private static func start(
+            _ url: URL,
+            completion: @escaping @Sendable (Data?) -> Void
+        ) -> @Sendable () -> Void {
             // An earlier version could leave the image in a cache, so no cache is read either.
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
             request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-            return request
-        }
-
-        private static func start(
-            _ url: URL,
-            in session: URLSession,
-            completion: @escaping @Sendable (Data?) -> Void
-        ) -> URLSessionTask {
-            let task = session.dataTask(with: request(for: url))
-            task.delegate = Load(completion: completion)
-            task.resume()
-            return task
+            let load = Load(completion: completion)
+            #if os(watchOS)
+                let task = session.dataTask(with: request)
+                task.delegate = load
+                task.resume()
+                return { task.cancel() }
+            #else
+                guard let connection = NSURLConnection(request: request, delegate: load, startImmediately: false) else {
+                    completion(nil)
+                    return {}
+                }
+                connection.setDelegateQueue(connectionQueue)
+                connection.start()
+                nonisolated(unsafe) let started = connection
+                return { connectionQueue.addOperation { started.cancel() } }
+            #endif
         }
 
         /// Collects a response, and refuses to have it stored.
         ///
         /// The request's `no-store` directive isn't enough:
         /// a `URLProtocol` can answer with the policy `.allowed`.
-        /// A task with a completion handler doesn't ask its delegate about that.
-        private final class Load: NSObject, URLSessionDataDelegate {
-            private let data = Locked(Data())
+        fileprivate final class Load: NSObject {
+            private let received = Locked<(response: URLResponse?, data: Data)>((nil, Data()))
             private let completion: @Sendable (Data?) -> Void
 
             init(completion: @escaping @Sendable (Data?) -> Void) { self.completion = completion }
 
+            fileprivate func start(_ response: URLResponse) { received.withLock { $0 = (response, Data()) } }
+
+            fileprivate func append(_ data: Data) { received.withLock { $0.data.append(data) } }
+
+            fileprivate func finish(_ error: (any Error)?) {
+                let (response, data) = received.withLock { $0 }
+                let isErrorResponse = (response as? HTTPURLResponse).map { $0.statusCode >= 400 } ?? false
+                completion(error == nil && !isErrorResponse ? data : nil)
+            }
+        }
+    }
+
+    #if os(watchOS)
+        extension WebImage.Load: URLSessionDataDelegate {
+            func urlSession(
+                _ session: URLSession,
+                dataTask: URLSessionDataTask,
+                didReceive response: URLResponse,
+                completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+            ) {
+                start(response)
+                completionHandler(.allow)
+            }
+
             func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-                self.data.withLock { $0.append(data) }
+                append(data)
             }
 
             func urlSession(
@@ -119,43 +142,25 @@
             }
 
             func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-                let isErrorResponse = (task.response as? HTTPURLResponse).map { $0.statusCode >= 400 } ?? false
-                completion(error == nil && !isErrorResponse ? data.withLock { $0 } : nil)
+                finish(error)
             }
         }
+    #else
+        extension WebImage.Load: NSURLConnectionDataDelegate {
+            func connection(_ connection: NSURLConnection, didReceive response: URLResponse) { start(response) }
 
-        #if !os(watchOS)
-            /// Does for a connection what ``Load`` does for a task.
-            private final class ConnectionLoad: NSObject, NSURLConnectionDataDelegate {
-                private let data = Locked<Data?>(nil)
-                private let completion: @Sendable (Data?) -> Void
+            func connection(_ connection: NSURLConnection, didReceive data: Data) { append(data) }
 
-                init(completion: @escaping @Sendable (Data?) -> Void) { self.completion = completion }
-
-                func connection(_ connection: NSURLConnection, didReceive response: URLResponse) {
-                    let isErrorResponse = (response as? HTTPURLResponse).map { $0.statusCode >= 400 } ?? false
-                    data.withLock { $0 = isErrorResponse ? nil : Data() }
-                }
-
-                func connection(_ connection: NSURLConnection, didReceive data: Data) {
-                    self.data.withLock { $0?.append(data) }
-                }
-
-                func connection(
-                    _ connection: NSURLConnection,
-                    willCacheResponse cachedResponse: CachedURLResponse
-                ) -> CachedURLResponse? {
-                    nil
-                }
-
-                func connectionDidFinishLoading(_ connection: NSURLConnection) {
-                    completion(data.withLock { $0 })
-                }
-
-                func connection(_ connection: NSURLConnection, didFailWithError error: any Error) {
-                    completion(nil)
-                }
+            func connection(
+                _ connection: NSURLConnection,
+                willCacheResponse cachedResponse: CachedURLResponse
+            ) -> CachedURLResponse? {
+                nil
             }
-        #endif
-    }
+
+            func connectionDidFinishLoading(_ connection: NSURLConnection) { finish(nil) }
+
+            func connection(_ connection: NSURLConnection, didFailWithError error: any Error) { finish(error) }
+        }
+    #endif
 #endif
