@@ -9,8 +9,14 @@ import Testing
 
 @Suite("Generable macro guides")
 struct GenerableMacroGuideTests {
-    /// The guides that the `@Generable` expansion of `source` gives its one property.
-    private func expandedGuides(of source: String) throws -> String {
+    /// The schema property that the `@Generable` expansion of a structure gives `property`.
+    private func expandedProperty(_ property: String, line: String) throws -> String {
+        let source = """
+            @Generable
+            struct Sample {
+                \(property)
+            }
+            """
         let file = Parser.parse(source: source)
         let structDecl = try #require(file.statements.first?.item.as(StructDeclSyntax.self))
         let attribute = try #require(structDecl.attributes.first?.as(AttributeSyntax.self))
@@ -20,53 +26,72 @@ struct GenerableMacroGuideTests {
             conformingTo: [],
             in: BasicMacroExpansionContext()
         )
-        let expansion = members.map(\.description).joined(separator: "\n")
-        let line = try #require(
-            expansion.split(separator: "\n").first { $0.contains("guides:") }
-        )
-        return line.trimmingCharacters(in: .whitespaces)
+        let schema = try #require(members.map(\.description).first { $0.contains("generationSchema") })
+        let lines = schema.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        let start = try #require(lines.firstIndex { $0.hasPrefix("GenerationSchema.Property(") })
+        return try #require(lines[start...].first { $0.hasPrefix("\(line):") })
     }
 
-    /// A later bound replaces an earlier one that it contradicts,
-    /// as in a schema built from the guides directly.
+    /// As in Foundation Models, guides reach the schema as written, in order.
+    /// The schema decides what contradicting bounds mean.
     @Test(arguments: [
-        ("Int", ".minimum(10), .maximum(5)", "guides: [.maximum(5)]"),
-        ("Int", ".maximum(5), .minimum(10)", "guides: [.minimum(10)]"),
-        ("Double", ".minimum(1.0), .maximum(0.5)", "guides: [.maximum(0.5)]"),
-        ("Double", ".maximum(0.5), .minimum(1.0)", "guides: [.minimum(1.0)]"),
-        ("Int", ".range(1...9), .maximum(0)", "guides: [.maximum(0)]"),
-        ("Int", ".range(1...9), .minimum(10)", "guides: [.minimum(10)]"),
+        ".minimum(10), .maximum(5)",
+        ".range(1...9), .minimum(10)",
+        ".minimum(-3)",
+        ".range(0...Limits.top)",
+        ".maximum(1_000)",
+        ".count(Limits.top)",
+        ".count(2), .element(.range(0...5))",
+        "GenerationGuide<Int>.range(1...9)",
+        "Limits.guide",
+        #".anyOf(["a", "b"])"#,
+        "#/a+/#",
     ])
-    func contradictingBoundsKeepTheLaterOne(type: String, guides: String, expected: String) throws {
-        let source = """
-            @Generable
-            struct Sample {
-                @Guide(\(guides))
-                var value: \(type)
-            }
-            """
-        #expect(try expandedGuides(of: source) == expected)
+    func guidesAreWrittenAsGiven(guides: String) throws {
+        let property = "@Guide(description: \"A value\", \(guides)) var value: Value"
+        #expect(try expandedProperty(property, line: "guides") == "guides: [\(guides)]")
     }
 
-    /// Bounds in order still expand to the guides they expanded to before.
+    /// The macro sees only the spelling of a type, so no spelling loses the guides.
     @Test(arguments: [
-        ("Int", ".minimum(1), .maximum(9)", "guides: [.range(1...9)]"),
-        ("Int", ".maximum(9), .minimum(1)", "guides: [.range(1...9)]"),
-        ("Int", ".minimum(5), .maximum(5)", "guides: [.range(5...5)]"),
-        ("Int", ".range(1...9)", "guides: [.range(1...9)]"),
-        ("Int", ".minimum(-3)", "guides: [.minimum(-3)]"),
-        ("Int", ".maximum(3)", "guides: [.maximum(3)]"),
-        ("Double", ".minimum(0.5), .maximum(1.5)", "guides: [.range(0.5...1.5)]"),
-        ("Double", ".range(0.0...1.0)", "guides: [.range(0.0...1.0)]"),
+        "Float", "Decimal", "Float?", "Optional<Float>", "Swift.Float", "Foundation.Decimal", "(Float)", "Alias",
     ])
-    func boundsInOrderAreUnchanged(type: String, guides: String, expected: String) throws {
-        let source = """
-            @Generable
-            struct Sample {
-                @Guide(\(guides))
-                var value: \(type)
-            }
+    func guidesDoNotDependOnTheTypeSpelling(type: String) throws {
+        let property = "@Guide(.range(1...9)) var value: \(type)"
+        #expect(try expandedProperty(property, line: "guides") == "guides: [.range(1...9)]")
+        #expect(try expandedProperty(property, line: "type") == "type: \(type).self,")
+    }
+
+    @Test(arguments: ["Float ", "Float /* unit */ ", "Float // unit", "Float = 3", "Float/* unit */= 3"])
+    func triviaAfterTheTypeIsLeftOut(typeAndTrivia: String) throws {
+        let property = "@Guide(.range(1...9)) var value: \(typeAndTrivia)"
+        #expect(try expandedProperty(property, line: "guides") == "guides: [.range(1...9)]")
+        #expect(try expandedProperty(property, line: "type") == "type: Float.self,")
+    }
+
+    @Test(arguments: [
+        #""plain""#,
+        #""say \"hi\"""#,
+        ##"#"a "raw" \d"#"##,
+        "Texts.value",
+        #""one " + "two""#,
+        "nil",
+    ])
+    func descriptionsAreWrittenAsGiven(description: String) throws {
+        let property = "@Guide(description: \(description), .minimum(1)) var value: Int"
+        #expect(try expandedProperty(property, line: "description") == "description: \(description),")
+    }
+
+    @Test func repeatedGuidesAreCombined() throws {
+        let property = """
+            @Guide(description: "one") @Guide(.minimum(1)) @Guide(.maximum(9)) var value: Int
             """
-        #expect(try expandedGuides(of: source) == expected)
+        #expect(try expandedProperty(property, line: "description") == #"description: "one","#)
+        #expect(try expandedProperty(property, line: "guides") == "guides: [.minimum(1), .maximum(9)]")
+    }
+
+    @Test func propertyWithoutAGuide() throws {
+        #expect(try expandedProperty("var value: Int", line: "description") == "description: nil,")
+        #expect(try expandedProperty("var value: Int", line: "guides") == "guides: []")
     }
 }

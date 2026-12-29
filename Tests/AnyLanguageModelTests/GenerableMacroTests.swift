@@ -158,9 +158,8 @@ struct GenerableMacroTests {
         let jsonData = try encoder.encode(schema)
         let jsonString = String(data: jsonData, encoding: .utf8)!
 
-        // Verify the special characters are escaped
-        #expect(jsonString.contains(#"\\\"quotes\\\""#))
-        #expect(jsonString.contains(#"backslashes \\\\"#))
+        // Verify the special characters are escaped once, by the JSON encoder
+        #expect(jsonString.contains(#"with \"quotes\" and backslashes \\""#))
 
         // Verify roundtrip encoding/decoding works
         let decoder = JSONDecoder()
