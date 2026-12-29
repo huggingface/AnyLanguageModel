@@ -108,8 +108,11 @@ public struct GenerationOptions: Sendable, Equatable {
     ///   and the strategy's seed replaces its `seed` custom option.
     ///   Its `mirostat` custom option replaces the strategy and the strategy's seed.
     /// - `CoreMLLanguageModel` applies each strategy and ignores the seed.
-    ///   Without a strategy, it picks the most likely token for a text response,
-    ///   and samples with a probability threshold of `0.95` for a structured response.
+    ///   Without a strategy, it samples if ``temperature`` is above `0`,
+    ///   and picks the most likely token if it's `0`.
+    ///   Without either, it picks the most likely token for a text response,
+    ///   and samples for a structured response.
+    ///   A structured response uses a probability threshold of `0.95` unless the strategy sets one.
     /// - ``AnthropicLanguageModel``, ``GeminiLanguageModel``, ``OpenAILanguageModel``,
     ///   and ``OpenResponsesLanguageModel`` ignore the strategy and its seed.
     ///   To set them, use the custom options of the model:
@@ -159,10 +162,12 @@ public struct GenerationOptions: Sendable, Equatable {
     /// - `LlamaLanguageModel` applies it, except with ``SamplingMode/greedy``, which uses no temperature.
     ///   Its `temperature` custom option replaces it.
     ///   Without either, it uses `0.8` for a text response and `0.2` for a structured response.
-    /// - `CoreMLLanguageModel` applies a temperature above `0` when it samples:
-    ///   with a random ``sampling`` strategy, and in a structured response without ``SamplingMode/greedy``.
-    ///   Otherwise it picks the most likely token, which no temperature changes.
-    ///   Without a temperature, it uses `1` for a text response and `0.2` for a structured response.
+    /// - `CoreMLLanguageModel` applies a temperature above `0`,
+    ///   except with ``SamplingMode/greedy``, which uses no temperature.
+    ///   With a temperature of `0`, it picks the most likely token, unless ``sampling`` has a random strategy.
+    ///   Without a temperature, it uses `0.2` for a structured response.
+    ///   A text response then picks the most likely token,
+    ///   or uses a temperature of `1` with a random strategy.
     ///
     /// - Note: Leaving `temperature` nil lets the system choose a reasonable
     ///   default on your behalf.
