@@ -118,6 +118,12 @@ public final class SessionPropertyValues: @unchecked Sendable {
     ///   but the history can change before then, so read it again in the task before you change it.
     ///   If the task writes back entries that it read earlier instead,
     ///   the session keeps the entries that were added since.
+    ///   A write from such a task can make a profile callback that sets the history
+    ///   throw ``LanguageModelSession/DynamicProfileError/historyMutationWhileRunningCallback``.
+    ///   A task that a profile callback starts can also write after the callback returns.
+    ///   The next callbacks for the same model request read that write, and can set the history too.
+    ///   But `onResponse`, a callback for a later model request,
+    ///   and a callback that is already running can still throw that error.
     public var history: Transcript.HistoryView {
         get {
             _accessSessionProperty(keyPath: \.history)
@@ -142,6 +148,7 @@ public final class SessionPropertyValues: @unchecked Sendable {
                     history.persist(history.entries)
                 } else {
                     let ended = SessionPropertyBinding.values === self ? SessionPropertyBinding.endedHistory : nil
+                    if let ended, ended.persistAfterEnd(newValue) { return }
                     historySetter { current in ended?.rebasing(newValue, onto: current) ?? newValue }
                 }
             }
@@ -201,6 +208,10 @@ public final class SessionPropertyValues: @unchecked Sendable {
     /// so that later writes aren't kept either,
     /// and ``SessionHistoryBinding/hasConflict`` becomes `true`.
     /// A writable binding without a version keeps its writes to itself.
+    ///
+    /// A write after the binding ended also moves `version` and the binding,
+    /// if the session history is still at `version`,
+    /// so that the request's later callbacks read that write and can write too.
     func historyBinding(
         _ entries: [Transcript.Entry],
         isWritable: Bool,
@@ -211,6 +222,7 @@ public final class SessionPropertyValues: @unchecked Sendable {
     ) -> SessionHistoryBinding {
         let conflict = Locked(false)
         let persist: (@Sendable ([Transcript.Entry]) -> Void)?
+        let persistAfterEnd: (@Sendable (SessionHistoryBinding, [Transcript.Entry]) -> Bool)?
         if isWritable, let version {
             let snapshotVersion = Locked(snapshotVersion)
             persist = { [historyReplacer] updated in
@@ -236,15 +248,29 @@ public final class SessionPropertyValues: @unchecked Sendable {
                     conflict.withLock { $0 = true }
                 }
             }
+            persistAfterEnd = { [historyGetter, historyReplacer] binding, updated in
+                version.withLock { base in
+                    guard let expected = base else { return false }
+                    let durable = binding.rebasing(updated, onto: historyGetter())
+                    guard let committed = historyReplacer(durable, expected) else { return false }
+                    base = committed
+                    snapshotVersion.withLock { $0 = committed }
+                    binding.entries = durable
+                    onChange?(binding.entries)
+                    return true
+                }
+            }
         } else {
             persist = nil
+            persistAfterEnd = nil
         }
         return SessionHistoryBinding(
             entries,
             isWritable: isWritable,
             protectedEntryKeys: protectedEntryKeys,
             conflict: conflict,
-            persist: persist
+            persist: persist,
+            persistAfterEnd: persistAfterEnd
         )
     }
 
@@ -342,13 +368,15 @@ final class SessionHistoryBinding: @unchecked Sendable {
     private let conflict: Locked<Bool>
     private let isReread = Locked(false)
     private let persistValue: (@Sendable ([Transcript.Entry]) -> Void)?
+    private let persistValueAfterEnd: (@Sendable (SessionHistoryBinding, [Transcript.Entry]) -> Bool)?
 
     init(
         _ entries: [Transcript.Entry],
         isWritable: Bool,
         protectedEntryKeys: Set<TranscriptEntryKey> = [],
         conflict: Locked<Bool> = Locked(false),
-        persist: (@Sendable ([Transcript.Entry]) -> Void)? = nil
+        persist: (@Sendable ([Transcript.Entry]) -> Void)? = nil,
+        persistAfterEnd: (@Sendable (SessionHistoryBinding, [Transcript.Entry]) -> Bool)? = nil
     ) {
         storage = Locked(
             entries.filter { entry in
@@ -364,6 +392,7 @@ final class SessionHistoryBinding: @unchecked Sendable {
         )
         self.conflict = conflict
         self.persistValue = persist
+        self.persistValueAfterEnd = persistAfterEnd
     }
 
     /// Whether the session history changed after the snapshot that this binding reflects,
@@ -387,6 +416,15 @@ final class SessionHistoryBinding: @unchecked Sendable {
 
     func persist(_ entries: [Transcript.Entry]) {
         persistValue?(entries)
+    }
+
+    /// Writes `updated` to the session history for a task that outlived this binding,
+    /// as a change of the binding's request.
+    ///
+    /// Returns `false`, without a change, if the binding doesn't persist writes
+    /// or the session history changed outside the request.
+    func persistAfterEnd(_ updated: [Transcript.Entry]) -> Bool {
+        persistValueAfterEnd?(self, updated) ?? false
     }
 
     /// Records that a task read the session's own history after this binding ended.

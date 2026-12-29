@@ -252,6 +252,122 @@ struct ProfileHistoryConflictTests {
         #expect(texts(session.transcript) == ["A", "response"])
     }
 
+    // The callbacks of one request run in turn,
+    // so a task that one of them started doesn't conflict with the next one.
+    @Test func aCallbackCanWriteAfterALateWriteFromAnEarlierCallback() async throws {
+        let release = ConflictGate()
+        let write = Locked<Task<Void, Never>?>(nil)
+        let session = LanguageModelSession(
+            profile: LanguageModelSession.Profile {
+                Instructions("Late writes")
+                LateWriteTool {
+                    await release.open()
+                    await write.withLock { $0 }?.value
+                }
+            }
+            .model(LateWriteModel {})
+            .onToolCall { _ in
+                guard let properties = SessionPropertyBinding.values else { return }
+                write.withLock {
+                    $0 = Task {
+                        await release.wait()
+                        properties.history = properties.history.filter { text(of: $0) != "Seed" }
+                    }
+                }
+            }
+            .onToolOutput { _, _ in
+                guard let properties = SessionPropertyBinding.values else { return }
+                #expect(kinds(properties.history) == ["prompt", "calls", "output"])
+                properties.history = [direct] + properties.history
+            },
+            history: [seed]
+        )
+        _ = try await session.respond(to: "A")
+
+        #expect(kinds(session.properties.history) == ["prompt", "prompt", "calls", "output", "response"])
+        #expect(texts(session.transcript) == ["Direct", "A", "response"])
+    }
+
+    // `onActivate` and `onPrompt` share one view of the history.
+    @Test func onPromptCanWriteAfterALateWriteFromOnActivate() async throws {
+        let release = ConflictGate()
+        let write = Locked<Task<Void, Never>?>(nil)
+        let session = LanguageModelSession(
+            profile: LanguageModelSession.Profile { Instructions("Late writes") }
+                .model(ConflictModel())
+                .onActivate {
+                    guard let properties = SessionPropertyBinding.values else { return }
+                    let kept = properties.history
+                    write.withLock {
+                        $0 = Task {
+                            await release.wait()
+                            properties.history = kept.filter { text(of: $0) != "Seed" }
+                        }
+                    }
+                }
+                .onPrompt { _ in
+                    guard let properties = SessionPropertyBinding.values else { return }
+                    await release.open()
+                    await write.withLock { $0 }?.value
+                    #expect(properties.history.compactMap(text(of:)) == ["A"])
+                    properties.history = [direct] + properties.history
+                },
+            history: [seed]
+        )
+        _ = try await session.respond(to: "A")
+
+        #expect(texts(session.transcript) == ["Direct", "A", "response"])
+    }
+
+    // A change from outside the request still makes a later callback's write fail.
+    @Test func aLateWriteDoesNotHideAnotherChange() async throws {
+        let release = ConflictGate()
+        let write = Locked<Task<Void, Never>?>(nil)
+        let changeHistory = Locked<(@Sendable () -> Void)?>(nil)
+        let session = LanguageModelSession(
+            profile: LanguageModelSession.Profile {
+                Instructions("Late writes")
+                LateWriteTool {
+                    changeHistory.withLock { $0 }?()
+                    await release.open()
+                    await write.withLock { $0 }?.value
+                }
+            }
+            .model(LateWriteModel {})
+            .onToolCall { _ in
+                guard let properties = SessionPropertyBinding.values else { return }
+                let kept = properties.history
+                write.withLock {
+                    $0 = Task {
+                        await release.wait()
+                        properties.history = kept.filter { text(of: $0) != "Seed" }
+                    }
+                }
+            }
+            .onToolOutput { _, _ in
+                guard let properties = SessionPropertyBinding.values else { return }
+                properties.history = properties.history.filter { text(of: $0) != "Seed" }
+            },
+            history: [seed]
+        )
+        let transcript = Locked<[String]>([])
+        changeHistory.withLock {
+            $0 = { [weak session] in
+                guard let session else { return }
+                // Without the binding, this is a write from outside the request.
+                SessionPropertyBinding.$values.withValue(nil) {
+                    session.properties.history += [direct]
+                }
+                transcript.withLock { $0 = texts(session.transcript) }
+            }
+        }
+        await #expect(throws: LanguageModelSession.DynamicProfileError.historyMutationWhileRunningCallback) {
+            try await session.respond(to: "A")
+        }
+        #expect(transcript.withLock { $0 } == ["Seed", "A", "Direct"])
+        #expect(texts(session.transcript) == ["A", "Direct"])
+    }
+
     // A stale `onResponse` write must not delete an overlapping request's turn.
     // The overlapping request adds its prompt,
     // then waits for the paused callback before its own profile actions run.
