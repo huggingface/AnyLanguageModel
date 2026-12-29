@@ -304,6 +304,10 @@ import Foundation
             }
 
             /// Additional key-value pairs injected into the chat template rendering context.
+            ///
+            /// For the prompt that a structured response is generated from,
+            /// `enable_thinking` is `false` unless you set it here,
+            /// because the model can't write a thought before the JSON.
             public var additionalContext: [String: AnyLanguageModel.JSONValue]?
 
             var additionalContextForUserInput: [String: any Sendable]? {
@@ -2309,7 +2313,13 @@ import Foundation
         let schemaPrompt = includeSchemaInPrompt ? schema.schemaPrompt() : nil
         let chat = normalizeChatForStructuredGeneration(baseChat, schemaPrompt: schemaPrompt)
 
-        let additionalContext = options[custom: MLXLanguageModel.self]?.additionalContextForUserInput
+        // The generator starts with the JSON, so a model such as Qwen3 can't write its thought first.
+        // Its chat template writes an empty thought instead when this variable is false.
+        // A template that doesn't read the variable ignores it.
+        var additionalContext: [String: any Sendable] = ["enable_thinking": false]
+        if let custom = options[custom: MLXLanguageModel.self]?.additionalContextForUserInput {
+            additionalContext.merge(custom) { _, appValue in appValue }
+        }
         let userInputProcessing =
             options[custom: MLXLanguageModel.self]?.processingForUserInput
             ?? .init(resize: nil)

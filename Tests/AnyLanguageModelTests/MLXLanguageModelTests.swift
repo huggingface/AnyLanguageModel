@@ -1180,6 +1180,74 @@ import Testing
             await model.removeFromCache()
         }
 
+        // Qwen3's template writes an empty thought when `enable_thinking` is false.
+        // Without it, the model starts its JSON where it expects to think.
+        @Test(arguments: [false, true])
+        func structuredResponseTurnsThinkingOff(_ streaming: Bool) async throws {
+            let (model, log) = makeScriptedMLXModel(outputs: [#"{"message":"ok"}"#])
+            let image = Transcript.ImageSegment(data: testImageData, mimeType: "image/png")
+            for images in [[], [image]] {
+                let session = LanguageModelSession(model: model)
+                _ =
+                    try await streaming
+                    ? session.streamResponse(
+                        to: "Hi.",
+                        images: images,
+                        generating: SimpleString.self,
+                        options: options
+                    ).collect()
+                    : session.respond(to: "Hi.", images: images, generating: SimpleString.self, options: options)
+            }
+            #expect(log.templateVariables.map { $0["enable_thinking"] as? Bool } == [false, false])
+            #expect(log.imageCounts == [0, 1])
+            await model.removeFromCache()
+        }
+
+        @Test(arguments: [nil, false, true], [false, true])
+        func structuredResponseKeepsTheAppsTemplateVariables(thinking: Bool?, streaming: Bool) async throws {
+            let (model, log) = makeScriptedMLXModel(outputs: [#"{"message":"ok"}"#])
+            var custom = MLXLanguageModel.CustomGenerationOptions.default
+            custom.additionalContext = ["user_name": "Alice"]
+            custom.additionalContext?["enable_thinking"] = thinking.map { .bool($0) }
+            var options = options
+            options[custom: MLXLanguageModel.self] = custom
+            let session = LanguageModelSession(model: model)
+            _ =
+                try await streaming
+                ? session.streamResponse(to: "Hi.", generating: SimpleString.self, options: options).collect()
+                : session.respond(to: "Hi.", generating: SimpleString.self, options: options)
+            let variables = try #require(log.templateVariables.first)
+            #expect(variables["enable_thinking"] as? Bool == thinking ?? false)
+            #expect(variables["user_name"] as? String == "Alice")
+            #expect(variables.count == 2)
+            await model.removeFromCache()
+        }
+
+        // The structured pass has its own cache,
+        // so its different prompt doesn't cost the next text turn the session's cache.
+        @Test(arguments: [false, true])
+        func onlyTheStructuredPassTurnsThinkingOff(_ streaming: Bool) async throws {
+            let (model, log) = makeScriptedMLXModel(outputs: [
+                "hello",
+                #"<tool_call>{"name": "getWeather", "arguments": {"city": "Paris"}}</tool_call>"#,
+                "answer",
+                #"{"city":"Paris","temperatureFahrenheit":72}"#,
+                "goodbye",
+            ])
+            let session = LanguageModelSession(model: model, tools: [WeatherTool()])
+            _ = try await respond(session, to: "Hi.", streaming: streaming)
+            let prompt = "Weather in Paris?"
+            _ =
+                try await streaming
+                ? session.streamResponse(to: prompt, generating: WeatherReport.self, options: options).collect()
+                : session.respond(to: prompt, generating: WeatherReport.self, options: options)
+            _ = try await respond(session, to: "Bye.", streaming: streaming)
+            #expect(log.templateVariables.map { $0["enable_thinking"] as? Bool } == [nil, nil, nil, false, nil])
+            #expect(log.templateVariables.map(\.count) == [0, 0, 0, 1, 0])
+            #expect(log.passes.map { $0.cachedTokenCount > 0 } == [false, true, true, false, true])
+            await model.removeFromCache()
+        }
+
         @Test(arguments: [false, true])
         func cancelledStructuredResponseStopsTheModel(_ streaming: Bool) async throws {
             let pause = ScriptedMLXPause()
