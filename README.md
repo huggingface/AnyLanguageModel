@@ -1506,7 +1506,7 @@ Runs [Core ML](https://developer.apple.com/documentation/coreml) models
 (requires `CoreML` trait):
 
 ```swift
-let model = CoreMLLanguageModel(url: URL(fileURLWithPath: "path/to/model.mlmodelc"))
+let model = try await CoreMLLanguageModel(url: URL(fileURLWithPath: "path/to/model.mlmodelc"))
 
 let session = LanguageModelSession(model: model)
 let response = try await session.respond {
