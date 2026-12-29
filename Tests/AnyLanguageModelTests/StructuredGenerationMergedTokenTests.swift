@@ -335,6 +335,73 @@ struct StructuredGenerationMergedTokenTests {
         #expect(run.decoded == run.output)
     }
 
+    // MARK: - Objects
+
+    private func objectWithOptional(_ value: GenerationSchema.Node) -> GenerationSchema.Node {
+        .object(.init(description: nil, properties: ["a": value, "b": value], required: ["a"]))
+    }
+
+    /// Nothing is sampled between the end of the value and the end of the object or the next key.
+    @Test func endOfAValueShowsWhetherTheObjectContinues() async throws {
+        let key = ["\"", "a", "\"", ":"]
+        let closed = try await generate(objectWithOptional(string), merged: ["\"}"], samples: key + ["a", "\"}"])
+        #expect(closed.output == "{\"a\":\"a\"}")
+        #expect(closed.decoded == closed.output)
+
+        let number = try await generate(objectWithOptional(integer), merged: ["}\n"], samples: key + ["1", "}\n"])
+        #expect(number.output == "{\"a\":1}")
+
+        // After `",` the brace isn't offered.
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(objectWithOptional(string), merged: ["\","], samples: key + ["a", "\",", "}"])
+        }
+    }
+
+    @Test(arguments: ["}", "}\n", "}}", "},", "\n}"])
+    func objectEndsOnAMergedToken(end: String) async throws {
+        let run = try await generate(
+            objectWithOptional(string),
+            merged: ["}\n", "}}", "},", "\n}"],
+            samples: ["\"", "a", "\"", ":", "a", "\"", end]
+        )
+        #expect(run.output == "{\"a\":\"a\"}")
+        #expect(run.decoded == run.output)
+
+        let empty = try await generate(
+            .object(.init(description: nil, properties: ["a": string], required: [])),
+            merged: ["}\n", "}}", "},", "\n}"],
+            samples: [end]
+        )
+        #expect(empty.output == "{}")
+    }
+
+    /// A comma is as easy to choose as a brace, also when it's joined to whitespace,
+    /// after a value whose last token shows nothing.
+    @Test(arguments: [",\n", ","])
+    func objectContinuesOnAMergedToken(comma: String) async throws {
+        let key = ["\"", "a", "\"", ":"]
+        let next = comma == ",\n" ? [comma, ",", "\"", "b", "\"", ":"] : [",", "\"", "b", "\"", ":"]
+        let run = try await generate(
+            objectWithOptional(.boolean),
+            merged: [",\n", "true", "false"],
+            samples: key + ["true"] + next + ["false"]
+        )
+        #expect(run.output == "{\"a\":true,\"b\":false}")
+        #expect(run.decoded == run.output)
+    }
+
+    /// The token that ends the object also shows whether the array around it continues.
+    @Test func endOfAnObjectShowsTheChoiceAfterIt() async throws {
+        let item = ["{", "\"", "a", "\"", ":", "a", "\""]
+        let run = try await generate(
+            array(of: objectWithOptional(string)),
+            merged: ["},", "}]"],
+            samples: item + ["},"] + item.dropFirst() + ["}]"]
+        )
+        #expect(run.output == "[{\"a\":\"a\"},{\"a\":\"a\"}]")
+        #expect(run.decoded == run.output)
+    }
+
     // MARK: - Random samples
 
     @Test func modelSeesTheTextThatIsReturned() async throws {
