@@ -437,7 +437,14 @@ position without downloading the image; the transcript retains the image segment
 In Tool outputs, an image type that the API doesn't take is sent as `<image>` text:
 Anthropic takes JPEG, PNG, GIF, and WebP,
 and Gemini takes PNG, JPEG, and WebP.
-In an Anthropic prompt, a local file with another extension throws an error.
+In a prompt, `AnthropicLanguageModel`, `GeminiLanguageModel`,
+`OpenAILanguageModel`, and `OpenResponsesLanguageModel` throw an error
+for a local file that can't be read or whose extension isn't for a type they send:
+JPEG, PNG, GIF, and WebP, or for Gemini, PNG, JPEG, WebP, HEIC, and HEIF.
+With a base URL that isn't OpenAI's,
+`OpenAILanguageModel` and `OpenResponsesLanguageModel` send the file's URL instead,
+because a server such as llama-server or vLLM can read files of its own.
+They also send a URL with a host, such as `file://photos/house.jpg`, unchanged.
 Ollama takes only image data,
 so it sends any image URL in a prompt, and a remote URL in a Tool output,
 as text without downloading it.
@@ -779,7 +786,8 @@ that makes a request on the same session never finishes.
 projection for that request; `session.transcript` remains the canonical history,
 unless the transform writes to the `history` session property.
 
-When a turn is replayed on OpenAI (both API variants), Open Responses, and Gemini,
+When a turn is replayed on OpenAI (both API variants), Open Responses,
+Anthropic, Gemini, and Ollama,
 edits to a string response take precedence
 over the text the session stored when it wrote the turn:
 a changed or removed response sends only its current text and the turn's calls.
@@ -1390,7 +1398,8 @@ say which API they follow.
 - A structured response is recorded in the transcript as JSON text,
   not as a structured segment.
 - A session created from a transcript restores `instructions`
-  only when the first entry is instructions with a single text segment.
+  only when the first entry is instructions with at least one text segment.
+  It joins the entry's text segments with newlines and leaves out its other segments.
 - The `localizedDescription` of a `LanguageModelSession.GenerationError`
   is its context's `debugDescription`, such as a provider's reason.
   Foundation Models returns a fixed text for each case.
@@ -1845,6 +1854,8 @@ let model = OllamaLanguageModel(
 
 For local models, make sure you're using a vision‑capable model
 (for example, a `-vl` variant).
+Pass images as data, because Ollama takes only image data
+and this model sends an image URL as text.
 You can combine multiple images:
 
 ```swift
@@ -1853,8 +1864,14 @@ let session = LanguageModelSession(model: model)
 let response = try await session.respond(
     to: "Compare these posters and summarize their differences",
     images: [
-        .init(url: URL(string: "https://example.com/poster1.jpg")!),
-        .init(url: URL(fileURLWithPath: "/path/to/poster2.jpg"))
+        .init(
+            data: try Data(contentsOf: URL(fileURLWithPath: "/path/to/poster1.jpg")),
+            mimeType: "image/jpeg"
+        ),
+        .init(
+            data: try Data(contentsOf: URL(fileURLWithPath: "/path/to/poster2.jpg")),
+            mimeType: "image/jpeg"
+        )
     ]
 )
 print(response.content)
