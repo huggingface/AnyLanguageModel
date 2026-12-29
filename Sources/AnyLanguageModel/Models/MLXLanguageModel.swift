@@ -765,6 +765,12 @@ import Foundation
             /// The manager that models share, because MLX has one cache for the process.
             static let shared = GPUMemoryManager(
                 setCacheLimit: { MLX.Memory.cacheLimit = $0 },
+                trimCache: {
+                    // MLX reduces the cache to its limit only at its next allocation,
+                    // which an idle process might never make, so make one.
+                    // One byte can't take a larger buffer out of the cache before MLX checks the limit.
+                    _ = MLXArray(false)
+                },
                 clearCache: { MLX.Memory.clearCache() }
             )
 
@@ -794,16 +800,24 @@ import Foundation
 
             private let state = Locked(State())
             private let setCacheLimit: @Sendable (Int) -> Void
+            private let trimCache: @Sendable () -> Void
             private let clearCache: @Sendable () -> Void
 
             /// Creates a manager.
             ///
             /// Tests pass functions that record the calls and don't change MLX's settings.
+            ///
+            /// - Parameters:
+            ///   - setCacheLimit: Sets the limit, and can leave a larger cache as it is.
+            ///   - trimCache: Reduces the cache to the limit.
+            ///   - clearCache: Frees the whole cache.
             init(
                 setCacheLimit: @escaping @Sendable (Int) -> Void,
+                trimCache: @escaping @Sendable () -> Void,
                 clearCache: @escaping @Sendable () -> Void
             ) {
                 self.setCacheLimit = setCacheLimit
+                self.trimCache = trimCache
                 self.clearCache = clearCache
             }
 
@@ -852,17 +866,18 @@ import Foundation
 
             /// Changes the state, then applies the idle limit and any pending eviction if no scope is active.
             private func updateIdleCache(_ change: (inout State) -> Void) {
-                let shouldClearCache = state.withLock { state in
+                let reduceCache: (@Sendable () -> Void)? = state.withLock { state in
                     change(&state)
-                    guard state.activeScopes.isEmpty else { return false }
+                    guard state.activeScopes.isEmpty else { return nil }
                     setCacheLimit(state.cacheLimit)
                     defer { state.isEvictionPending = false }
-                    return state.isEvictionPending && state.clearsCacheOnEviction
+                    return state.isEvictionPending && state.clearsCacheOnEviction ? clearCache : trimCache
                 }
                 // Clearing the cache takes MLX's evaluation lock,
                 // which another thread can hold while it schedules GPU work, so this runs after the lock.
-                // A scope that starts in the meantime loses only buffers that it could have reused.
-                if shouldClearCache { clearCache() }
+                // If a scope starts in the meantime, trimming uses its limit,
+                // and clearing takes only buffers that it could have reused.
+                reduceCache?()
             }
         }
 

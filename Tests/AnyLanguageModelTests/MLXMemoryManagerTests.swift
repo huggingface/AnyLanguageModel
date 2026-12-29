@@ -4,9 +4,13 @@ import Testing
 @testable import AnyLanguageModel
 
 #if MLX
+    import class MLX.MLXArray
+    import enum MLX.Memory
+    import func MLX.withError
+
     // MLX's cache limit is one setting for the process, and tests run at the same time.
     // So these tests give each manager functions that record its calls,
-    // and no test here reads or changes MLX's settings.
+    // and a test that uses MLX's cache runs in its own process.
 
     private typealias Configuration = MLXLanguageModel.GPUMemoryConfiguration
 
@@ -17,25 +21,41 @@ import Testing
         case modelReleased
     }
 
-    /// A manager that records what it would do to MLX's cache.
+    /// A manager with a stand-in for MLX's cache, which records what the manager does to it.
     private final class RecordingManager: Sendable {
-        private let recorded: Locked<[Event]>
+        private struct Cache {
+            var events: [Event] = []
+            var limit = Int.max
+            var size = 0
+        }
+
+        private let cache: Locked<Cache>
         let manager: MLXLanguageModel.GPUMemoryManager
 
         /// - Parameter willSetLimit: Runs before each change of the limit.
         init(willSetLimit: @escaping @Sendable (Int) -> Void = { _ in }) {
-            let events = Locked<[Event]>([])
-            recorded = events
+            let cache = Locked(Cache())
+            self.cache = cache
             manager = .init(
                 setCacheLimit: { limit in
                     willSetLimit(limit)
-                    events.withLock { $0.append(.limit(limit)) }
+                    // Like MLX, this changes the limit and frees nothing.
+                    cache.withLock {
+                        $0.events.append(.limit(limit))
+                        $0.limit = limit
+                    }
                 },
-                clearCache: { events.withLock { $0.append(.clear) } }
+                trimCache: { cache.withLock { $0.size = min($0.size, $0.limit) } },
+                clearCache: {
+                    cache.withLock {
+                        $0.events.append(.clear)
+                        $0.size = 0
+                    }
+                }
             )
         }
 
-        var events: [Event] { recorded.withLock { $0 } }
+        var events: [Event] { cache.withLock { $0.events } }
 
         /// The limits that the manager set.
         var limits: [Int] {
@@ -44,7 +64,12 @@ import Testing
             }
         }
 
-        func record(_ event: Event) { recorded.withLock { $0.append(event) } }
+        var cacheSize: Int {
+            get { cache.withLock { $0.size } }
+            set { cache.withLock { $0.size = newValue } }
+        }
+
+        func record(_ event: Event) { cache.withLock { $0.events.append(event) } }
     }
 
     private let small = Configuration(activeCacheLimit: 100, idleCacheLimit: 10)
@@ -159,6 +184,28 @@ import Testing
             manager.register(configuration)
             manager.markIdle(scope: manager.markActive(configuration))
             #expect(recording.events == [.limit(0), .limit(0), .limit(0)])
+        }
+
+        @Test func theLastScopeReducesTheCacheToTheIdleLimit() {
+            let first = manager.markActive(small)
+            let second = manager.markActive(small)
+            recording.cacheSize = 100
+            manager.markIdle(scope: first)
+            #expect(recording.cacheSize == 100)
+            manager.markIdle(scope: second)
+            #expect(recording.cacheSize == 10)
+        }
+
+        /// The cache can be larger than the limit just before the last scope ends.
+        @Test func theLastScopeReducesACacheThatAnEarlierScopeFilled() {
+            let equalLimits = Configuration(activeCacheLimit: 10, idleCacheLimit: 10)
+            let first = manager.markActive(equalLimits)
+            let second = manager.markActive(small)
+            recording.cacheSize = 100
+            manager.markIdle(scope: second)
+            manager.markIdle(scope: first)
+            #expect(recording.limits == [10, 100, 10, 10])
+            #expect(recording.cacheSize == 10)
         }
     }
 
@@ -296,6 +343,47 @@ import Testing
             try await task.value
             try await waitUntil { recording.events.count >= 5 }
             #expect(recording.events == [.limit(10), .limit(100), .modelReleased, .limit(10), .clear])
+        }
+    }
+#endif
+
+#if MLX && os(macOS)
+    @Suite("MLXLanguageModel GPU memory with MLX's cache")
+    struct MLXMemoryCacheTests {
+        /// Whether MLX finds a Metal device and its shader library.
+        private static let hasMetal = (try? withError { _ in Memory.cacheMemory }) != nil
+
+        /// The shared manager relies on when MLX applies its limit, which an update of MLX can change.
+        @Test(.enabled(if: hasMetal))
+        func theSharedManagerReducesMLXsCache() async {
+            await #expect(processExitsWith: .success) {
+                let manager = MLXLanguageModel.GPUMemoryManager.shared
+
+                func expectReduction(byteCount: Int, idleCacheLimit: Int) {
+                    let scope = manager.markActive(
+                        .init(activeCacheLimit: 64_000_000, idleCacheLimit: idleCacheLimit)
+                    )
+                    // Freeing the arrays moves their buffers to the cache.
+                    do {
+                        let bytes = [Int32](repeating: 0, count: byteCount / 4)
+                        let arrays = (0 ..< 2).map { _ in MLXArray(bytes) }
+                        withExtendedLifetime(arrays) {}
+                    }
+                    #expect(Memory.cacheMemory > idleCacheLimit)
+                    manager.markIdle(scope: scope)
+                    #expect(Memory.cacheLimit == idleCacheLimit)
+                    #expect(Memory.cacheMemory <= idleCacheLimit)
+                }
+
+                // The smallest buffers are close to the size of the allocation that reduces the cache.
+                expectReduction(byteCount: 4, idleCacheLimit: 5)
+                // The idle limit is the largest of all configurations, so it can only grow.
+                expectReduction(byteCount: 4_000_000, idleCacheLimit: 5_000_000)
+                #expect(Memory.cacheMemory > 0)
+
+                manager.evict()
+                #expect(Memory.cacheMemory == 0)
+            }
         }
     }
 #endif
