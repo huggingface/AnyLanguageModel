@@ -777,12 +777,14 @@ import Foundation
                 /// The limit that applies now.
                 var cacheLimit: Int { activeScopes.values.map(\.activeCacheLimit).max() ?? idleCacheLimit }
 
-                var clearsCacheOnEviction: Bool { idlePolicy.clearCacheOnEviction }
+                var clearsCacheOnEviction: Bool {
+                    policies.contains { $0.idleCacheLimit == idleCacheLimit && $0.clearCacheOnEviction }
+                }
 
-                private var idleCacheLimit: Int { idlePolicy.idleCacheLimit }
+                private var idleCacheLimit: Int { policies.map(\.idleCacheLimit).max() ?? 0 }
 
-                private var idlePolicy: GPUMemoryConfiguration {
-                    configurations.max { $0.idleCacheLimit < $1.idleCacheLimit } ?? .automatic
+                private var policies: Set<GPUMemoryConfiguration> {
+                    configurations.isEmpty ? [.automatic] : configurations
                 }
             }
 

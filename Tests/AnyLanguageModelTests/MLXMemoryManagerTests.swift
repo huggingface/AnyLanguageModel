@@ -134,5 +134,19 @@ import Testing
             manager.markIdle(scope: manager.markActive(small))
             #expect(recording.events.count { $0 == .clear } == 1)
         }
+
+        /// The order of a set differs from one set to the next, so one pair could pass by chance.
+        @Test func evictionClearsTheCacheIfAnyTiedConfigurationDoes() {
+            for activeCacheLimit in 0 ..< 64 {
+                let recording = RecordingManager()
+                for clears in [true, false] {
+                    recording.manager.register(
+                        .init(activeCacheLimit: activeCacheLimit, idleCacheLimit: 10, clearCacheOnEviction: clears)
+                    )
+                }
+                recording.manager.evict()
+                #expect(recording.events.last == .clear)
+            }
+        }
     }
 #endif
