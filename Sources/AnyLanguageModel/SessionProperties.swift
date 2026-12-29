@@ -422,6 +422,7 @@ final class SessionHistoryBinding: @unchecked Sendable {
     /// It can also lack entries that the session added since, so this adds those,
     /// unless a task read the history again, or `updated` has none of the binding's entries
     /// and so replaces the whole history.
+    /// An added output goes after its round's calls and their other outputs, and other entries go at the end.
     func rebasing(_ updated: [Transcript.Entry], onto current: [Transcript.Entry]) -> [Transcript.Entry] {
         let items = keyedTranscriptEntries(current)
         let durable = removingProtectedTranscriptEntries(
@@ -433,7 +434,19 @@ final class SessionHistoryBinding: @unchecked Sendable {
         guard !isReread.withLock({ $0 }),
             keyedTranscriptEntries(updated).contains(where: { knownKeys.contains($0.key) })
         else { return durable }
-        return mergingTranscriptEntries(durable, with: items.filter { !knownKeys.contains($0.key) })
+        var result = durable
+        for item in items where !knownKeys.contains(item.key) {
+            // Providers reject a request with an entry between a tool call and its output.
+            if case .toolOutput(let round?, _) = item.key,
+                let index = keyedTranscriptEntries(result).lastIndex(where: { $0.key.isInRound(round) }),
+                !keyedTranscriptEntries(result).contains(where: { $0.key == item.key })
+            {
+                result.insert(item.entry, at: index + 1)
+            } else {
+                result = mergingTranscriptEntries(result, with: [item])
+            }
+        }
+        return result
     }
 }
 

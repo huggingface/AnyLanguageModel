@@ -386,6 +386,40 @@ struct ProfileHistoryConflictTests {
         #expect(texts(session.transcript).starts(with: ["Seed", "A", "Answer", "Direct"]))
     }
 
+    // A callback can add an entry before the round while the task keeps a history without the output.
+    @Test func aLateWriteKeepsAnOutputWithItsCalls() async throws {
+        let release = ConflictGate()
+        let write = Locked<Task<Void, Never>?>(nil)
+        let session = LanguageModelSession(
+            profile: LanguageModelSession.Profile {
+                Instructions("Late writes")
+                LateWriteTool {}
+            }
+            .model(LateWriteModel {})
+            .onToolCall { _ in
+                guard let properties = SessionPropertyBinding.values else { return }
+                let kept = properties.history
+                write.withLock {
+                    $0 = Task {
+                        await release.wait()
+                        properties.history = kept.filter { text(of: $0) != "Seed" }
+                    }
+                }
+            }
+            .onToolOutput { _, _ in
+                guard let properties = SessionPropertyBinding.values else { return }
+                properties.history = [direct] + properties.history
+            },
+            history: [seed]
+        )
+        _ = try await session.respond(to: "A")
+        await release.open()
+        await write.withLock { $0 }?.value
+
+        #expect(kinds(session.properties.history) == ["prompt", "calls", "output", "prompt", "response"])
+        #expect(texts(session.transcript) == ["A", "Direct", "response"])
+    }
+
     // A change from outside the request still makes a later callback's write fail.
     @Test func aLateWriteDoesNotHideAnotherChange() async throws {
         let release = ConflictGate()

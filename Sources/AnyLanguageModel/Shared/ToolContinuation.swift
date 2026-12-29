@@ -1,6 +1,14 @@
 enum TranscriptEntryKey: Hashable, Sendable {
     case entry(String)
     case toolOutput(round: String?, call: String)
+
+    /// Whether the key is of a round's calls, or of one of their outputs.
+    func isInRound(_ id: String) -> Bool {
+        switch self {
+        case .entry(let entry): entry == id
+        case .toolOutput(let round, _): round == id
+        }
+    }
 }
 
 // Provider call IDs are scoped to their Tool round, not to the whole transcript.
