@@ -56,6 +56,17 @@ enum LlamaToolCallFormat: Sendable, Equatable {
         }
     }
 
+    /// The call markup to keep in generated text while tools are active
+    /// when a vocabulary marks it as control tokens,
+    /// which llama.cpp otherwise renders as empty text.
+    var controlPieces: Set<String> {
+        switch self {
+        case .hermesJSON, .qwenXML: return [callStartMarker, callTerminator]
+        case .gemma: return []
+        case .functionXML: return [callStartMarker, callTerminator, "<param", "</param>"]
+        }
+    }
+
     /// Markers that open a Gemma 4 thought channel. The canonical template
     /// writes `<|channel>`, but deployed quantizations have been observed
     /// emitting `<|channel|>`, so both spellings are recognized.
