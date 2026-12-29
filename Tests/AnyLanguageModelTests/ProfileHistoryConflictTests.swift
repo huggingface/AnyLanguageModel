@@ -205,16 +205,50 @@ struct ProfileHistoryConflictTests {
         await release.open()
         await write.withLock { $0 }?.value
 
-        let kinds = session.properties.history.map { entry in
-            switch entry {
-            case .prompt: "prompt"
-            case .toolCalls: "calls"
-            case .toolOutput: "output"
-            case .response: "response"
-            default: "other"
+        #expect(kinds(session.properties.history) == ["prompt", "calls", "output", "response"])
+        #expect(texts(session.transcript) == ["A", "response"])
+    }
+
+    // Dynamic instructions that run between a response's rounds
+    // read the first round's entries before the session has them.
+    @Test(arguments: [false, true], [false, true])
+    func aLateWriteFromInstructionsKeepsOneCopyOfTheRound(inProfile: Bool, afterCommit: Bool) async throws {
+        let release = ConflictGate()
+        let write = Locked<Task<Void, Never>?>(nil)
+        @Sendable func writeLater() {
+            guard let properties = SessionPropertyBinding.values else {
+                Issue.record("Expected session properties")
+                return
+            }
+            let kept = properties.history
+            guard case .toolOutput? = kept.last else { return }
+            write.withLock {
+                $0 = Task {
+                    await release.wait()
+                    properties.history = kept.filter { text(of: $0) != "Seed" }
+                }
             }
         }
-        #expect(kinds == ["prompt", "calls", "output", "response"])
+        let model = LateWriteModel(resolvesSecondRound: true) {
+            guard !afterCommit else { return }
+            await release.open()
+            await write.withLock { $0 }?.value
+        }
+        let instructions = LateWriteInstructions(action: writeLater)
+        let session =
+            if inProfile {
+                LanguageModelSession(
+                    profile: LanguageModelSession.Profile { instructions }.model(model),
+                    history: [seed]
+                )
+            } else {
+                LanguageModelSession(model: model, dynamicInstructions: instructions, history: [seed])
+            }
+        _ = try await session.respond(to: "A")
+        await release.open()
+        try await #require(write.withLock { $0 }).value
+
+        #expect(kinds(session.properties.history) == ["prompt", "calls", "output", "response"])
         #expect(texts(session.transcript) == ["A", "response"])
     }
 
@@ -360,17 +394,28 @@ private struct CallbackConflictProfile: LanguageModelSession.DynamicProfile {
 private struct LateWriteTool: Tool {
     let name = "late"
     let description = "Starts a task"
-    let action: @Sendable () -> Void
+    let action: @Sendable () async -> Void
 
     func call(arguments: String) async throws -> String {
-        action()
+        await action()
         return "Started"
+    }
+}
+
+private struct LateWriteInstructions: DynamicInstructions {
+    let action: @Sendable () -> Void
+
+    var body: some DynamicInstructions {
+        let _ = action()
+        Instructions("Late writes")
+        LateWriteTool {}
     }
 }
 
 /// Runs one round with one call, then `beforeResponse`, and then answers "response".
 private struct LateWriteModel: LanguageModel {
     typealias UnavailableReason = Never
+    var resolvesSecondRound = false
     let beforeResponse: @Sendable () async -> Void
 
     func respond<Content>(
@@ -389,13 +434,11 @@ private struct LateWriteModel: LanguageModel {
             currentRoundEntries: [calls]
         )
         guard case .invocations(let invocations) = resolution else { throw CancellationError() }
+        let round = [calls] + invocations.map { .toolOutput($0.output) }
+        if resolvesSecondRound { _ = try await session.resolvedRequestContext(including: round) }
         await beforeResponse()
         let raw = GeneratedContent("response")
-        return .init(
-            content: try Content(raw),
-            rawContent: raw,
-            transcriptEntries: ArraySlice([calls] + invocations.map { .toolOutput($0.output) })
-        )
+        return .init(content: try Content(raw), rawContent: raw, transcriptEntries: ArraySlice(round))
     }
 
     func streamResponse<Content>(
@@ -435,6 +478,18 @@ private func text(of entry: Transcript.Entry) -> String? {
 
 private func texts(_ transcript: Transcript) -> [String] {
     transcript.compactMap(text(of:))
+}
+
+private func kinds(_ history: Transcript.HistoryView) -> [String] {
+    history.map { entry in
+        switch entry {
+        case .prompt: "prompt"
+        case .toolCalls: "calls"
+        case .toolOutput: "output"
+        case .response: "response"
+        default: "other"
+        }
+    }
 }
 
 /// Pauses the profile body once, when the last entry in its history is a given prompt,

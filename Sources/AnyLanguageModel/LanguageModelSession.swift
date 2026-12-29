@@ -598,7 +598,7 @@ public final class LanguageModelSession: @unchecked Sendable {
 
             // Dynamic instructions are request-only. Their body can observe
             // session properties and canonical history, but cannot rewrite history.
-            let history = properties.historyBinding(canonical, isWritable: false)
+            let history = properties.historyBinding(canonical, isWritable: false, protecting: protectedEntryKeys)
             let resolved = dynamicInstructionsLock.withLock {
                 SessionPropertyBinding.$values.withValue(properties) {
                     SessionPropertyBinding.withHistory(history) {

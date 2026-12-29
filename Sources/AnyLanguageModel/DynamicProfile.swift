@@ -799,7 +799,7 @@ struct ResolvedDynamicProfile: @unchecked Sendable {
 extension LanguageModelSession.Profile: PrimitiveDynamicProfile {
     fileprivate func resolve() -> ResolvedDynamicProfile {
         let history = SessionPropertyBinding.history.map {
-            SessionHistoryBinding($0.entries, isWritable: false)
+            SessionHistoryBinding($0.entries, isWritable: false, protectedEntryKeys: $0.protectedEntryKeys)
         }
         let dynamic = SessionPropertyBinding.withHistory(history) {
             dynamicInstructions.resolveForRequest()
