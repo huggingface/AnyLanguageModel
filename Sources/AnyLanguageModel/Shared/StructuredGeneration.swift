@@ -80,7 +80,7 @@ struct StructuredGenerationTokenSets: Sendable {
         var numberEnds = Set<Int>()
         var booleans = Set<Int>()
         var nulls = Set<Int>()
-        var structures: [Character: Set<Int>] = ["\"": [], "{": [], "[": [], ",": [], "]": []]
+        var structures: [Character: Set<Int>] = ["\"": [], "{": [], "[": [], ",": [], "]": [], "}": []]
         var contentTokens: [String: [Int]] = [:]
         var quoted: [Int] = []
         strings.reserveCapacity(backend.vocabSize / 4)
@@ -136,7 +136,7 @@ struct StructuredGenerationTokenSets: Sendable {
     }
 
     /// Tokens whose first character after leading whitespace is `character`,
-    /// one of the characters that open a value, separate items, or close an array.
+    /// one of the characters that open a value, separate items, or close an array or an object.
     func starting(with character: Character) -> Set<Int> {
         structureStarts[character] ?? []
     }
@@ -410,6 +410,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     /// This doesn't decode it, so the caller must emit the quotation mark.
     /// Without terminators, the complete choice ends the generation.
     ///
+    /// - Parameter sample: A token that the model already sampled, which the choice starts with if a candidate does.
     /// - Returns: The choice the sampled tokens spell, and its position in `candidates`.
     ///   The tokens can decode to other text, like a piece with a leading space,
     ///   so the choice comes from the token IDs.
@@ -417,7 +418,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     ///   the text is what the tokens decode to and the position is `nil`.
     private mutating func generateIndexedChoice(
         _ candidates: [String],
-        terminators: Set<Int> = []
+        terminators: Set<Int> = [],
+        startingWith sample: Int? = nil
     ) async throws -> (text: String, index: Int?) {
         guard !candidates.isEmpty else {
             throw ConstrainedGenerationError.tokenizationFailed
@@ -449,7 +451,12 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 allowed.formUnion(terminators)
             }
 
-            let token = try await backend.sample(from: allowed)
+            let token: Int
+            if position == 0, let sample, allowed.contains(sample) {
+                token = sample
+            } else {
+                token = try await backend.sample(from: allowed)
+            }
             if backend.endTokens.contains(token) {
                 throw ConstrainedGenerationError.earlyTermination(emittedText + emitted)
             }
@@ -754,28 +761,27 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             // Required keys are always offered, so every live variant is complete.
             if keysToOffer.isEmpty { break }
 
-            var candidates: [String] = try keysToOffer.map { key in
+            let candidates: [String] = try keysToOffer.map { key in
                 let prefix = emittedAnyProperty ? "," : ""
                 return try "\(prefix)\(GenerationSchema.jsonString(key)):"
             }
             // Closing is legal once some live variant has all of its required properties.
             // The model may leave remaining optionals out; that is schema-valid JSON.
+            var sample: Int?
             if canClose {
-                candidates.append("}")
+                let choice = try await sampleWhetherToClose(with: "}", orContinueWith: emittedAnyProperty ? "," : "\"")
+                if choice.closes {
+                    live = closable
+                    break
+                }
+                sample = choice.sample
             }
 
-            guard !candidates.isEmpty else { break }
-
-            let (choice, index) = try await generateIndexedChoice(candidates)
+            let (choice, index) = try await generateIndexedChoice(candidates, startingWith: sample)
             guard let index else {
                 throw ConstrainedGenerationError.tokenBudgetExceeded
             }
             output += choice
-
-            // Model elected to close; the keys left out are optional for a closable variant.
-            guard index < keysToOffer.count else {
-                return (output, closable)
-            }
 
             let key = keysToOffer[index]
             live = live.filter { keysByVariant[$0]?.contains(key) == true }
@@ -1018,7 +1024,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             if count > 0 {
                 if canClose {
                     // Model chooses continue vs close.
-                    if try await sampleWhetherToCloseArray() {
+                    if try await sampleWhetherToClose(with: "]", orContinueWith: ",").closes {
                         output += try await emit("]")
                         return output
                     }
@@ -1056,20 +1062,28 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         return output
     }
 
-    /// Lets the model choose whether an array ends after an item, without decoding the sample.
+    /// Lets the model choose whether an array or an object ends, without decoding the sample.
     ///
-    /// A token that ended the item, like `",` or `"]`, can already show the choice.
-    /// Otherwise this samples among all tokens that start with a comma or a closing bracket,
+    /// A token that ended the value before, like `",` or `"]`, can already show the choice.
+    /// Otherwise this samples among all tokens that start with `end` or `next`,
     /// because vocabularies join them to the structure around them.
-    private mutating func sampleWhetherToCloseArray() async throws -> Bool {
-        if sampledStructure.hasPrefix(",") { return false }
-        if sampledStructure.hasPrefix("]") { return true }
-        let closeTokens = tokens.starting(with: "]")
-        let token = try await backend.sample(from: closeTokens.union(tokens.starting(with: ",")))
+    ///
+    /// - Returns: Whether the array or object ends, and the token that this sampled, if any.
+    private mutating func sampleWhetherToClose(
+        with end: Character,
+        orContinueWith next: Character
+    ) async throws -> (closes: Bool, sample: Int?) {
+        if sampledStructure.hasPrefix(String(next)) { return (false, nil) }
+        if sampledStructure.hasPrefix(String(end)) { return (true, nil) }
+        let closeTokens = tokens.starting(with: end)
+        let token = try await backend.sample(from: closeTokens.union(tokens.starting(with: next)))
         if backend.endTokens.contains(token) {
             throw ConstrainedGenerationError.earlyTermination(emittedText)
         }
-        return closeTokens.contains(token)
+        guard closeTokens.contains(token) else { return (false, token) }
+        // A token like `}]` also shows whether the array around the object ends.
+        sampledStructure = backend.tokenText(token)?.filter { !$0.isWhitespace } ?? ""
+        return (true, token)
     }
 
     /// Probe after `[` when `minItems == 0`: model may close immediately or start an item.
