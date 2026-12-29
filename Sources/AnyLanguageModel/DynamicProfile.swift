@@ -799,7 +799,7 @@ struct ResolvedDynamicProfile: @unchecked Sendable {
 extension LanguageModelSession.Profile: PrimitiveDynamicProfile {
     fileprivate func resolve() -> ResolvedDynamicProfile {
         let history = SessionPropertyBinding.history.map {
-            SessionHistoryBinding($0.entries, isWritable: false)
+            SessionHistoryBinding($0.entries, isWritable: false, protectedEntryKeys: $0.protectedEntryKeys)
         }
         let dynamic = SessionPropertyBinding.withHistory(history) {
             dynamicInstructions.resolveForRequest()
@@ -1140,32 +1140,45 @@ actor ProfileLifecycle {
         historyVersion: Locked<UInt64?>,
         protectedEntryKeys: Set<TranscriptEntryKey>
     ) async throws {
-        let history = properties.historyBinding(
-            history,
-            isWritable: true,
-            protecting: protectedEntryKeys,
-            persistingAt: historyVersion,
-            onChange: { updated in historyEdits.withLock { $0 = updated } }
-        )
+        // Each action set reads the history and its version together,
+        // so a late write from a task that an earlier one started can't come between them.
+        func makeBinding() -> SessionHistoryBinding {
+            let (edited, version) = historyVersion.withLock { version in (historyEdits.withLock { $0 }, version) }
+            let binding = properties.historyBinding(
+                history,
+                isWritable: true,
+                protecting: protectedEntryKeys,
+                persistingAt: historyVersion,
+                readAt: Locked(version),
+                onChange: { updated in historyEdits.withLock { $0 = updated } }
+            )
+            // The binding finds pending entries by their place in `history`, which an edit can change.
+            if let edited { binding.entries = edited }
+            return binding
+        }
         try Task.checkCancellation()
         if activeProfile?.identity != profile.identity {
+            var hasConflict = false
             if let previous = activeProfile {
+                let binding = makeBinding()
                 await withBindings(
                     properties: properties,
-                    history: history
+                    history: binding
                 ) {
                     for action in previous.onDeactivate { await action() }
                 }
+                hasConflict = binding.hasConflict
             }
+            let binding = makeBinding()
             await withBindings(
                 properties: properties,
-                history: history
+                history: binding
             ) {
                 for action in profile.onActivate { await action() }
             }
             activeProfile = profile
             // The hooks ran, so the profile is active even if their history edits weren't kept.
-            if history.hasConflict {
+            if hasConflict || binding.hasConflict {
                 throw LanguageModelSession.DynamicProfileError.historyMutationWhileRunningCallback
             }
         } else {
@@ -1176,13 +1189,14 @@ actor ProfileLifecycle {
         try Task.checkCancellation()
         guard callbackState.reserve(prompt.id) else { return }
         do {
+            let binding = makeBinding()
             try await withBindings(
                 properties: properties,
-                history: history
+                history: binding
             ) {
                 for action in profile.onPrompt { try await action(prompt) }
             }
-            if history.hasConflict {
+            if binding.hasConflict {
                 throw LanguageModelSession.DynamicProfileError.historyMutationWhileRunningCallback
             }
         } catch {
