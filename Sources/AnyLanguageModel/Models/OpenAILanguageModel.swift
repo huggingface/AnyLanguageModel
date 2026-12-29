@@ -2255,7 +2255,8 @@ private struct OpenAIStreamedToolCall {
 
 /// Accumulates streamed Chat Completions tool call deltas across OpenAI-compatible servers,
 /// preserving non-empty IDs on continuation deltas, handling omitted indices, and keeping
-/// distinct IDs separate when a server reuses an index.
+/// distinct IDs separate when a server reuses an index,
+/// and distinct indexes separate when a server reuses an ID.
 ///
 /// A nameless, indexless delta that first supplies an ID continues
 /// the one open call that has no ID yet.
@@ -2324,17 +2325,25 @@ private struct OpenAIStreamedToolCalls {
     }
 
     private mutating func resolveSlot(index: Int?, id: String?, startsNamedCall: Bool) -> Int {
+        // Calls at different indexes can share an ID, so an index that differs decides.
+        // Some servers send every call at one index, so there the ID decides.
+        if let index {
+            let active = activeSlotByIndex[index]
+            // A name at an index without a call starts one.
+            if let id, active != nil || !startsNamedCall,
+                let existing = entries.lastIndex(where: {
+                    $0.call.id == id && ($0.index == nil || $0.index == index)
+                })
+            {
+                return existing
+            }
+            if let active, id == nil || entries[active].call.id == nil {
+                return active
+            }
+            return createSlot(index: index)
+        }
         if let id, let existing = slotByID[id] {
             return existing
-        }
-        if let index, let existing = activeSlotByIndex[index] {
-            if let id, let existingID = entries[existing].call.id, existingID != id {
-                return createSlot(index: index)
-            }
-            return existing
-        }
-        if let index {
-            return createSlot(index: index)
         }
         if let id {
             if !startsNamedCall {
