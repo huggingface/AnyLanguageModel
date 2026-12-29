@@ -31,7 +31,7 @@
             #endif
 
             /// Loads the image and returns its size.
-            func load(_ url: URL) throws -> CGSize {
+            func load(_ url: URL) async throws -> CGSize {
                 switch self {
                 case .attachment:
                     let segments = try Prompt { Attachment(imageURL: url, orientation: .right) }
@@ -45,7 +45,7 @@
                 #if MLX
                     case .mlx:
                         let input = MLXLMCommon.UserInput(chat: [.user("Look.", images: [.url(url)])])
-                        let image = try #require(try input.loadingWebImages().images.first)
+                        let image = try #require(try await input.loadingWebImages().images.first)
                         guard case .ciImage(let loaded) = image.source else {
                             throw CocoaError(.coderInvalidValue)
                         }
@@ -72,7 +72,7 @@
             }
             let url = server.url.appendingPathComponent(UUID().uuidString)
 
-            #expect(try loader.load(url) == CGSize(width: 1, height: 1))
+            #expect(try await loader.load(url) == CGSize(width: 1, height: 1))
 
             // A cache can store a response a moment after the load ends.
             try await Task.sleep(for: .milliseconds(300))
@@ -104,7 +104,7 @@
             defer { URLCache.shared.removeCachedResponse(for: URLRequest(url: url)) }
             #expect(Self.cached(url) == old)
 
-            #expect(try loader.load(url) == CGSize(width: 1, height: 1))
+            #expect(try await loader.load(url) == CGSize(width: 1, height: 1))
 
             try await Task.sleep(for: .milliseconds(300))
             #expect(Self.cached(url) == old)
@@ -112,12 +112,12 @@
         }
 
         @Test(arguments: Loader.allCases, [404, 500])
-        func anErrorResponseIsntAnImage(loader: Loader, status: Int) throws {
+        func anErrorResponseIsntAnImage(loader: Loader, status: Int) async throws {
             let server = try LoopbackServer(.whole(status: status, contentType: "image/gif", chunks: [Self.gif]))
             defer { server.stop() }
             let url = server.url.appendingPathComponent("missing.gif")
 
-            let error = #expect(throws: (any Error).self) { try loader.load(url) }
+            let error = await #expect(throws: (any Error).self) { try await loader.load(url) }
 
             switch loader {
             case .attachment:
@@ -133,11 +133,87 @@
         }
 
         @Test(arguments: Loader.allCases)
-        func dataThatIsntAnImageThrows(loader: Loader) throws {
+        func dataThatIsntAnImageThrows(loader: Loader) async throws {
             let server = try LoopbackServer(.partial(contentLength: 2, body: "{}"))
             defer { server.stop() }
 
-            #expect(throws: (any Error).self) { try loader.load(server.url) }
+            await #expect(throws: (any Error).self) { try await loader.load(server.url) }
+        }
+
+        /// Answers every request to `registered-image.invalid` with an image, and lets the session store it.
+        private final class RegisteredURLProtocol: URLProtocol {
+            static let urls = Locked<[URL]>([])
+
+            override class func canInit(with request: URLRequest) -> Bool {
+                request.url?.host == "registered-image.invalid"
+            }
+
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                Self.urls.withLock { $0.append(request.url!) }
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "image/gif", "Cache-Control": "max-age=600"]
+                )!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .allowed)
+                client?.urlProtocol(self, didLoad: Data(WebImageTests.gif.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        @Test(arguments: Loader.allCases)
+        func aRegisteredURLProtocolAnswersButStoresNothing(loader: Loader) async throws {
+            URLProtocol.registerClass(RegisteredURLProtocol.self)
+            let url = try #require(URL(string: "http://registered-image.invalid/\(UUID().uuidString)"))
+
+            #expect(try await loader.load(url) == CGSize(width: 1, height: 1))
+
+            #expect(RegisteredURLProtocol.urls.withLock { $0.filter { $0 == url }.count } == 1)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(Self.cached(url) == nil)
+        }
+
+        /// A completion handler of the shared session holds the queue of that session.
+        @Test func anAttachmentLoadsWhileTheQueueOfTheSharedSessionIsBusy() async throws {
+            let server = try LoopbackServer(Self.found)
+            defer { server.stop() }
+            let url = server.url
+            let segments = Locked(0)
+            let isLoadedInTime = Locked<Bool?>(nil)
+
+            URLSession.shared.dataTask(with: url) { _, _, _ in
+                let isLoaded = DispatchSemaphore(value: 0)
+                Thread.detachNewThread {
+                    let loaded = try? Prompt { Attachment(imageURL: url, orientation: .right) }.makeTranscriptSegments()
+                    segments.withLock { $0 = loaded?.count ?? 0 }
+                    isLoaded.signal()
+                }
+                // A load that needs the queue can't end before this wait does.
+                let result = isLoaded.wait(timeout: .now() + 10)
+                isLoadedInTime.withLock { $0 = result == .success }
+            }.resume()
+
+            try await waitUntil { isLoadedInTime.withLock { $0 } != nil }
+            #expect(isLoadedInTime.withLock { $0 } == true)
+            #expect(segments.withLock { $0 } == 1)
+        }
+
+        @Test func cancellingStopsTheRequest() async throws {
+            let server = try LoopbackServer(.silence)
+            defer { server.stop() }
+            let url = server.url
+            let load = Task { try await WebImage.data(at: url) }
+            try await waitUntil { !server.requests.isEmpty }
+
+            load.cancel()
+
+            await #expect(throws: CancellationError.self) { try await load.value }
+            try await waitUntil { server.isDisconnected }
         }
 
         @Test func onlyHTTPURLsAreWebURLs() throws {
@@ -151,7 +227,7 @@
 
         #if MLX
             /// A label names an image in the prompt, and a file is still the processor's to read.
-            @Test func otherImagesAndLabelsAreKept() throws {
+            @Test func otherImagesAndLabelsAreKept() async throws {
                 let server = try LoopbackServer(Self.found)
                 defer { server.stop() }
                 let file = URL(fileURLWithPath: "/a.png")
@@ -160,7 +236,7 @@
                     .init(source: .url(file), label: "file"), .init(source: .url(server.url), label: "web"),
                 ]
 
-                let images = try input.loadingWebImages().images
+                let images = try await input.loadingWebImages().images
 
                 #expect(images.map(\.label) == ["file", "web"])
                 guard case .url(file) = images[0].source, case .ciImage = images[1].source else {

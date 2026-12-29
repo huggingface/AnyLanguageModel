@@ -141,8 +141,7 @@ final class LoopbackServer: @unchecked Sendable {
                 write("0\r\n\r\n", to: connection)
             case .redirect(let status, let location) where isFirst,
                 .redirects(let status, let location):
-                // Each request is read from a connection of its own.
-                let fields = "Location: \(location)\r\nConnection: close\r\n"
+                let fields = "Location: \(location)\r\n"
                 respond(on: connection, "\(status) Redirect", fields: fields, contentLength: 0, body: "")
             case .unfinishedRedirect(let status, let location) where isFirst:
                 write(
@@ -163,8 +162,10 @@ final class LoopbackServer: @unchecked Sendable {
         contentLength: Int,
         body: String
     ) {
+        // Each request is read from a connection of its own.
         let head =
-            "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\n\(fields)Content-Length: \(contentLength)\r\n\r\n"
+            "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nConnection: close\r\n"
+            + "\(fields)Content-Length: \(contentLength)\r\n\r\n"
         write(head + body, to: connection)
     }
 

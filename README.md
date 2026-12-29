@@ -411,7 +411,7 @@ of text and images, and the OS 26 compatibility transcript continues to store
 images using its existing `Transcript.Segment.image` Codable representation.
 When AnyLanguageModel loads a web image itself,
 for example to apply an orientation or for an MLX model,
-it does so without a URL cache.
+it doesn't store the image or its URL in a URL cache.
 
 `SystemLanguageModel` and `FoundationLanguageModel` bridge prompt attachments
 to Foundation Models only in apps built with Swift 6.4 or later

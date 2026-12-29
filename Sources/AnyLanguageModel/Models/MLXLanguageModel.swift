@@ -24,23 +24,21 @@ import Foundation
         /// Loads the web images that this context's processor would load with a URL cache.
         ///
         /// Only the processor of a vision model reads images.
-        fileprivate func loadingWebImages(in input: MLXLMCommon.UserInput) throws -> MLXLMCommon.UserInput {
-            model is any VLMModel ? try input.loadingWebImages() : input
+        fileprivate func loadingWebImages(in input: MLXLMCommon.UserInput) async throws -> MLXLMCommon.UserInput {
+            model is any VLMModel ? try await input.loadingWebImages() : input
         }
     }
 
     extension MLXLMCommon.UserInput {
         /// Returns this input with each web image loaded, without a URL cache.
-        func loadingWebImages() throws -> Self {
+        func loadingWebImages() async throws -> Self {
             var input = self
-            input.images = try images.map { image in
-                guard case .url(let url) = image.source, WebImage.isWebURL(url) else { return image }
-                guard let loaded = WebImage.data(at: url).flatMap({ CIImage(data: $0) }) else {
+            for (index, image) in images.enumerated() {
+                guard case .url(let url) = image.source, WebImage.isWebURL(url) else { continue }
+                guard let loaded = try await WebImage.data(at: url).flatMap({ CIImage(data: $0) }) else {
                     throw WebImageError(url: url)
                 }
-                var image = image
-                image.source = .ciImage(loaded)
-                return image
+                input.images[index].source = .ciImage(loaded)
             }
             return input
         }
