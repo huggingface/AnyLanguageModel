@@ -12,7 +12,7 @@ struct StructuredGenerationNumberTests {
         StructuredGenerationNumber(node: .floatingPoint(description: nil, bounds: bounds))
     }
 
-    @Test(arguments: ["", "-", "007", "00", "-0", "--1", "1-2", "+1", "1.0", "1.", " 1", "9223372036854775808"])
+    @Test(arguments: ["", "-", "007", "00", "-00", "--1", "1-2", "+1", "1.0", "1.", " 1", "9223372036854775808"])
     func textThatIsNoIntegerIsNotComplete(text: String) {
         #expect(!integer(.unbounded).isComplete(text))
     }
@@ -20,6 +20,26 @@ struct StructuredGenerationNumberTests {
     @Test(arguments: ["", "-", ".", ".5", "1.", "-.5", "01.5", "1.2.3", "--1", "1e5"])
     func textThatIsNoDecimalIsNotComplete(text: String) {
         #expect(!decimal(.unbounded).isComplete(text))
+    }
+
+    /// A model that rounds a small negative number writes `-0.0`, which is valid JSON.
+    @Test func zeroCanHaveASignWhenNegativeNumbersAreInRange() {
+        for bounds: Bounds<Double> in [.unbounded, .closed(-1 ... 1), .from(-0.5), .closed(-1 ... 0)] {
+            for text in ["-0", "-0.0", "-0.00"] {
+                #expect(decimal(bounds).isComplete(text), "\(text) in \(bounds)")
+                #expect(decimal(bounds).canStart(with: text + (text == "-0" ? ".5" : "")), "\(text) in \(bounds)")
+            }
+        }
+        for bounds: Bounds<Int> in [.unbounded, .closed(-5 ... 5), .closed(-1 ... 0)] {
+            #expect(integer(bounds).isComplete("-0"))
+        }
+        // These bounds allow no negative number, so a model can't start with a sign.
+        for text in ["-", "-0", "-0.0"] {
+            #expect(!decimal(.closed(0 ... 1)).isComplete(text) && !decimal(.closed(0 ... 1)).canStart(with: text))
+            #expect(!decimal(.closed(1 ... 2)).isComplete(text) && !decimal(.closed(1 ... 2)).canStart(with: text))
+        }
+        #expect(!decimal(.closed(-2 ... -1)).isComplete("-0.0"))
+        #expect(!integer(.closed(0 ... 5)).canStart(with: "-0"))
     }
 
     @Test func integersCanUseTheWholeRangeOfInt() {
@@ -39,11 +59,12 @@ struct StructuredGenerationNumberTests {
         ]
         for range in ranges {
             let rule = StructuredGenerationNumber(node: .integer(description: nil, bounds: .closed(range)))
+            let numbers = range.map { "\($0)" } + (range.contains(0) && range.lowerBound < 0 ? ["-0"] : [])
             let starts = Set(
-                range.map { "\($0)" }.flatMap { text in (0 ... text.count).map { String(text.prefix($0)) } }
+                numbers.flatMap { text in (0 ... text.count).map { String(text.prefix($0)) } }
             )
             for text in texts {
-                #expect(rule.isComplete(text) == range.contains { "\($0)" == text }, "\(text) in \(range)")
+                #expect(rule.isComplete(text) == numbers.contains(text), "\(text) in \(range)")
                 #expect(rule.canStart(with: text) == starts.contains(text), "\(text) in \(range)")
             }
         }
