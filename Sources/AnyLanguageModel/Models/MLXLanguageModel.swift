@@ -2714,7 +2714,7 @@ import Foundation
 
         func tokenText(_ token: Int) -> String? {
             let decoded = tokenizer.decode(tokenIds: [token], skipSpecialTokens: false)
-            return decoded.isEmpty ? nil : decoded
+            return Self.tokenText(decoded: decoded, piece: tokenizer.convertIdToToken(token))
         }
 
         func text(of tokens: [Int], after previous: Int) -> String {

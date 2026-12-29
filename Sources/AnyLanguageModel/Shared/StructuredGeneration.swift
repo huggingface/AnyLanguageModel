@@ -28,6 +28,18 @@ protocol TokenBackend {
 extension TokenBackend {
     func isByteToken(_ token: Int) -> Bool { false }
 
+    /// Returns the text of one token.
+    ///
+    /// Decoders that drop the leading space of the first token have no text for a space alone.
+    ///
+    /// - Parameters:
+    ///   - decoded: The text that the decoder gives for the token alone.
+    ///   - piece: The token as the vocabulary writes it. SentencePiece writes a space as `▁`.
+    static func tokenText(decoded: String, piece: @autoclosure () -> String?) -> String? {
+        guard decoded.isEmpty else { return decoded }
+        return piece() == "\u{2581}" ? " " : nil
+    }
+
     /// Whether `piece`, a token as the vocabulary writes it, stands for one byte, like `<0x2E>`.
     static func isBytePiece(_ piece: String) -> Bool {
         piece.utf8.count == 6 && piece.hasPrefix("<0x") && piece.hasSuffix(">")

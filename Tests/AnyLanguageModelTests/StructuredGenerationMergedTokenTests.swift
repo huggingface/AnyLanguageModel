@@ -228,6 +228,52 @@ struct StructuredGenerationMergedTokenTests {
         #expect(run.output == "\"a｜b\"")
     }
 
+    /// Llama 2, Mistral, and Phi-3 have a token for a space alone, which their decoders drop at the start of a text.
+    ///
+    /// They write a digit after it, because no token joins the two.
+    @Test(arguments: [
+        (["Room", "▁", "5"], "Room 5"),
+        (["▁Room", "▁", "5", "▁", "5"], " Room 5 5"),
+        (["▁", "5"], " 5"),
+        (["Room", "▁"], "Room "),
+        (["Room", "▁", "▁", "5"], "Room  5"),
+        (["Room", "▁▁", "5"], "Room  5"),
+    ])
+    func stringHasASpaceBeforeADigit(samples: [String], text: String) async throws {
+        let pieces = ["\"", ",", "}", "]", ":", "Room", "▁Room", "▁", "▁▁", "5"]
+        func decode(_ tokens: [Int]) -> String {
+            let text = tokens.map { pieces[$0] }.joined().replacingOccurrences(of: "▁", with: " ")
+            return text.hasPrefix(" ") ? String(text.dropFirst()) : text
+        }
+        var backend = MockTokenBackend(
+            tokenToText: Dictionary(
+                uniqueKeysWithValues: pieces.enumerated().compactMap { token, piece in
+                    MockTokenBackend.tokenText(decoded: decode([token]), piece: piece).map { (token, $0) }
+                }
+            ),
+            eosToken: 1000,
+            endTokens: [],
+            maximumTokens: 100,
+            samplingQueue: try (samples + ["\""]).map { try #require(pieces.firstIndex(of: $0)) }
+        )
+        backend.decodeTogether = decode
+        var generator = try ConstrainedJSONGenerator(
+            backend: backend,
+            schema: GenerationSchema(root: string, defs: [:])
+        )
+        #expect(try await generator.generate() == "\"\(text)\"")
+        // The model saw the same text.
+        #expect(decode(backend.capture.tokens) == "\"\(text)\"")
+    }
+
+    /// Other tokens without text, such as unused ones, still have none.
+    @Test func onlyATokenForASpaceGetsText() {
+        #expect(MockTokenBackend.tokenText(decoded: "", piece: "▁") == " ")
+        #expect(MockTokenBackend.tokenText(decoded: "", piece: "<unused>") == nil)
+        #expect(MockTokenBackend.tokenText(decoded: "", piece: nil) == nil)
+        #expect(MockTokenBackend.tokenText(decoded: "a", piece: "▁a") == "a")
+    }
+
     private func backend(_ texts: [String]) -> MockTokenBackend {
         MockTokenBackend(
             tokenToText: Dictionary(uniqueKeysWithValues: texts.enumerated().map { ($0.offset, $0.element) }),
