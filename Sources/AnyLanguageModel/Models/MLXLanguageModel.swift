@@ -2340,7 +2340,8 @@ import Foundation
         )
     }
 
-    /// Merges system prompts and schema instructions into a user message.
+    /// Merges system prompts into the first user message, and the schema into the last one,
+    /// because a model overlooks a schema in an earlier request than the one that it answers.
     /// Consecutive messages with the same role are merged to reduce prompt tokens.
     func normalizeChatForStructuredGeneration(
         _ chat: [MLXLMCommon.Chat.Message],
@@ -2351,8 +2352,6 @@ import Foundation
         }
 
         var systemMessageParts: [String] = []
-        systemMessageParts.append(schemaPrompt)
-
         var messages: [MLXLMCommon.Chat.Message] = []
         messages.reserveCapacity(chat.count)
 
@@ -2383,17 +2382,20 @@ import Foundation
             .filter { !$0.isEmpty }
             .joined(separator: "\n\n")
 
-        guard !systemPrefix.isEmpty else {
-            return messages
+        func prepend(_ text: String, toUserMessageAt index: Int?) {
+            if let index {
+                messages[index].content = "\(text)\n\n\(messages[index].content)"
+            } else {
+                messages.insert(.init(role: .user, content: text), at: 0)
+            }
         }
-
-        if let firstUserIndex = messages.firstIndex(where: { $0.role == .user }) {
-            let existing = messages[firstUserIndex].content
-            messages[firstUserIndex].content = "\(systemPrefix)\n\n\(existing)"
-            return messages
+        if !systemPrefix.isEmpty {
+            prepend(systemPrefix, toUserMessageAt: messages.firstIndex { $0.role == .user })
         }
-
-        messages.insert(.init(role: .user, content: systemPrefix), at: 0)
+        prepend(
+            schemaPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
+            toUserMessageAt: messages.lastIndex { $0.role == .user }
+        )
         return messages
     }
 
