@@ -594,7 +594,6 @@
             let model: Models.LanguageModel
             let tokenizer: any Tokenizer
             let config: GenerationConfig
-            let logitsProcessorList: LogitsProcessorList
             let endTokens: Set<Int>
             let eosToken: Int
             let vocabSize: Int
@@ -623,7 +622,6 @@
                 self.endTokens = endTokens
                 self.eosToken = config.eosTokenId ?? tokenizer.eosTokenId ?? 0
                 self.vocabSize = initialLogits.shape.last ?? 0
-                self.logitsProcessorList = CoreMLLanguageModel.makeLogitsProcessorList(config: config)
             }
 
             func tokenize(_ text: String) throws -> [Int] {
@@ -665,58 +663,100 @@
                     throw ConstrainedGenerationError.tokenizationFailed
                 }
 
-                // Run logits processors on Float32 scores for stable behavior
-                let inputIds = MLTensor(tokens.map(Int32.init)).expandingShape(at: 0)
-                let floatScores =
-                    currentLogits.scalarType == Float.self
-                    ? currentLogits
-                    : currentLogits.cast(to: Float.self)
-                let vocabSize = floatScores.shape.last ?? self.vocabSize
-
-                // Build a mask tensor that keeps only the allowed tokens.
-                var maskValues = Array(repeating: -Float.infinity, count: vocabSize)
-                var hasValidToken = false
-                for token in allowedTokens {
-                    if token >= 0 && token < vocabSize {
-                        maskValues[token] = 0
-                        hasValidToken = true
-                    }
-                }
-                guard hasValidToken else {
+                // A model can return Float16 scores.
+                var scores = await currentLogits.cast(to: Float.self).shapedArray(of: Float.self).scalars
+                CoreMLLanguageModel.penalize(tokens, in: &scores, by: config.repetitionPenalty)
+                guard let token = CoreMLLanguageModel.chooseToken(from: scores, among: allowedTokens, config: config)
+                else {
                     throw ConstrainedGenerationError.tokenizationFailed
                 }
-                let maskTensor = MLTensor(maskValues).reshaped(to: floatScores.shape)
-                let maskedScores = floatScores + maskTensor
-                let processedScores = await logitsProcessorList(inputIds, maskedScores)
-
-                if config.doSample {
-                    return await CoreMLLanguageModel.sampleToken(from: processedScores)
-                }
-
-                // Greedy select the best-scoring candidate
-                let selectedIndex = processedScores.argmax(alongAxis: -1)
-                let tokenTensor =
-                    selectedIndex.scalarType == Int32.self ? selectedIndex : selectedIndex.cast(to: Int32.self)
-
-                // Materialize the chosen token id
-                let tokenArray = await tokenTensor.shapedArray(of: Int32.self)
-                guard let token = tokenArray.scalars.last else {
-                    throw ConstrainedGenerationError.tokenizationFailed
-                }
-
-                return Int(token)
+                return token
             }
         }
 
-        /// Samples a token in proportion to its probability.
+        /// Makes each of `tokens` less likely, once, however many times it occurs.
+        static func penalize(_ tokens: [Int], in scores: inout [Float], by penalty: Float) {
+            guard penalty > 0, penalty != 1 else { return }
+            for token in Set(tokens) where scores.indices.contains(token) {
+                scores[token] = scores[token] < 0 ? scores[token] * penalty : scores[token] / penalty
+            }
+        }
+
+        /// Chooses one of `tokens`: the likeliest one, or a random one if `config` samples.
         ///
-        /// This searches the cumulative probabilities on the CPU,
-        /// because comparing them as tensors gives a wrong token
-        /// for a vocabulary of more than 65,536 tokens.
-        static func sampleToken(from scores: MLTensor) async -> Int {
-            let probabilities = scores.cast(to: Float.self).softmax(alongAxis: -1)
-            let cumulative = await probabilities.cumulativeSum(alongAxis: -1).shapedArray(of: Float.self).scalars
-            return sampleIndex(cumulative: cumulative, draw: Float.random(in: 0 ..< 1))
+        /// - Returns: The token, or `nil` if no token of `tokens` has a probability.
+        static func chooseToken(from scores: [Float], among tokens: Set<Int>, config: GenerationConfig) -> Int? {
+            let tokens = Array(tokens.lazy.filter { scores.indices.contains($0) && scores[$0] > -.infinity })
+            guard config.doSample else {
+                // The lower of two equally likely tokens wins, as in a search from the first token.
+                return tokens.max { scores[$0] == scores[$1] ? $0 > $1 : scores[$0] < scores[$1] }
+            }
+
+            let candidates = likelyTokens(from: scores, among: tokens, config: config)
+            guard let best = candidates.first else { return nil }
+            var total = 0.0
+            let cumulative = candidates.map { candidate in
+                total += exp(Double(candidate.score - best.score))
+                return Float(total)
+            }
+            return candidates[sampleIndex(cumulative: cumulative, draw: Float.random(in: 0 ..< 1))].token
+        }
+
+        /// Returns the tokens that `config` lets a response sample, the likeliest first,
+        /// with their scores divided by the temperature.
+        ///
+        /// This gives the result of swift-transformers' temperature, top-k, and top-p steps.
+        /// It runs on the CPU, because its top-p step compares a tensor with a number.
+        /// On macOS 27, that comparison can stop the process
+        /// for a vocabulary of 131,072 tokens or more.
+        static func likelyTokens(
+            from scores: [Float],
+            among tokens: some Collection<Int>,
+            config: GenerationConfig
+        ) -> [(token: Int, score: Float)] {
+            let temperature = config.temperature > 0 ? config.temperature : 1
+            let minimum = config.topK > 0 ? lowestOfHighest(config.topK, from: scores, among: tokens) : -.infinity
+            var candidates: [(token: Int, score: Float)] = []
+            for token in tokens where scores[token] >= minimum && scores[token] > -.infinity {
+                candidates.append((token, scores[token] / temperature))
+            }
+            candidates.sort { $0.score > $1.score }
+
+            guard let best = candidates.first, (0 ..< 1).contains(config.topP) else { return candidates }
+            let weights = candidates.map { exp(Double($0.score - best.score)) }
+            let limit = Double(config.topP) * weights.reduce(0, +)
+            // The token that takes the sum above the limit stays.
+            var sum = 0.0
+            let end = weights.firstIndex { weight in
+                defer { sum += weight }
+                return sum > limit
+            }
+            return Array(candidates.prefix(end ?? candidates.count))
+        }
+
+        /// Returns the lowest of the `count` highest scores of `tokens`,
+        /// or negative infinity if there are fewer scores.
+        private static func lowestOfHighest(
+            _ count: Int,
+            from scores: [Float],
+            among tokens: some Collection<Int>
+        ) -> Float {
+            guard count < tokens.count else { return -.infinity }
+            var highest: [Float] = []
+            var lowest = -Float.infinity
+            func keepHighest() {
+                guard highest.count >= count else { return }
+                highest.sort(by: >)
+                highest.removeSubrange(count...)
+                lowest = highest[count - 1]
+            }
+            for token in tokens where scores[token] > lowest {
+                highest.append(scores[token])
+                // Sorting only a full buffer keeps this close to one pass.
+                if highest.count >= 2 * count { keepHighest() }
+            }
+            keepHighest()
+            return lowest
         }
 
         /// Returns the first index whose cumulative probability is above `draw`, a fraction of the total.
@@ -738,42 +778,5 @@
             }
             return low
         }
-
-        fileprivate static func makeLogitsProcessorList(config: GenerationConfig) -> LogitsProcessorList {
-            var processors: [any LogitsProcessor] = []
-
-            if config.repetitionPenalty != 1.0 {
-                if let processor = try? RepetitionPenaltyLogitsProcessor(penalty: Float(config.repetitionPenalty)) {
-                    processors.append(processor)
-                }
-            }
-
-            if config.temperature > 0 && config.temperature != 1.0 {
-                if let processor = try? TemperatureLogitsWarper(temperature: config.temperature) {
-                    processors.append(processor)
-                }
-            }
-
-            if config.topK > 0 && config.topK < Int.max {
-                if let processor = try? TopKLogitsWarper(topK: config.topK) {
-                    processors.append(processor)
-                }
-            }
-
-            if config.topP < 1.0 {
-                if let processor = try? TopPLogitsWarper(topP: Float(config.topP)) {
-                    processors.append(processor)
-                }
-            }
-
-            if let minP = config.minP {
-                if let processor = try? MinPLogitsWarper(minP: Float(minP)) {
-                    processors.append(processor)
-                }
-            }
-
-            return LogitsProcessorList(processors: processors)
-        }
-
     }
 #endif  // CoreML

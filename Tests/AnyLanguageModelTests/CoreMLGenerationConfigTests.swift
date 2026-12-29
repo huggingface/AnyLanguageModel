@@ -123,19 +123,120 @@ import Testing
             }
         #endif
 
+        /// A config that samples with the steps under test only.
+        private func samplingConfig(topK: Int = 0, topP: Float = 1, temperature: Float = 1) -> GenerationConfig {
+            GenerationConfig(maxNewTokens: 1, doSample: true, temperature: temperature, topK: topK, topP: topP)
+        }
+
         @Test("Structured sampling returns an allowed token from a large vocabulary")
         @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
-        func structuredSamplingReturnsAllowedToken() async {
-            var scores = [Float](repeating: -.infinity, count: 100_000)
+        func structuredSamplingReturnsAllowedToken() {
+            var scores = [Float](repeating: -20, count: 262_144)
+            scores[100] = 9
             scores[70_000] = 1
-            scores[90_000] = 1
-            var sampled = Set<Int>()
+            scores[200_000] = 1
+            // The prompt's tokens can be ones that the schema doesn't allow.
+            CoreMLLanguageModel.penalize([5, 100, 100], in: &scores, by: 1.1)
+            let allowed: Set<Int> = [7, 70_000, 200_000, 300_000]
+            let config = CoreMLLanguageModel.toStructuredGenerationConfig(GenerationOptions())
+            var sampled = Set<Int?>()
             for _ in 0 ..< 64 {
-                sampled.insert(
-                    await CoreMLLanguageModel.sampleToken(from: MLTensor(shape: [1, 1, 100_000], scalars: scores))
-                )
+                sampled.insert(CoreMLLanguageModel.chooseToken(from: scores, among: allowed, config: config))
             }
-            #expect(sampled == [70_000, 90_000])
+            #expect(sampled == [70_000, 200_000])
+        }
+
+        @Test(
+            "Top-p keeps the fewest likely tokens whose total probability is above the limit",
+            arguments: [(Float(0), 1), (0.4, 1), (0.6, 2), (0.79, 2), (0.9, 3), (0.99, 4), (1, 5)]
+        )
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func topPKeepsFewestLikelyTokens(topP: Float, count: Int) {
+            let likely: [(token: Int, probability: Float)] = [
+                (200_000, 0.5), (3, 0.3), (140_000, 0.15), (262_143, 0.045), (0, 0.005),
+            ]
+            var scores = [Float](repeating: -.infinity, count: 262_144)
+            for (token, probability) in likely { scores[token] = log(probability) }
+            let kept = CoreMLLanguageModel.likelyTokens(
+                from: scores,
+                among: scores.indices,
+                config: samplingConfig(topP: topP)
+            )
+            #expect(kept.map(\.token) == likely.prefix(count).map(\.token))
+        }
+
+        @Test("Sampling draws tokens in proportion to their probability")
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func samplingFollowsProbability() {
+            let scores = [0.1, 0.6, 0.3].map { Float(log($0)) }
+            var counts = [0, 0, 0]
+            for _ in 0 ..< 6_000 {
+                let token = CoreMLLanguageModel.chooseToken(
+                    from: scores,
+                    among: [0, 1, 2],
+                    config: samplingConfig(topP: 0.8)
+                )
+                counts[token ?? 0] += 1
+            }
+            // Top-p removes token 0, and the others have a ratio of 2 to 1.
+            #expect(counts[0] == 0)
+            #expect((3_800 ... 4_200).contains(counts[1]))
+        }
+
+        /// A comparison in swift-transformers can stop the process for larger vocabularies.
+        @Test(
+            "The likely tokens are the ones that swift-transformers keeps",
+            arguments: [0, 1, 50, 5_000, 40_000],
+            [Float(0), 0.5, 0.95, 1]
+        )
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func likelyTokensMatchSwiftTransformers(topK: Int, topP: Float) async throws {
+            let count = 32_000
+            // Each score occurs once, so that equal scores can't change which tokens stay.
+            let scores = (0 ..< count).map { Float($0) * 12 / Float(count) }.shuffled()
+            var steps: [any LogitsProcessor] = [try TemperatureLogitsWarper(temperature: 0.7)]
+            if topK > 0 { steps.append(try TopKLogitsWarper(topK: topK)) }
+            if topP < 1 { steps.append(try TopPLogitsWarper(topP: topP)) }
+            let expected = await LogitsProcessorList(processors: steps)(
+                MLTensor(shape: [1, 1], scalars: [Int32(0)]),
+                MLTensor(shape: [1, 1, count], scalars: scores)
+            ).shapedArray(of: Float.self).scalars
+            let expectedTokens = expected.indices.filter { expected[$0].isFinite }
+
+            let kept = CoreMLLanguageModel.likelyTokens(
+                from: scores,
+                among: scores.indices,
+                config: samplingConfig(topK: topK, topP: topP, temperature: 0.7)
+            )
+            // Float32 sums can move the end of the set by a few tokens in thousands.
+            let difference = Set(kept.map(\.token)).symmetricDifference(expectedTokens)
+            #expect(difference.count <= expectedTokens.count / 1_000)
+            #expect(kept.allSatisfy { abs($0.score - scores[$0.token] / 0.7) < 1e-4 })
+        }
+
+        @Test("Top-k keeps the tokens that are as likely as the last one")
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func topKKeepsEquallyLikelyTokens() {
+            let scores: [Float] = [1, 3, 2, 2, 0, .nan, 2, -.infinity]
+            let kept = CoreMLLanguageModel.likelyTokens(
+                from: scores,
+                among: scores.indices,
+                config: samplingConfig(topK: 2)
+            )
+            #expect(Set(kept.map(\.token)) == [1, 2, 3, 6])
+        }
+
+        @Test("A greedy structured response takes the likeliest allowed token")
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func greedyTakesLikeliestAllowedToken() {
+            let config = CoreMLLanguageModel.toStructuredGenerationConfig(GenerationOptions(sampling: .greedy))
+            var scores: [Float] = [9, 2, 4.2, 4, 4, -1]
+            #expect(CoreMLLanguageModel.chooseToken(from: scores, among: [1, 2, 3, 4], config: config) == 2)
+            CoreMLLanguageModel.penalize([2, 2, 5], in: &scores, by: 2)
+            #expect(scores == [9, 2, 2.1, 4, 4, -2])
+            // The first of two equal scores wins.
+            #expect(CoreMLLanguageModel.chooseToken(from: scores, among: [1, 2, 3, 4], config: config) == 3)
+            #expect(CoreMLLanguageModel.chooseToken(from: scores, among: [6, -1], config: config) == nil)
         }
 
         @Test(
