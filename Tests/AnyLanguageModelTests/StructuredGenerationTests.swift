@@ -721,15 +721,15 @@ struct StructuredGenerationTests {
         let comma = 1
 
         // Mock maps encode `]` / `"` / `a` but not `[`, so the opening bracket is free.
-        // First element costs 3 tokens (`"`, `a`, `"`). Floor is max(8, budget/10)=8.
-        // With budget 11, remaining after the first element is 8 → not strictly greater
-        // than the floor → force-close. Sampling queue would happily continue with `,`.
+        // Each element costs 3 tokens (`"`, `a`, `"`).
+        // With budget 7, remaining after the first element is 4, and another one with its comma
+        // and `]` needs 5 → force-close. Sampling queue would happily continue with `,`.
         let backend = MockTokenBackend(
             tokenToText: maps.tokenToText,
             textToTokens: maps.textToTokens,
             eosToken: eosToken,
             endTokens: [eosToken],
-            maximumTokens: 11,
+            maximumTokens: 7,
             samplingQueue: [
                 aToken,
                 comma,  // would continue if offered — must not be consumed if we truncate

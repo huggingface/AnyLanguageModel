@@ -40,27 +40,6 @@ extension TokenBackend {
     }
 }
 
-/// Last-resort token-budget floor for optional structure (object keys / array items).
-///
-/// Optional *selection* is model-driven (see ``ConstrainedJSONGenerator``).
-/// This floor only kicks in when generation is about to run out of tokens: once the
-/// schema-valid minimum has been emitted (all required keys, or `minItems` elements),
-/// the generator stops offering further optionals and closes rather than risking a
-/// hard budget failure mid-value.
-private enum OptionalStructureBudget {
-    /// Minimum absolute number of tokens that should remain before offering more
-    /// optional properties or array elements.
-    static let minimumRemainingTokens = 8
-
-    /// Require at least this fraction of the total budget (divisor form).
-    static let minimumBudgetDivisor = 10
-
-    static func minimumBudget(totalTokenBudget: Int) -> Int {
-        let proportionalBudget = totalTokenBudget / minimumBudgetDivisor
-        return max(minimumRemainingTokens, proportionalBudget)
-    }
-}
-
 /// Vocabulary-derived token sets, independent of generation-specific end tokens.
 ///
 /// Real vocabularies join the end of a value to the structure after it, as in `",` or `."}`,
@@ -224,14 +203,17 @@ final class StructuredGenerationTokenCache: Sendable {
 
 /// Generates JSON that conforms to a schema using constrained token sampling.
 struct ConstrainedJSONGenerator<Backend: TokenBackend> {
-    /// Minimum per-string token allocation to ensure small budgets still yield content.
-    private static var freeStringMinTokenLimit: Int { 16 }
-    /// Divisor used to compute the per-string share of the total token budget.
-    private static var freeStringTokenBudgetDivisor: Int { 16 }
+    /// The part of the token budget that one free string can use, as a divisor.
+    ///
+    /// A small model can repeat itself until the tokens run out,
+    /// and the values after such a string need tokens too.
+    private static var freeStringBudgetDivisor: Int { 2 }
 
     /// Upper bounds for numeric token generation heuristics.
     private static var maxIntegerTokenLimit: Int { 20 }
     private static var maxDecimalTokenLimit: Int { 32 }
+    /// The largest part of the token budget to keep free for long numbers, as a divisor.
+    private static var numberMarginDivisor: Int { 16 }
 
     /// Includes sampled content and forced syntax decoded through the backend.
     var generatedTokenCount: Int { backend.totalTokenBudget - backend.remainingTokens }
@@ -249,6 +231,20 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     /// Tokens that end a string without adding content to it.
     private let stringTerminators: Set<Int>
     private let numberTerminators: Set<Int>
+
+    private let sizes: StructuredGenerationSizes
+    /// The tokens that the structure after the current value typically takes.
+    private var reservedTokens = 0
+    /// Room for a number longer than its typical size, because a number can't be cut.
+    private let numberMargin: Int
+    /// The tokens that numbers took beyond their typical size, without those in optional array items.
+    private var extraNumberTokens = 0
+    /// The most of these tokens that an item of each array schema took, beyond the margin.
+    ///
+    /// Numbers as long as those before must fit in another item, also when it starts a new array.
+    private var extraItemTokens: [(items: GenerationSchema.Node, tokens: Int)] = []
+    /// The tokens that the current value, with what is optional in it, can use.
+    private var availableTokens: Int { backend.remainingTokens - reservedTokens - numberMargin }
 
     /// Creates a constrained JSON generator.
     ///
@@ -284,19 +280,47 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             stringContentTokens
             .union(tokens.stringEnds.keys)
             .union(backend.endTokens)
+
+        let longestNumber = schema.numbers.map(Self.tokenLimit).max() ?? 0
+        self.numberMargin = min(
+            max(0, longestNumber - StructuredGenerationSizes.numberTokens),
+            backend.totalTokenBudget / Self.numberMarginDivisor
+        )
+
+        var tokenCounts: [String: Int] = [:]
+        self.sizes = try StructuredGenerationSizes(schema: schema) { text in
+            if let count = tokenCounts[text] { return count }
+            let count = try backend.tokenize(text).count
+            tokenCounts[text] = count
+            return count
+        }
     }
 
     /// Generates a JSON string that conforms to the schema.
     ///
+    /// - Parameter requestedTokens: The token limit of the request, or `nil` when the context's limit isn't known.
+    ///   A smaller budget means that the context set it,
+    ///   so a larger ``GenerationOptions/maximumResponseTokens`` can't help.
     /// - Returns: A JSON string that satisfies the schema. If the backend emits
     ///   an end token early, the partial output is returned.
-    /// - Throws: ``ConstrainedGenerationError`` if generation fails.
-    mutating func generate() async throws -> String {
+    /// - Throws: ``ConstrainedGenerationError`` if generation fails, or
+    ///   ``LanguageModelSession/GenerationError/exceededContextWindowSize(_:)``
+    ///   if the budget runs out and the context set it.
+    mutating func generate(requestedTokens: Int? = nil) async throws -> String {
         do {
             return try await generateNode(schema.root)
         } catch let error as ConstrainedGenerationError {
             if case .earlyTermination(let partial) = error {
                 return partial
+            }
+            if case .tokenBudgetExceeded = error, let requestedTokens, backend.totalTokenBudget < requestedTokens {
+                throw LanguageModelSession.GenerationError.exceededContextWindowSize(
+                    .init(
+                        debugDescription:
+                            "The response needs more than the \(backend.totalTokenBudget) tokens "
+                            + "that the prompt leaves in the model's context"
+                    )
+                )
             }
             throw error
         }
@@ -330,13 +354,11 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             sampledStructure.hasPrefix(text) ? String(sampledStructure.dropFirst(text.count)) : ""
     }
 
+    /// A free string leaves its closing quotation mark and the reserved tokens,
+    /// but it can always have a typical length.
     private func maxFreeStringTokens() -> Int {
-        let perStringLimit = max(
-            Self.freeStringMinTokenLimit,
-            backend.totalTokenBudget / Self.freeStringTokenBudgetDivisor
-        )
-        let remainingAfterClosingQuote = max(0, backend.remainingTokens - 1)
-        return min(remainingAfterClosingQuote, perStringLimit)
+        let limit = min(availableTokens - 1, backend.totalTokenBudget / Self.freeStringBudgetDivisor)
+        return min(max(limit, StructuredGenerationSizes.stringTokens), backend.remainingTokens - 1)
     }
 
     private mutating func generateFreeString(maxTokens: Int) async throws -> String {
@@ -372,17 +394,9 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     /// - Returns: The escaped text, and the position in `choices` of the choice,
     ///   or `nil` when the budget runs out before one is complete.
     private mutating func generateStringChoice(_ choices: [String]) async throws -> (json: String, index: Int?) {
-        let escapedChoices = try choices.map { try Self.escapedForJSON($0) }
+        let escapedChoices = try choices.map { try GenerationSchema.escapedForJSON($0) }
         let choice = try await generateIndexedChoice(escapedChoices, terminators: stringTerminators)
         return (choice.text, choice.index)
-    }
-
-    /// Returns `text` as it appears between the quotation marks of a JSON string.
-    private static func escapedForJSON(_ text: String) throws -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .withoutEscapingSlashes
-        let json = String(decoding: try encoder.encode(text), as: UTF8.self)
-        return String(json.dropFirst().dropLast())
     }
 
     private mutating func generateChoice(_ candidates: [String]) async throws -> String {
@@ -458,26 +472,23 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         return (text, index)
     }
 
-    private func maxNumberTokens(for node: GenerationSchema.NumberNode) -> Int {
-        var limit =
-            node.isInteger
-            ? Self.maxIntegerTokenLimit
-            : Self.maxDecimalTokenLimit
+    /// The most tokens that a number can take.
+    private static func tokenLimit(for node: GenerationSchema.NumberNode) -> Int {
+        let limit = node.isInteger ? maxIntegerTokenLimit : maxDecimalTokenLimit
 
         // Room for the longest integer the bounds allow, its sign included.
         if case .integer(_, .closed(let range)) = node {
             let digits = max(String(range.lowerBound.magnitude).count, String(range.upperBound.magnitude).count)
-            limit = max(limit, digits + 1)
+            return max(limit, digits + 1)
         }
-
-        return min(backend.remainingTokens, limit)
+        return limit
     }
 
     private mutating func generateNumber(_ node: GenerationSchema.NumberNode) async throws -> String {
         let numericTokens = node.isInteger ? tokens.integerContent : tokens.decimalContent
         let allowedTokens = numericTokens.union(numberTerminators)
         var result = ""
-        let maxTokens = maxNumberTokens(for: node)
+        let maxTokens = min(backend.remainingTokens, Self.tokenLimit(for: node))
         var generatedTokens = 0
         var structure = ""
 
@@ -503,6 +514,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         }
 
         sampledStructure = structure
+        extraNumberTokens += max(0, generatedTokens - StructuredGenerationSizes.numberTokens)
 
         guard !result.isEmpty else {
             throw ConstrainedGenerationError.numberOutOfRange("Missing number value")
@@ -576,7 +588,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     /// Object variants all start with `{`, so the keys the model emits tell them apart.
     /// Other variants that start alike, like two strings, fall back to the first of them.
     private mutating func generateAnyOf(_ variants: [GenerationSchema.Node]) async throws -> String {
-        let candidates = try flattenedVariants(variants)
+        let candidates = try offeredVariants(of: .anyOf(variants))
         guard let first = candidates.first else {
             throw ConstrainedGenerationError.emptyAnyOf
         }
@@ -596,6 +608,18 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         // integer and number, two arrays) can't be told apart by their first token, so the
         // first of them is generated.
         return try await generateNode(matching[0])
+    }
+
+    /// The flattened variants of `node` that the model can choose from.
+    ///
+    /// The size of a union is that of its smallest variant, so a larger one,
+    /// like the next node of a list, is offered only when a typical one fits and leaves `reserve` tokens.
+    private func offeredVariants(
+        of node: GenerationSchema.Node,
+        leaving reserve: Int = 0
+    ) throws -> [GenerationSchema.Node] {
+        let tokens = try max(sizes.size(of: node), availableTokens - reserve)
+        return try flattenedVariants([node]).filter { try sizes.size(of: $0) <= tokens }
     }
 
     /// Resolves references and flattens nested unions, keeping declaration order.
@@ -659,9 +683,13 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     /// When the variants are the cases of an enumeration with associated values,
     /// the object starts with the case's `type`, whose value chooses the case.
     ///
+    /// - Parameters:
+    ///   - variants: The variants that the model can choose from.
+    ///   - reserves: The tokens to leave after the object for each variant, or `nil` for none.
     /// - Returns: The object, and the positions in `variants` of the variants it still matches.
     private mutating func generateObject(
-        oneOf variants: [GenerationSchema.ObjectNode]
+        oneOf variants: [GenerationSchema.ObjectNode],
+        leaving reserves: [Int]? = nil
     ) async throws -> (output: String, live: [Int]) {
         // Object *key set* is model-driven under the JSON grammar. The previous
         // implementation pre-filtered optional properties with a hash of the field
@@ -677,43 +705,54 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         var emittedKeys = Set<String>()
         var output = try await emit("{")
 
+        let sizesByKey = try variants.map { variant in
+            try Dictionary(uniqueKeysWithValues: variant.properties.map { ($0, try sizes.size(ofKey: $0, $1)) })
+        }
+        /// The tokens for the closing brace, the required properties that the variant at `index` still misses,
+        /// and what follows the object.
+        func tokensToFinish(_ index: Int) -> Int {
+            variants[index].required.subtracting(emittedKeys)
+                .reduce(1 + (reserves?[index] ?? 0)) { $0 + (sizesByKey[index][$1] ?? 0) }
+        }
+
         // Like Foundation Models, the object of an enumeration case starts with its `type`,
         // whose value chooses the case. Other unions follow the keys the model writes.
         if variants.count > 1, let key = try caseTypeKey(of: variants) {
             output += try await emit("\"\(key)\":")
             emittedKeys.insert(key)
-            output += try await generateValue(forKey: key, of: variants, narrowing: &live)
+            output += try await generateValue(
+                forKey: key,
+                of: variants,
+                narrowing: &live,
+                leaving: live.map(tokensToFinish)
+            )
         }
 
         while true {
-            let liveVariants = live.map { variants[$0] }
-            let remainingKeys = liveVariants.reduce(into: Set<String>()) { $0.formUnion($1.properties.keys) }
-                .subtracting(emittedKeys)
-            if remainingKeys.isEmpty { break }
-            let missingRequired = liveVariants.reduce(into: Set<String>()) { $0.formUnion($1.required) }
-                .intersection(remainingKeys)
+            // A string that several variants share can leave too few tokens for the larger ones.
+            let tokens = max(availableTokens, live.map(tokensToFinish).min() ?? 1)
+            live = live.filter { tokensToFinish($0) <= tokens }
+
             let closable = live.filter { index in
                 let variant = variants[index]
                 return variant.required.allSatisfy { emittedKeys.contains($0) || variant.properties[$0] == nil }
             }
             let canClose = !closable.isEmpty
             let emittedAnyProperty = !emittedKeys.isEmpty
-            let budgetAllowsMoreOptionals = hasBudgetForOptionalStructure()
-
-            let keysToOffer: [String]
-            if budgetAllowsMoreOptionals {
-                // Model chooses any not-yet-emitted property (required or optional).
-                keysToOffer = remainingKeys.sorted()
-            } else if canClose {
-                // Genuine last resort: stop offering optionals when the budget is nearly
-                // exhausted. Required properties are already present, so close cleanly,
-                // keeping only the variants the object completes.
-                live = closable
-                break
-            } else {
-                // Still missing required keys — only those may be emitted under pressure.
-                keysToOffer = missingRequired.sorted()
+            // An optional key is offered when its typical value fits before the required structure of its variant.
+            var keysByVariant: [Int: Set<String>] = [:]
+            for index in live {
+                let spareTokens = availableTokens - tokensToFinish(index)
+                for (key, size) in sizesByKey[index] where !emittedKeys.contains(key) {
+                    let isRequired = variants[index].required.contains(key)
+                    if isRequired || size <= spareTokens {
+                        keysByVariant[index, default: []].insert(key)
+                    }
+                }
             }
+            let keysToOffer = keysByVariant.values.reduce(into: Set<String>()) { $0.formUnion($1) }.sorted()
+            // Required keys are always offered, so every live variant is complete.
+            if keysToOffer.isEmpty { break }
 
             var candidates: [String] = keysToOffer.map { key in
                 let prefix = emittedAnyProperty ? "," : ""
@@ -739,16 +778,29 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             }
 
             let key = keysToOffer[index]
-            live = live.filter { variants[$0].properties[key] != nil }
+            live = live.filter { keysByVariant[$0]?.contains(key) == true }
             guard !live.isEmpty else {
                 throw ConstrainedGenerationError.tokenizationFailed
             }
             emittedKeys.insert(key)
-            output += try await generateValue(forKey: key, of: variants, narrowing: &live)
+            output += try await generateValue(
+                forKey: key,
+                of: variants,
+                narrowing: &live,
+                leaving: live.map(tokensToFinish)
+            )
         }
 
         output += try await emit("}")
         return (output, live)
+    }
+
+    /// Generates a value of `node` that leaves `reserve` more tokens for the structure after it.
+    private mutating func generateNode(_ node: GenerationSchema.Node, leaving reserve: Int) async throws -> String {
+        reservedTokens += reserve
+        let output = try await generateNode(node)
+        reservedTokens -= reserve
+        return output
     }
 
     /// Generates the value of `key`, keeping in `live` only the variants whose schema for
@@ -758,10 +810,14 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     /// a string choice, like the `type` of an enum case, are told apart by the choice.
     /// Variants whose values are all objects are told apart by the keys of the nested
     /// object. Otherwise the value's first token chooses, and the first matching variant stays.
+    ///
+    /// The value leaves the tokens in `reserves`, one for each variant in `live`, of a variant that stays.
+    /// When several stay, the one that needs the fewest counts, so a larger one doesn't cut the value.
     private mutating func generateValue(
         forKey key: String,
         of variants: [GenerationSchema.ObjectNode],
-        narrowing live: inout [Int]
+        narrowing live: inout [Int],
+        leaving reserves: [Int]
     ) async throws -> String {
         let nodes = live.compactMap { variants[$0].properties[key] }
         guard let first = nodes.first, nodes.count == live.count else {
@@ -771,7 +827,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         // this key differ only in their descriptions all stay live.
         let comparable = nodes.map { withoutDescriptions($0) }
         if comparable.allSatisfy({ $0 == comparable[0] }) {
-            return try await generateNode(first)
+            return try await generateNode(first, leaving: reserves.min() ?? 0)
         }
 
         let choices = try nodes.map { try stringChoices(of: $0) }
@@ -792,10 +848,13 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         }
 
         let starting = try await variantsStartingWithSample(nodes)
-        if let objects = try distinctObjects(in: starting.map { nodes[$0] }) {
+        if let objects = try distinctObjects(in: starting.map { nodes[$0] }, leaving: starting.map { reserves[$0] }) {
             // Every value is an object and they all start with `{`, so the nested keys
             // choose: the variants stay whose nested object the generated one still matches.
-            let (output, survivors) = try await generateObject(oneOf: objects.map(\.object))
+            let (output, survivors) = try await generateObject(
+                oneOf: objects.map(\.object),
+                leaving: objects.map { $0.owners.map { reserves[starting[$0]] }.min() ?? 0 }
+            )
             let kept = Set(survivors.flatMap { objects[$0].owners })
             live = kept.sorted().map { live[starting[$0]] }
             return output
@@ -805,18 +864,22 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         // variant's schema is used.
         let chosen = nodes[starting[0]]
         let chosenShape = comparable[starting[0]]
-        live = zip(live, comparable).filter { $0.1 == chosenShape }.map(\.0)
-        return try await generateNode(chosen)
+        let staying = live.indices.filter { comparable[$0] == chosenShape }
+        live = staying.map { live[$0] }
+        return try await generateNode(chosen, leaving: staying.map { reserves[$0] }.min() ?? 0)
     }
 
     /// The distinct objects that `nodes` resolve to, each with the positions in `nodes` that
     /// can be it, or `nil` when a node can be something other than an object.
+    ///
+    /// Each object leaves the tokens in `reserves` of its node.
     private func distinctObjects(
-        in nodes: [GenerationSchema.Node]
+        in nodes: [GenerationSchema.Node],
+        leaving reserves: [Int]
     ) throws -> [(object: GenerationSchema.ObjectNode, owners: [Int])]? {
         var objects: [(object: GenerationSchema.ObjectNode, shape: GenerationSchema.Node, owners: [Int])] = []
         for (position, node) in nodes.enumerated() {
-            let flattened = try flattenedVariants([node])
+            let flattened = try offeredVariants(of: node, leaving: reserves[position])
             guard !flattened.isEmpty else { return nil }
             for variant in flattened {
                 guard case .object(let object) = variant else { return nil }
@@ -934,6 +997,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             )
         }
 
+        // An item, with its comma or the closing bracket
+        let itemTokens = try 1 + sizes.size(of: node.items)
+        let extra = extraItemTokens.firstIndex { $0.items == node.items } ?? extraItemTokens.count
+        if extra == extraItemTokens.count { extraItemTokens.append((node.items, 0)) }
         var output = try await emit("[")
         var count = 0
 
@@ -943,11 +1010,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             }
 
             let canClose = count >= minItems
-            let budgetAllowsMore = hasBudgetForOptionalStructure()
-
-            if canClose && !budgetAllowsMore {
-                // Genuine last resort: close once minItems is satisfied rather than
-                // failing mid-element under a hard budget floor.
+            // Another item is offered when a typical one fits with its comma and the closing bracket.
+            if canClose, availableTokens < itemTokens + extraItemTokens[extra].tokens + (count > 0 ? 1 : 0) {
                 break
             }
 
@@ -974,8 +1038,18 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 }
             }
 
-            output += try await generateNode(node.items)
             count += 1
+            // The product can't overflow after the clamp, and no token limit is as large.
+            let tokensAfterItem = 1 + min(max(0, minItems - count), 1 << 20) * itemTokens
+            let extraTokensBefore = extraNumberTokens
+            // Strings in the item leave room for long numbers after them.
+            output += try await generateNode(node.items, leaving: tokensAfterItem + extraItemTokens[extra].tokens)
+            extraItemTokens[extra].tokens = max(
+                extraItemTokens[extra].tokens,
+                extraNumberTokens - extraTokensBefore - numberMargin
+            )
+            // An array around this one doesn't need room for the items that this one can leave out.
+            if count > minItems { extraNumberTokens = extraTokensBefore }
         }
 
         output += try await emit("]")
@@ -1052,56 +1126,29 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
     private mutating func generateString(_ node: GenerationSchema.StringNode) async throws -> String {
         var output = try await emit("\"")
-        let content: String
-        // The JSON text of the content. A free string has no characters that need escaping.
-        let json: String
-        let pattern = node.pattern
-        let regex = try pattern.map { try compilePattern($0) }
+        let regex = try node.pattern.map { try compilePattern($0) }
 
-        if let choices = node.enumChoices, !choices.isEmpty {
-            let applicableChoices: [String]
-            if let pattern, let regex {
-                let filtered = choices.filter { matchesPattern($0, regex: regex) }
-                guard !filtered.isEmpty else {
-                    throw ConstrainedGenerationError.patternMismatch(
-                        "No enum choices match pattern '\(pattern)'"
-                    )
+        if var choices = node.enumChoices, !choices.isEmpty {
+            if let pattern = node.pattern, let regex {
+                choices = choices.filter { matchesPattern($0, regex: regex) }
+                guard !choices.isEmpty else {
+                    throw ConstrainedGenerationError.patternMismatch("No enum choices match pattern '\(pattern)'")
                 }
-                applicableChoices = filtered
-            } else {
-                applicableChoices = choices
             }
-            let choice = try await generateStringChoice(applicableChoices)
-            json = choice.json
-            content = choice.index.map { applicableChoices[$0] } ?? json
+            output += try await generateStringChoice(choices).json
         } else {
-            content = try await generateFreeString(maxTokens: maxFreeStringTokens())
-            json = content
-        }
-
-        if let pattern, let regex {
-            if !matchesPattern(content, regex: regex) {
+            // A free string has no characters that need escaping.
+            let content = try await generateFreeString(maxTokens: maxFreeStringTokens())
+            if let pattern = node.pattern, let regex, !matchesPattern(content, regex: regex) {
                 throw ConstrainedGenerationError.patternMismatch(
                     "Value '\(content)' does not match pattern '\(pattern)'"
                 )
             }
+            output += content
         }
 
-        output += json
         output += try await emit("\"")
         return output
-    }
-
-    /// Whether enough budget remains to *offer* more optional structure to the model
-    /// (object properties or array elements).
-    ///
-    /// This is a last-resort guard only. It does not pick which optionals appear or how
-    /// long an array is — those decisions are made by constrained sampling.
-    private func hasBudgetForOptionalStructure() -> Bool {
-        let minimumBudget = OptionalStructureBudget.minimumBudget(
-            totalTokenBudget: backend.totalTokenBudget
-        )
-        return backend.remainingTokens > minimumBudget
     }
 
     private func compilePattern(_ pattern: String) throws -> NSRegularExpression {
@@ -1115,6 +1162,30 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     private func matchesPattern(_ value: String, regex: NSRegularExpression) -> Bool {
         let range = NSRange(value.startIndex..., in: value)
         return regex.firstMatch(in: value, range: range) != nil
+    }
+}
+
+extension GenerationSchema {
+    /// Every number in the schema and its definitions.
+    fileprivate var numbers: [NumberNode] {
+        func numbers(in node: Node) -> [NumberNode] {
+            switch node {
+            case .object(let object): object.properties.values.flatMap(numbers)
+            case .array(let array): numbers(in: array.items)
+            case .number(let number): [number]
+            case .anyOf(let variants): variants.flatMap(numbers)
+            case .string, .boolean, .null, .ref: []
+            }
+        }
+        return ([root] + defs.values).flatMap(numbers)
+    }
+
+    /// Returns `text` as it appears between the quotation marks of a JSON string.
+    static func escapedForJSON(_ text: String) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let json = String(decoding: try encoder.encode(text), as: UTF8.self)
+        return String(json.dropFirst().dropLast())
     }
 }
 
@@ -1164,7 +1235,8 @@ enum ConstrainedGenerationError: LocalizedError {
         case .tokenizationFailed:
             return "Failed to tokenize a required value"
         case .tokenBudgetExceeded:
-            return "Generation exceeded the available token budget"
+            return "Generation ran out of tokens before the response was complete. "
+                + "Raise 'maximumResponseTokens' in the generation options."
         case .unsupportedTokenizer(let details):
             return details
         case .patternMismatch(let details):
