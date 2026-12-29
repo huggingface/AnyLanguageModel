@@ -731,16 +731,23 @@ public final class LanguageModelSession: @unchecked Sendable {
     /// The profile body doesn't run again; its history transforms do,
     /// and their history edits persist like a lifecycle action's edits.
     /// If the session history changed since the request's snapshot,
+    /// or a late write changed it after the transforms' entries were read,
     /// this throws ``DynamicProfileError/historyMutationWhileResolving``
     /// without keeping the transforms' edits.
     /// Returns `context` unchanged when no lifecycle action edited the history.
     nonisolated private func applyingLifecycleHistoryEdits(to context: RequestContext) throws -> RequestContext {
+        // The transforms can wait for the lock, so read the entries and their version together before that.
+        let (history, version) = context.historyVersion.withLock { version in
+            (context.callbackHistory.withLock { $0 }, version)
+        }
         guard let profile = context.profile,
-            let edited = context.callbackHistory.withLock({ $0 }),
+            let edited = history,
             edited != context.canonicalTranscript
         else {
             return context
         }
+        // Only the transforms' own edits move this version.
+        let snapshotVersion = Locked(version)
         var bindings: [SessionHistoryBinding] = []
         let (canonical, projected) = dynamicProfileLock.withLock {
             applyingHistoryTransforms(profile.historyTransforms, to: edited) { entries in
@@ -749,6 +756,7 @@ public final class LanguageModelSession: @unchecked Sendable {
                     isWritable: true,
                     protecting: context.pendingEntryKeys,
                     persistingAt: context.historyVersion,
+                    readAt: snapshotVersion,
                     onChange: { updated in context.callbackHistory.withLock { $0 = updated } }
                 )
                 bindings.append(binding)

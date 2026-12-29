@@ -343,6 +343,49 @@ struct ProfileHistoryConflictTests {
         #expect(texts(session.transcript) == ["Seed", "Direct"])
     }
 
+    // The first transform waits while a task that `onPrompt` started writes,
+    // so the second one gets entries from before that write.
+    @available(macOS 15.0, iOS 18.0, macCatalyst 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+    @Test func aLateWriteBetweenHistoryTransformsIsNotLost() async throws {
+        let (release, continuation) = AsyncStream<Void>.makeStream()
+        let written = DispatchSemaphore(value: 0)
+        let isWaiting = Locked(false)
+        let session = LanguageModelSession(
+            profile: LanguageModelSession.Profile { Instructions("Late writes") }
+                .model(ConflictModel())
+                .historyTransform { entries in
+                    guard isWaiting.withLock({ $0 }) else { return entries }
+                    guard let properties = SessionPropertyBinding.values else { return entries }
+                    properties.history = properties.history.filter { text(of: $0) != "Seed" }
+                    return entries
+                }
+                .historyTransform { entries in
+                    guard isWaiting.withLock({ $0 }) else { return entries }
+                    continuation.yield()
+                    written.wait()
+                    return entries
+                }
+                .onPrompt { _ in
+                    guard let properties = SessionPropertyBinding.values else { return }
+                    properties.history = properties.history + [response]
+                    isWaiting.withLock { $0 = true }
+                    Task {
+                        for await _ in release.prefix(1) {}
+                        properties.history = properties.history + [direct]
+                        written.signal()
+                    }
+                },
+            history: [seed]
+        )
+        let request = Task.detached(executorPreference: BlockingTaskExecutor()) {
+            _ = try await session.respond(to: "A")
+        }
+        await #expect(throws: LanguageModelSession.DynamicProfileError.historyMutationWhileResolving) {
+            try await request.value
+        }
+        #expect(texts(session.transcript).starts(with: ["Seed", "A", "Answer", "Direct"]))
+    }
+
     // A change from outside the request still makes a later callback's write fail.
     @Test func aLateWriteDoesNotHideAnotherChange() async throws {
         let release = ConflictGate()
@@ -593,6 +636,7 @@ private struct LateWriteModel: LanguageModel {
 }
 
 private let seed = Transcript.Entry.prompt(.init(segments: [.text(.init(content: "Seed"))]))
+private let response = Transcript.Entry.response(.init(assetIDs: [], segments: [.text(.init(content: "Answer"))]))
 private let direct = Transcript.Entry.prompt(.init(segments: [.text(.init(content: "Direct"))]))
 
 private func send(_ prompt: String, to session: LanguageModelSession, streaming: Bool) async throws {
