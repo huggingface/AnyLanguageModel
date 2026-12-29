@@ -9,15 +9,26 @@ struct LocalImageFileTests {
     enum Provider: CaseIterable, Sendable {
         case chatCompletions, responses, openResponses, gemini
 
-        func model(_ transport: FakeTransport) -> any LanguageModel {
+        /// The models that also connect to other servers, such as llama-server and vLLM.
+        static let openAICompatible: [Self] = [.chatCompletions, .responses, .openResponses]
+
+        /// `baseURL` doesn't apply to Gemini.
+        func model(
+            _ transport: FakeTransport,
+            baseURL: URL = OpenAILanguageModel.defaultBaseURL
+        ) -> any LanguageModel {
             switch self {
-            case .chatCompletions:
-                OpenAILanguageModel(apiKey: "test", model: "test", apiVariant: .chatCompletions, transport: transport)
-            case .responses:
-                OpenAILanguageModel(apiKey: "test", model: "test", apiVariant: .responses, transport: transport)
+            case .chatCompletions, .responses:
+                OpenAILanguageModel(
+                    baseURL: baseURL,
+                    apiKey: "test",
+                    model: "test",
+                    apiVariant: self == .responses ? .responses : .chatCompletions,
+                    transport: transport
+                )
             case .openResponses:
                 OpenResponsesLanguageModel(
-                    baseURL: URL(string: "https://example.com/v1/")!,
+                    baseURL: baseURL,
                     apiKey: "test",
                     model: "test",
                     transport: transport
@@ -101,6 +112,54 @@ struct LocalImageFileTests {
                 #expect(error.localizedDescription.contains(name))
                 #expect(transport.bodies.isEmpty)
             }
+        }
+    }
+
+    @Test(arguments: ["https://eu.api.openai.com/v1/", "https://API.OpenAI.com/v1/"])
+    func throwsForAFileThatCannotBeSentToAnotherOpenAIAddress(baseURL: String) async throws {
+        let transport = FakeTransport(replies: [Provider.responses.reply(streaming: false)])
+        let session = LanguageModelSession(
+            model: Provider.responses.model(transport, baseURL: URL(string: baseURL)!)
+        )
+        await #expect(throws: (any Error).self) {
+            try await Self.respond(session, imageAt: URL(string: "file:///missing/photo.png")!, streaming: false)
+        }
+        #expect(transport.bodies.isEmpty)
+    }
+
+    private static let localServer = URL(string: "http://localhost:8080/v1/")!
+
+    /// A server can read files of its own, by a path that this process can't read:
+    /// llama-server's are relative to its `--media-path`, and vLLM's are under its `--allowed-local-media-path`.
+    @Test(arguments: Provider.openAICompatible, [false, true])
+    func sendsAnotherServerTheURLOfAFileThatCannotBeSent(provider: Provider, streaming: Bool) async throws {
+        func expectUnchanged(_ url: URL) async throws {
+            let transport = FakeTransport(replies: [provider.reply(streaming: streaming)])
+            let session = LanguageModelSession(model: provider.model(transport, baseURL: Self.localServer))
+            try await Self.respond(session, imageAt: url, streaming: streaming)
+
+            let body = String(decoding: transport.bodies[0], as: UTF8.self).replacingOccurrences(of: "\\/", with: "/")
+            #expect(body.contains("\"\(url.absoluteString)\""))
+        }
+        for url in ["file://photo.jpg", "file://photos/house.jpg", "file:///missing/photo.png"] {
+            try await expectUnchanged(URL(string: url)!)
+        }
+        try await Self.withFile(named: "drawing.svg", contents: testImageData) { try await expectUnchanged($0) }
+        // Foundation ignores the URL's host, `photos`, and reads the file at the rest of the path.
+        try await Self.withFile(named: "photo.png", contents: testImageData) { url in
+            try await expectUnchanged(URL(string: "file://photos\(url.path)")!)
+        }
+    }
+
+    @Test(arguments: Provider.openAICompatible, [false, true])
+    func sendsAnotherServerTheDataOfALocalFile(provider: Provider, streaming: Bool) async throws {
+        try await Self.withFile(named: "photo.png", contents: testImageData) { url in
+            let transport = FakeTransport(replies: [provider.reply(streaming: streaming)])
+            let session = LanguageModelSession(model: provider.model(transport, baseURL: Self.localServer))
+            try await Self.respond(session, imageAt: url, streaming: streaming)
+
+            let body = String(decoding: transport.bodies[0], as: UTF8.self).replacingOccurrences(of: "\\/", with: "/")
+            #expect(body.contains("data:image/png;base64,\(testImageData.base64EncodedString())"))
         }
     }
 

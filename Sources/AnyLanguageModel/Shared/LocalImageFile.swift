@@ -33,12 +33,26 @@ struct LocalImageFile {
     /// The URL to send to an OpenAI-compatible API for the image at `url`:
     /// a `data:` URL for a local file, and otherwise `url` itself.
     ///
+    /// A server other than OpenAI's can read files of its own from a `file:` URL,
+    /// such as `file://photo.jpg` for llama-server's `--media-path`.
+    /// So if this process can't send the file's data, such a server gets the URL,
+    /// and only a request to OpenAI throws an error.
+    ///
     /// Call this only for an image that the request sends.
     /// A transcript can name a file that no longer exists in an entry whose images aren't sent.
-    static func sendableURL(for url: String, provider: String) throws -> String {
+    static func sendableURL(for url: String, provider: String, baseURL: URL) throws -> String {
         guard url.hasPrefix("file:"), let fileURL = URL(string: url) else { return url }
-        let file = try LocalImageFile(contentsOf: fileURL, accepting: openAITypes, provider: provider)
-        return "data:\(file.mimeType);base64,\(file.data.base64EncodedString())"
+        // OpenAI also has regional hosts, such as `eu.api.openai.com`.
+        let isOpenAI = ".\(baseURL.host ?? "")".lowercased().hasSuffix(".api.openai.com")
+        // In `file://photos/house.jpg`, `photos` is the host, which Foundation ignores to read `/house.jpg`.
+        if !isOpenAI, let host = fileURL.host, !["", "localhost"].contains(host) { return url }
+        do {
+            let file = try LocalImageFile(contentsOf: fileURL, accepting: openAITypes, provider: provider)
+            return "data:\(file.mimeType);base64,\(file.data.base64EncodedString())"
+        } catch {
+            if isOpenAI { throw error }
+            return url
+        }
     }
 
     /// The types that OpenAI's APIs accept.
