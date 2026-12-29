@@ -58,6 +58,24 @@ import Testing
             }
         }
 
+        /// Some chat templates, like the one of Gemma 3, drop a system message after the prompt.
+        @Test func schemaIsInThePrompt() async throws {
+            let schema = SimpleInt.generationSchema
+            func promptTokenCount(includeSchemaInPrompt: Bool) async throws -> Int {
+                try await LanguageModelSession(model: model, instructions: "Be brief.").respond(
+                    to: "Count the days of a week.",
+                    schema: schema,
+                    includeSchemaInPrompt: includeSchemaInPrompt,
+                    options: GenerationOptions(sampling: .greedy)
+                ).usage.input.totalTokenCount
+            }
+            let difference =
+                try await promptTokenCount(includeSchemaInPrompt: true)
+                - promptTokenCount(includeSchemaInPrompt: false)
+            // A token of the schema has fewer than 10 characters on average.
+            #expect(difference > schema.schemaPrompt().count / 10)
+        }
+
         /// A cancelled request throws, and no response goes into the transcript.
         @Test func cancellationBeforeGenerationThrows() async throws {
             let session = LanguageModelSession(model: model)
@@ -95,6 +113,72 @@ import Testing
                 }
             )
         }
+
+        #if DEBUG
+            /// Cancels a structured or text request before its evaluation with the number `count`,
+            /// and returns the number of evaluations that it started.
+            private func evaluations(
+                cancelledAt count: Int,
+                structured: Bool,
+                prompt: String,
+                batchSize: UInt32
+            ) async throws -> Int {
+                enum Request { @TaskLocal static var isCounted = false }
+                let started = Locked(0)
+                LlamaTestHooks.beforeEvaluation.withLock {
+                    $0 = {
+                        // Other tests can use llama.cpp at the same time.
+                        guard Request.isCounted else { return }
+                        let isLast = started.withLock { started in
+                            started += 1
+                            return started == count
+                        }
+                        if isLast { withUnsafeCurrentTask { $0?.cancel() } }
+                    }
+                }
+                defer { LlamaTestHooks.beforeEvaluation.withLock { $0 = nil } }
+
+                var options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 100)
+                options[custom: LlamaLanguageModel.self] = .init(batchSize: batchSize)
+                let schema = try GenerationSchema(
+                    root: DynamicGenerationSchema(
+                        name: "Text",
+                        anyOf: [String(repeating: "lighthouse keeper ", count: 10)]
+                    ),
+                    dependencies: []
+                )
+                let session = LanguageModelSession(model: model)
+                let task = Request.$isCounted.withValue(true) {
+                    Task { [options] in
+                        if structured {
+                            _ = try await session.respond(
+                                to: prompt,
+                                schema: schema,
+                                includeSchemaInPrompt: false,
+                                options: options
+                            )
+                        } else {
+                            _ = try await session.respond(to: prompt, options: options)
+                        }
+                    }
+                }
+                await #expect(throws: CancellationError.self) { try await task.value }
+                return started.withLock { $0 }
+            }
+
+            @Test func cancellationDuringStructuredGenerationStopsTheModel() async throws {
+                // The first evaluation is the prompt.
+                let count = try await evaluations(cancelledAt: 5, structured: true, prompt: "Write.", batchSize: 512)
+                #expect(count == 5)
+            }
+
+            @Test(arguments: [false, true])
+            func cancellationStopsThePrompt(structured: Bool) async throws {
+                let prompt = String(repeating: "lighthouse keeper ", count: 100)
+                let count = try await evaluations(cancelledAt: 2, structured: structured, prompt: prompt, batchSize: 32)
+                #expect(count == 2)
+            }
+        #endif
 
         @Test func concurrentFirstRequests() async throws {
             try await withThrowingTaskGroup(of: String.self) { group in

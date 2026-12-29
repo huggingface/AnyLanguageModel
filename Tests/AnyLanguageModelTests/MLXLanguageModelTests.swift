@@ -878,9 +878,27 @@ import Testing
             #expect(images == urls)
             if schemaPrompt != nil {
                 #expect(chat.map(\.role) == [.user, .assistant, .user])
-                #expect(chat.map(\.content) == ["Schema\n\nBe brief.\n\nOne.\nTwo.", "Yes.", "Three."])
+                #expect(chat.map(\.content) == ["Be brief.\n\nOne.\nTwo.", "Yes.", "Schema\n\nThree."])
                 #expect(chat.map(\.images.count) == [2, 0, 1])
             }
+        }
+
+        /// The model answers the last user message, also when a tool ran after it.
+        @Test func schemaIsInTheLastUserMessage() {
+            var chat = normalizeChatForStructuredGeneration(
+                [.system("Be brief."), .user("One.")],
+                schemaPrompt: "Schema"
+            )
+            #expect(chat.map(\.content) == ["Schema\n\nBe brief.\n\nOne."])
+
+            chat = normalizeChatForStructuredGeneration(
+                [.user("One."), .assistant("Yes."), .user("Two."), .assistant("Call."), .tool("Output.")],
+                schemaPrompt: "Schema"
+            )
+            #expect(chat.map(\.content) == ["One.", "Yes.", "Schema\n\nTwo.", "Call.", "Output."])
+
+            chat = normalizeChatForStructuredGeneration([.system("Be brief.")], schemaPrompt: "Schema")
+            #expect(chat.map(\.content) == ["Schema\n\nBe brief."])
         }
     }
 
@@ -970,8 +988,8 @@ import Testing
 
         // A cancelled stream lets go of the session at once, but its task ends later.
         // The pause and the tool hold the task back until another request has stored its cache.
-        @Test(arguments: [false, true])
-        func cancelledStreamLeavesTheNextRequestsCache(duringTool: Bool) async throws {
+        @Test(arguments: [false, true], [false, true])
+        func cancelledStreamLeavesTheNextRequestsCache(duringTool: Bool, structured: Bool) async throws {
             let pause = ScriptedMLXPause()
             let tool = HeldTool()
             let (ended, endedContinuation) = AsyncStream<Void>.makeStream()
@@ -982,9 +1000,19 @@ import Testing
                 pause: duringTool ? nil : pause,
                 onDeinit: { endedContinuation.finish() }
             ).model
-            let session = LanguageModelSession(model: model, tools: [tool])
-            let stream = session.streamResponse(to: "Hi.", options: options)
-            let consumer = Task { for try await _ in stream {} }
+            // Without a tool, a structured response starts with its JSON.
+            let session = LanguageModelSession(model: model, tools: structured && !duringTool ? [] : [tool])
+            let consumer = Task { [options] in
+                if structured {
+                    for try await _ in session.streamResponse(
+                        to: "Hi.",
+                        generating: SimpleString.self,
+                        options: options
+                    ) {}
+                } else {
+                    for try await _ in session.streamResponse(to: "Hi.", options: options) {}
+                }
+            }
             if duringTool {
                 await tool.waitUntilCalled()
             } else {
@@ -1150,6 +1178,33 @@ import Testing
             #expect(prompts[2].contains("<tool_call>getWeather</tool_call>"))
             #expect(prompts[2].contains("72°F"))
             await model.removeFromCache()
+        }
+
+        @Test(arguments: [false, true])
+        func cancelledStructuredResponseStopsTheModel(_ streaming: Bool) async throws {
+            let pause = ScriptedMLXPause()
+            let (ended, endedContinuation) = AsyncStream<Void>.makeStream()
+            let (model, log) = makeScriptedMLXModel(
+                outputs: [String(repeating: "a", count: 1000)],
+                pause: pause,
+                onDeinit: { endedContinuation.finish() }
+            )
+            let session = LanguageModelSession(model: model)
+            let task = Task {
+                _ =
+                    try await streaming
+                    ? session.streamResponse(to: "Hi.", generating: SimpleString.self, options: options).collect()
+                    : session.respond(to: "Hi.", generating: SimpleString.self, options: options)
+            }
+            await pause.waitUntilReached()
+            task.cancel()
+            pause.resume()
+            await #expect(throws: CancellationError.self) { try await task.value }
+            // A cancelled stream lets go of the session at once, but the model can go on.
+            await model.removeFromCache()
+            for await _ in ended {}
+            // The model pauses in its fifth evaluation, which still ends.
+            #expect(log.evaluationCount == 5)
         }
 
         // Gemma 4's labeled channels need a label, and its template doesn't read a thought from the content.

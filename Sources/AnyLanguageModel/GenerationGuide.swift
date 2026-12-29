@@ -158,19 +158,22 @@ extension GenerationGuide where Value == Float {
     ///
     /// The bounds are inclusive.
     public static func minimum(_ value: Float) -> GenerationGuide<Float> {
-        GenerationGuide<Float>(minimum: Double(value), maximum: nil)
+        GenerationGuide<Float>(minimum: Double(writtenAs: value), maximum: nil)
     }
 
     /// Enforces a maximum value.
     ///
     /// The bounds are inclusive.
     public static func maximum(_ value: Float) -> GenerationGuide<Float> {
-        GenerationGuide<Float>(minimum: nil, maximum: Double(value))
+        GenerationGuide<Float>(minimum: nil, maximum: Double(writtenAs: value))
     }
 
     /// Enforces values fall within a range.
     public static func range(_ range: ClosedRange<Float>) -> GenerationGuide<Float> {
-        GenerationGuide<Float>(minimum: Double(range.lowerBound), maximum: Double(range.upperBound))
+        GenerationGuide<Float>(
+            minimum: Double(writtenAs: range.lowerBound),
+            maximum: Double(writtenAs: range.upperBound)
+        )
     }
 }
 
@@ -182,22 +185,33 @@ extension GenerationGuide where Value == Decimal {
     ///
     /// The bounds are inclusive.
     public static func minimum(_ value: Decimal) -> GenerationGuide<Decimal> {
-        GenerationGuide<Decimal>(minimum: NSDecimalNumber(decimal: value).doubleValue, maximum: nil)
+        GenerationGuide<Decimal>(minimum: Double(writtenAs: value), maximum: nil)
     }
 
     /// Enforces a maximum value.
     ///
     /// The bounds are inclusive.
     public static func maximum(_ value: Decimal) -> GenerationGuide<Decimal> {
-        GenerationGuide<Decimal>(minimum: nil, maximum: NSDecimalNumber(decimal: value).doubleValue)
+        GenerationGuide<Decimal>(minimum: nil, maximum: Double(writtenAs: value))
     }
 
     /// Enforces values fall within a range.
     public static func range(_ range: ClosedRange<Decimal>) -> GenerationGuide<Decimal> {
         GenerationGuide<Decimal>(
-            minimum: NSDecimalNumber(decimal: range.lowerBound).doubleValue,
-            maximum: NSDecimalNumber(decimal: range.upperBound).doubleValue
+            minimum: Double(writtenAs: range.lowerBound),
+            maximum: Double(writtenAs: range.upperBound)
         )
+    }
+}
+
+extension Double {
+    /// The number that a model writes with the same digits as `value`.
+    ///
+    /// Converting the value itself gives 0.10000000149011612 for the `Float` 0.1
+    /// and 0.011000000000000001 for the `Decimal` 0.011,
+    /// so a bound would exclude the number in the code.
+    fileprivate init(writtenAs value: some CustomStringConvertible) {
+        self = Double(value.description)!
     }
 }
 

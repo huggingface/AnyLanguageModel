@@ -70,6 +70,163 @@ import Testing
             #expect(LlamaToolCallFormat.detect(template: template) == .gemma)
         }
 
+        @Test func detectsFunctionXMLFromNameAttribute() {
+            let template = "return an XML object using:\n<function name=\"function-name\"><param name=\"param-name\">"
+            #expect(LlamaToolCallFormat.detect(template: template) == .functionXML)
+        }
+
+        @Test func functionXMLParsesCallAndKeepsSurroundingText() {
+            let text =
+                "Checking.<function name=\"get_weather\"><param name=\"city\">Paris</param>"
+                + "<param name=\"note\"><![CDATA[a < b\nline]]></param></function>"
+            let (visible, calls) = LlamaToolCallFormat.functionXML.parseToolCalls(in: text)
+            #expect(visible == "Checking.")
+            #expect(calls.count == 1)
+            #expect(calls.first?.name == "get_weather")
+            let arguments = llamaJSONValue(calls.first?.argumentsJSON ?? "")?.objectValue
+            #expect(arguments?["city"]?.stringValue == "Paris")
+            #expect(arguments?["note"]?.stringValue == "a < b\nline")
+        }
+
+        @Test func functionXMLReplaysCallsInTemplateForm() {
+            let call = LlamaParsedToolCall(name: "get_weather", argumentsJSON: "{\"city\":\"Paris\"}")
+            let replayed = LlamaToolCallFormat.functionXML.assistantText(for: [call], precededByContent: false)
+            #expect(replayed == "<function name=\"get_weather\"><param name=\"city\">Paris</param></function>")
+            let (_, calls) = LlamaToolCallFormat.functionXML.parseToolCalls(in: replayed)
+            #expect(calls == [call])
+        }
+
+        /// Feeds text to the stop rule in pieces and returns the text at the stop.
+        private func generatedText(
+            from pieces: [String],
+            format: LlamaToolCallFormat = .functionXML
+        ) -> String {
+            var text = ""
+            for piece in pieces {
+                text += piece
+                if format.endsCall(in: text) { break }
+            }
+            return text
+        }
+
+        @Test(arguments: [1, 3, 7, 1000])
+        func functionXMLEndMarkerInCDATADoesNotEndCall(pieceLength: Int) {
+            let call =
+                "<function name=\"write\"><param name=\"text\"><![CDATA[a</param></function>\nb]]></param></function>"
+            let characters = Array(call + " More.")
+            let pieces = stride(from: 0, to: characters.count, by: pieceLength).map {
+                String(characters[$0 ..< min($0 + pieceLength, characters.count)])
+            }
+            let text = generatedText(from: pieces)
+            #expect(text.hasPrefix(call))
+            #expect(text.count < call.count + pieceLength)
+            let (visible, calls) = LlamaToolCallFormat.functionXML.parseToolCalls(in: text)
+            #expect(visible == text.dropFirst(call.count))
+            let arguments = llamaJSONValue(calls.first?.argumentsJSON ?? "")?.objectValue
+            #expect(arguments == ["text": "a</param></function>\nb"])
+        }
+
+        @Test(arguments: [LlamaToolCallFormat.hermesJSON, .qwenXML, .gemma])
+        func otherFormatsStopAtFirstTerminator(format: LlamaToolCallFormat) {
+            let terminator = format.callTerminator
+            #expect(generatedText(from: ["<![CDATA[", terminator, "more"], format: format) == "<![CDATA[" + terminator)
+        }
+
+        @Test func functionXMLUnclosedCDATAIsNotACall() {
+            let text = "<function name=\"write\"><param name=\"text\"><![CDATA[a</param></function>"
+            #expect(!LlamaToolCallFormat.functionXML.endsCall(in: text))
+            let (visible, calls) = LlamaToolCallFormat.functionXML.parseToolCalls(in: text)
+            #expect(visible == text)
+            #expect(calls.isEmpty)
+        }
+
+        @Test(arguments: [
+            ("<![CDATA[a&]]]]><![CDATA[>b]]>", "a&]]>b"),
+            ("\n<![CDATA[a]]>\n<![CDATA[b]]>\n", "ab"),
+            ("a <![CDATA[<b>]]> c", "a <b> c"),
+            ("<![CDATA[]]>", ""),
+            (" a ", " a "),
+        ])
+        func functionXMLJoinsCDATASections(markup: String, value: String) {
+            let text = "<function name=\"write\"><param name=\"text\">\(markup)</param></function>"
+            let (_, calls) = LlamaToolCallFormat.functionXML.parseToolCalls(in: text)
+            #expect(llamaJSONValue(calls.first?.argumentsJSON ?? "")?.objectValue == ["text": .string(value)])
+        }
+
+        @Test(arguments: [
+            "a&]]>b", "a]]>b", "]]>&]]>", "&]]", "<![CDATA[a]]>", "<", "a\n</param></function>", "\n a & b \n",
+        ])
+        func functionXMLReplayedStringsRoundTrip(value: String) throws {
+            let json = try #require(llamaJSONString(.object(["text": .string(value)])))
+            let call = LlamaParsedToolCall(name: "write", argumentsJSON: json)
+            let replayed = LlamaToolCallFormat.functionXML.assistantText(for: [call], precededByContent: false)
+            let (visible, calls) = LlamaToolCallFormat.functionXML.parseToolCalls(in: replayed)
+            #expect(visible.isEmpty)
+            #expect(llamaJSONValue(calls.first?.argumentsJSON ?? "")?.objectValue == ["text": .string(value)])
+        }
+
+        @Test func functionXMLMarkersNeedATagBoundary() {
+            let format = LlamaToolCallFormat.functionXML
+            let prose = "Use <functional> code.</function> Then "
+            #expect(format.streamingVisibleText(in: prose, withholdToolCalls: true) == prose)
+            #expect(!format.endsCall(in: "Use <functional> code.</function>"))
+
+            let call = "<function\nname=\"f\"><param\nname=\"a\">1</param></function>"
+            #expect(format.streamingVisibleText(in: prose + call, withholdToolCalls: true) == prose)
+            let (visible, calls) = format.parseToolCalls(in: prose + call)
+            #expect(visible == prose)
+            #expect(calls == [LlamaParsedToolCall(name: "f", argumentsJSON: "{\"a\":\"1\"}")])
+
+            let parameters = "<function name=\"f\"><params name=\"a\">1</param></function>"
+            #expect(format.parseToolCalls(in: parameters).calls.isEmpty)
+        }
+
+        @Test func functionXMLHoldsStartMarkerUntilItsBoundary() {
+            let format = LlamaToolCallFormat.functionXML
+            #expect(format.streamingVisibleText(in: "Use <function", withholdToolCalls: true) == "Use ")
+            #expect(format.streamingVisibleText(in: "Use <function ", withholdToolCalls: true) == "Use ")
+            #expect(format.streamingVisibleText(in: "Use <functions", withholdToolCalls: true) == "Use <functions")
+        }
+
+        @Test(arguments: [
+            "Use <function",
+            "The <function name> tag is new.",
+            "Checking.<function name=\"f\"><param name=\"a\"><![CDATA[1</param></function>",
+            "Checking.<function id=\"f\"></function>",
+        ])
+        func functionXMLReleasesTextWithoutACallAtEndOfRound(text: String) {
+            let format = LlamaToolCallFormat.functionXML
+            let (visible, calls) = format.parseToolCalls(in: text)
+            #expect(calls.isEmpty)
+            #expect(visible == text)
+            let streamed = format.streamingVisibleText(in: text, withholdToolCalls: true, holdPartialMarkers: false)
+            #expect(streamed == text)
+        }
+
+        @Test(arguments: [
+            "surname=\"x\" name=\"f\"",
+            "title=\"a name='x'\" name=\"f\"",
+            "name='f'",
+            "name = \"f\" id=\"1\"",
+        ])
+        func functionXMLReadsExactNameAttribute(attributes: String) {
+            let text = "<function \(attributes)><param \(attributes)>1</param></function>"
+            let (visible, calls) = LlamaToolCallFormat.functionXML.parseToolCalls(in: text)
+            #expect(visible.isEmpty)
+            #expect(calls == [LlamaParsedToolCall(name: "f", argumentsJSON: "{\"f\":\"1\"}")])
+        }
+
+        @Test(arguments: ["surname=\"x\"", "name=f", "name=\"f'", "name"])
+        func functionXMLRejectsMissingNameAttribute(attributes: String) {
+            let text = "<function \(attributes)></function>"
+            #expect(LlamaToolCallFormat.functionXML.parseToolCalls(in: text).calls.isEmpty)
+        }
+
+        @Test func detectsQwenXMLWhenBothMarkersAppear() {
+            let template = "Don't write <function name=\"f\">. {{- '<function=' + tool_call.name + '>' }}"
+            #expect(LlamaToolCallFormat.detect(template: template) == .qwenXML)
+        }
+
         @Test func detectsQwenXMLFromFunctionMarker() {
             let template = "{{- '<tool_call>\\n<function=' + tool_call.name + '>\\n' }}"
             #expect(LlamaToolCallFormat.detect(template: template) == .qwenXML)
@@ -606,7 +763,7 @@ import Testing
         }
 
         @Test(
-            arguments: [LlamaToolCallFormat.hermesJSON, .qwenXML, .gemma],
+            arguments: [LlamaToolCallFormat.hermesJSON, .qwenXML, .gemma, .functionXML],
             [" ", "\n", "\n\n", "\t"]
         )
         func preservesWhitespaceBetweenToolRounds(format: LlamaToolCallFormat, separator: String) {

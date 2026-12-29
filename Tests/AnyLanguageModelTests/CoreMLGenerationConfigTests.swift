@@ -84,6 +84,20 @@ import Testing
             #expect(!samples(GenerationOptions(sampling: .greedy, temperature: 0.7)))
         }
 
+        @Test("A structured response samples, unless the temperature is 0 or the sampling mode is greedy")
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, watchOS 11.0, *)
+        func structuredResponseSamplesWithoutATemperature() {
+            func samples(_ options: GenerationOptions) -> Bool {
+                CoreMLLanguageModel.toStructuredGenerationConfig(options).doSample
+            }
+            #expect(samples(GenerationOptions()))
+            #expect(samples(GenerationOptions(temperature: 0.7)))
+            #expect(!samples(GenerationOptions(temperature: 0)))
+            #expect(!samples(GenerationOptions(sampling: .greedy, temperature: 0.7)))
+            // As in a text response, a random sampling mode still samples.
+            #expect(samples(GenerationOptions(sampling: .random(top: 5), temperature: 0)))
+        }
+
         #if !((os(macOS) || targetEnvironment(macCatalyst)) && arch(x86_64))
             /// Many likely tokens make a Float16 sum of probabilities stop far below 1,
             /// and swift-transformers samples token 0 when its random number is above the sum.

@@ -119,7 +119,9 @@ struct StructuredGenerationTokenCacheTests {
         ClassificationCase(text: "“"),
         ClassificationCase(text: "’"),
         ClassificationCase(text: "\\"),
-        ClassificationCase(text: "\\n"),
+        ClassificationCase(text: "\\n", string: true),
+        ClassificationCase(text: " \\\"a", string: true),
+        ClassificationCase(text: "\\u"),
         ClassificationCase(text: "】"),
         ClassificationCase(text: "hello", string: true),
         ClassificationCase(text: "é", string: true),
@@ -174,7 +176,7 @@ struct StructuredGenerationTokenCacheTests {
     func unsampledStringDifferenceIsIndependent(reverse: Bool) async throws {
         for valid in (reverse ? [true, false] : [false, true]) {
             var texts = baseTexts
-            texts[20] = valid ? "word" : "\\"
+            texts[20] = valid ? "word" : "\n"
             var backend = VocabularyBackend(texts: texts, specialTokens: [63])
             backend.queue = [6, 0]
             let cache = StructuredGenerationTokenCache()
