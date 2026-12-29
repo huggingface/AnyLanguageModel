@@ -138,15 +138,16 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
             """
     }
 
+    /// Returns the expression that the attribute passes for `description`, as written,
+    /// or `nil` if there's none or it's a `nil` literal.
     private static func extractDescription(from node: AttributeSyntax) -> String? {
         guard let arguments = node.arguments?.as(LabeledExprListSyntax.self),
-            let firstArg = arguments.first,
-            firstArg.label?.text == "description",
-            let stringLiteral = firstArg.expression.as(StringLiteralExprSyntax.self)
+            let argument = arguments.first(where: { $0.label?.text == "description" }),
+            !argument.expression.is(NilLiteralExprSyntax.self)
         else {
             return nil
         }
-        return stringLiteral.segments.description.trimmingCharacters(in: .init(charactersIn: "\""))
+        return argument.expression.trimmedDescription
     }
 
     private static func extractGuidedProperties(from structDecl: StructDeclSyntax) -> [PropertyInfo] {
@@ -158,7 +159,7 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
                 let identifier = binding.pattern.as(IdentifierPatternSyntax.self)
             {
                 let propertyName = identifier.identifier.text
-                let propertyType = binding.typeAnnotation?.type.description ?? "String"
+                let propertyType = binding.typeAnnotation?.type.trimmedDescription ?? "String"
                 let guideInfo = extractGuideInfo(from: varDecl.attributes)
 
                 properties.append(
@@ -174,153 +175,27 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
         return properties
     }
 
+    /// Collects the arguments of a property's `@Guide` attributes as written.
+    ///
+    /// As in Foundation Models, the macro doesn't interpret them:
+    /// it can't resolve a type alias or a constant,
+    /// so the compiler checks the guides against the property's type,
+    /// and the schema gives them their meaning.
     private static func extractGuideInfo(from attributes: AttributeListSyntax) -> GuideInfo {
+        var description: String?
+        var guides: [String] = []
+
         for attribute in attributes {
-            if let attr = attribute.as(AttributeSyntax.self),
-                attr.attributeName.description == "Guide"
-            {
-                if let arguments = attr.arguments?.as(LabeledExprListSyntax.self) {
-                    var description: String?
-                    var constraints = Constraints()
+            guard let attribute = attribute.as(AttributeSyntax.self),
+                attribute.attributeName.as(IdentifierTypeSyntax.self)?.name.text == "Guide",
+                let arguments = attribute.arguments?.as(LabeledExprListSyntax.self)
+            else { continue }
 
-                    for arg in arguments {
-                        if arg.label?.text == "description",
-                            let stringLiteral = arg.expression.as(StringLiteralExprSyntax.self)
-                        {
-                            description = stringLiteral.segments.description.trimmingCharacters(
-                                in: .init(charactersIn: "\"")
-                            )
-                            continue
-                        }
-
-                        if description == nil,
-                            arg.label == nil,
-                            let stringLiteral = arg.expression.as(StringLiteralExprSyntax.self)
-                        {
-                            description = stringLiteral.segments.description.trimmingCharacters(
-                                in: .init(charactersIn: "\"")
-                            )
-                            continue
-                        }
-
-                        let guideExpression = arg.expression
-                        if let parsedPattern = parsePatternFromExpression(guideExpression) {
-                            constraints.pattern = parsedPattern
-                            continue
-                        }
-
-                        if isStringChoiceGuide(guideExpression) {
-                            constraints.stringGuides.append(guideExpression.trimmedDescription)
-                            continue
-                        }
-
-                        if let functionCall = guideExpression.as(FunctionCallExprSyntax.self) {
-                            applyConstraints(from: functionCall, into: &constraints)
-                        } else if let memberAccess = guideExpression.as(MemberAccessExprSyntax.self),
-                            let functionCall = memberAccess.base?.as(FunctionCallExprSyntax.self)
-                        {
-                            applyConstraints(from: functionCall, into: &constraints)
-                        }
-                    }
-
-                    return GuideInfo(description: description, constraints: constraints)
-                }
-            }
-        }
-        return GuideInfo(description: nil, constraints: Constraints())
-    }
-
-    private static func applyConstraints(from call: FunctionCallExprSyntax, into constraints: inout Constraints) {
-        let functionName: String?
-        if let memberAccess = call.calledExpression.as(MemberAccessExprSyntax.self) {
-            functionName = memberAccess.declName.baseName.text
-        } else if let identifier = call.calledExpression.as(DeclReferenceExprSyntax.self) {
-            functionName = identifier.baseName.text
-        } else {
-            functionName = nil
+            description = extractDescription(from: attribute) ?? description
+            guides += arguments.filter { $0.label == nil }.map(\.expression.trimmedDescription)
         }
 
-        guard let functionName, let firstArgument = call.arguments.first else { return }
-
-        switch functionName {
-        case "count":
-            if let intLiteral = firstArgument.expression.as(IntegerLiteralExprSyntax.self),
-                let value = Int(intLiteral.literal.text)
-            {
-                constraints.minimumCount = value
-                constraints.maximumCount = value
-            } else if let rangeExpression = firstArgument.expression.as(SequenceExprSyntax.self) {
-                let (minimum, maximum) = parseClosedRangeInt(rangeExpression)
-                constraints.minimumCount = minimum
-                constraints.maximumCount = maximum
-            }
-        case "minimumCount":
-            if let intLiteral = firstArgument.expression.as(IntegerLiteralExprSyntax.self),
-                let value = Int(intLiteral.literal.text)
-            {
-                constraints.minimumCount = value
-            }
-        case "maximumCount":
-            if let intLiteral = firstArgument.expression.as(IntegerLiteralExprSyntax.self),
-                let value = Int(intLiteral.literal.text)
-            {
-                constraints.maximumCount = value
-            }
-        // As in a schema built from the guides directly,
-        // a later bound replaces an earlier one of the other kind that it contradicts,
-        // so the generated guides never make a range out of order.
-        case "minimum":
-            guard let minimum = parseNumericLiteral(firstArgument.expression) else { return }
-            constraints.minimum = minimum
-            if let maximum = constraints.maximum, maximum < minimum {
-                constraints.maximum = nil
-            }
-        case "maximum":
-            guard let maximum = parseNumericLiteral(firstArgument.expression) else { return }
-            constraints.maximum = maximum
-            if let minimum = constraints.minimum, minimum > maximum {
-                constraints.minimum = nil
-            }
-        case "range":
-            if let rangeExpression = firstArgument.expression.as(SequenceExprSyntax.self) {
-                let (minimum, maximum) = parseClosedRangeDouble(rangeExpression)
-                constraints.minimum = minimum
-                constraints.maximum = maximum
-            }
-        default:
-            break
-        }
-    }
-
-    /// Whether `expression` is a `.constant(_:)` or `.anyOf(_:)` string guide,
-    /// which is passed through to the generated schema as written.
-    private static func isStringChoiceGuide(_ expression: ExprSyntax) -> Bool {
-        guard let functionCall = expression.as(FunctionCallExprSyntax.self),
-            let memberAccess = functionCall.calledExpression.as(MemberAccessExprSyntax.self)
-        else { return false }
-        let name = memberAccess.declName.baseName.text
-        return name == "constant" || name == "anyOf"
-    }
-
-    private static func parsePatternFromExpression(_ expression: ExprSyntax) -> String? {
-        if let functionCall = expression.as(FunctionCallExprSyntax.self) {
-            let functionName: String?
-            if let memberAccess = functionCall.calledExpression.as(MemberAccessExprSyntax.self) {
-                functionName = memberAccess.declName.baseName.text
-            } else if let identifier = functionCall.calledExpression.as(DeclReferenceExprSyntax.self) {
-                functionName = identifier.baseName.text
-            } else {
-                functionName = nil
-            }
-
-            if functionName == "pattern",
-                let firstArg = functionCall.arguments.first,
-                let stringLiteral = firstArg.expression.as(StringLiteralExprSyntax.self)
-            {
-                return stringLiteral.segments.description.trimmingCharacters(in: .init(charactersIn: "\""))
-            }
-        }
-        return nil
+        return GuideInfo(description: description, guides: guides)
     }
 
     private static func topLevelColonIndex(in text: String) -> String.Index? {
@@ -352,123 +227,6 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
         }
 
         return nil
-    }
-
-    private static func escapeDescriptionString(_ description: String?) -> String {
-        guard let description else { return "nil" }
-        return makeSwiftStringLiteralExpression(description)
-    }
-
-    /// Escapes text so it can be embedded safely inside generated Swift source as a string literal.
-    ///
-    /// Multi-line strings need newlines converted to `\n` escape sequences, and special characters
-    /// (backslashes and quotes) must be escaped.
-    private static func makeSwiftStringLiteralExpression(_ value: String) -> String {
-        let escaped =
-            value
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "\\n")
-        return "\"\(escaped)\""
-    }
-
-    private static func buildGuidesArray(for property: PropertyInfo) -> String {
-        let baseType = property.type.replacingOccurrences(of: "?", with: "")
-        var guides: [String] = []
-
-        if baseType.hasPrefix("[") && baseType.hasSuffix("]") && !isDictionaryType(baseType) {
-            let minCount = property.guide.constraints.minimumCount
-            let maxCount = property.guide.constraints.maximumCount
-
-            if let min = minCount, let max = maxCount {
-                if min == max {
-                    guides.append(".count(\(min))")
-                } else {
-                    guides.append(".count(\(min)...\(max))")
-                }
-            } else {
-                if let min = minCount {
-                    guides.append(".minimumCount(\(min))")
-                }
-                if let max = maxCount {
-                    guides.append(".maximumCount(\(max))")
-                }
-            }
-
-            return guides.isEmpty ? "[]" : "[\(guides.joined(separator: ", "))]"
-        }
-
-        if baseType == "Int" || baseType == "Double" || baseType == "Float" {
-            let minValue = property.guide.constraints.minimum
-            let maxValue = property.guide.constraints.maximum
-
-            if let min = minValue, let max = maxValue {
-                if let minExpr = numericLiteralExpression(for: baseType, value: min),
-                    let maxExpr = numericLiteralExpression(for: baseType, value: max)
-                {
-                    guides.append(".range(\(minExpr)...\(maxExpr))")
-                }
-            } else {
-                if let min = minValue, let minExpr = numericLiteralExpression(for: baseType, value: min) {
-                    guides.append(".minimum(\(minExpr))")
-                }
-                if let max = maxValue, let maxExpr = numericLiteralExpression(for: baseType, value: max) {
-                    guides.append(".maximum(\(maxExpr))")
-                }
-            }
-
-            return guides.isEmpty ? "[]" : "[\(guides.joined(separator: ", "))]"
-        }
-
-        if baseType == "String", !property.guide.constraints.stringGuides.isEmpty {
-            return "[\(property.guide.constraints.stringGuides.joined(separator: ", "))]"
-        }
-
-        return "[]"
-    }
-
-    private static func numericLiteralExpression(for baseType: String, value: Double) -> String? {
-        switch baseType {
-        case "Int":
-            guard value.rounded() == value else { return nil }
-            return String(Int(value))
-        case "Float":
-            return String(Float(value))
-        default:
-            return String(value)
-        }
-    }
-
-    private static func parseNumericLiteral(_ expression: ExprSyntax) -> Double? {
-        if let intLiteral = expression.as(IntegerLiteralExprSyntax.self) {
-            return Double(intLiteral.literal.text)
-        } else if let floatLiteral = expression.as(FloatLiteralExprSyntax.self) {
-            return Double(floatLiteral.literal.text)
-        } else if let prefixExpression = expression.as(PrefixOperatorExprSyntax.self),
-            prefixExpression.operator.text == "-"
-        {
-            if let value = parseNumericLiteral(prefixExpression.expression) {
-                return -value
-            }
-        }
-        return nil
-    }
-
-    private static func parseClosedRangeInt(_ expression: SequenceExprSyntax) -> (Int?, Int?) {
-        let elements = Array(expression.elements)
-        guard elements.count == 3,
-            let lowerBound = elements[0].as(IntegerLiteralExprSyntax.self),
-            let upperBound = elements[2].as(IntegerLiteralExprSyntax.self)
-        else { return (nil, nil) }
-        return (Int(lowerBound.literal.text), Int(upperBound.literal.text))
-    }
-
-    private static func parseClosedRangeDouble(_ expression: SequenceExprSyntax) -> (Double?, Double?) {
-        let elements = Array(expression.elements)
-        guard elements.count == 3 else { return (nil, nil) }
-        let minimum = parseNumericLiteral(elements[0])
-        let maximum = parseNumericLiteral(elements[2])
-        return (minimum, maximum)
     }
 
     private static func extractDictionaryTypes(_ type: String) -> (key: String, value: String)? {
@@ -768,17 +526,14 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
         explicitNil: Bool
     ) -> DeclSyntax {
         let propertySchemas = properties.map { prop in
-            let escapedDescription = escapeDescriptionString(prop.guide.description)
-            let guidesArray = buildGuidesArray(for: prop)
-
-            return """
-                GenerationSchema.Property(
-                                name: "\(prop.name)",
-                                description: \(escapedDescription),
-                                type: \(prop.type).self,
-                                guides: \(guidesArray)
-                            )
-                """
+            """
+            GenerationSchema.Property(
+                            name: "\(prop.name)",
+                            description: \(prop.guide.description ?? "nil"),
+                            type: \(prop.type).self,
+                            guides: [\(prop.guide.guides.joined(separator: ", "))]
+                        )
+            """
         }.joined(separator: ",\n            ")
 
         return DeclSyntax(
@@ -786,7 +541,7 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
                 nonisolated public static var generationSchema: GenerationSchema {
                     return GenerationSchema(
                         type: Self.self,
-                        description: \(description.map { "\"\($0)\"" } ?? "\"Generated \(structName)\""),\(explicitNil ? "\n            representNilExplicitlyInGeneratedContent: true," : "")
+                        description: \(description ?? "\"Generated \(structName)\""),\(explicitNil ? "\n            representNilExplicitlyInGeneratedContent: true," : "")
                         properties: [\(properties.isEmpty ? "" : "\n            \(propertySchemas)\n        ")]
                     )
                 }
@@ -887,9 +642,7 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
                     if let parameterClause = element.parameterClause {
                         for parameter in parameterClause.parameters {
                             let label = parameter.firstName?.text
-                            let type = parameter.type.description.trimmingCharacters(
-                                in: .whitespacesAndNewlines
-                            )
+                            let type = parameter.type.trimmedDescription
                             associatedValues.append((label: label, type: type))
                         }
                     }
@@ -1057,7 +810,7 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
                     nonisolated public static var generationSchema: GenerationSchema {
                         return GenerationSchema(
                             type: Self.self,
-                            description: \(description.map { "\"\($0)\"" } ?? "\"Generated \(enumName)\""),
+                            description: \(description ?? "\"Generated \(enumName)\""),
                             cases: [
                                 \(caseSchemas)
                             ]
@@ -1073,7 +826,7 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
                     nonisolated public static var generationSchema: GenerationSchema {
                         return GenerationSchema(
                             type: Self.self,
-                            description: \(description.map { "\"\($0)\"" } ?? "\"Generated \(enumName)\""),
+                            description: \(description ?? "\"Generated \(enumName)\""),
                             anyOf: [\(caseNames)]
                         )
                     }
@@ -1130,18 +883,10 @@ private struct EnumCaseInfo {
     }
 }
 
+/// The arguments of a property's `@Guide` attributes, as source text.
 private struct GuideInfo {
     let description: String?
-    let constraints: Constraints
-}
-
-private struct Constraints {
-    var minimumCount: Int?
-    var maximumCount: Int?
-    var minimum: Double?
-    var maximum: Double?
-    var pattern: String?
-    var stringGuides: [String] = []
+    let guides: [String]
 }
 
 private struct PropertyInfo {
