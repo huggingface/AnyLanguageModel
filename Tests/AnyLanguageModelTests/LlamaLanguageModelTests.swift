@@ -58,6 +58,24 @@ import Testing
             }
         }
 
+        /// Some chat templates, like the one of Gemma 3, drop a system message after the prompt.
+        @Test func schemaIsInThePrompt() async throws {
+            let schema = SimpleInt.generationSchema
+            func promptTokenCount(includeSchemaInPrompt: Bool) async throws -> Int {
+                try await LanguageModelSession(model: model, instructions: "Be brief.").respond(
+                    to: "Count the days of a week.",
+                    schema: schema,
+                    includeSchemaInPrompt: includeSchemaInPrompt,
+                    options: GenerationOptions(sampling: .greedy)
+                ).usage.input.totalTokenCount
+            }
+            let difference =
+                try await promptTokenCount(includeSchemaInPrompt: true)
+                - promptTokenCount(includeSchemaInPrompt: false)
+            // A token of the schema has fewer than 10 characters on average.
+            #expect(difference > schema.schemaPrompt().count / 10)
+        }
+
         /// A cancelled request throws, and no response goes into the transcript.
         @Test func cancellationBeforeGenerationThrows() async throws {
             let session = LanguageModelSession(model: model)
