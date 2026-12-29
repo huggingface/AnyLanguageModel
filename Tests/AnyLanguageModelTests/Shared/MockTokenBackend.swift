@@ -25,6 +25,7 @@ struct MockTokenBackend: TokenBackend {
     var tokenToText: [Int: String]
     var textToTokens: [String: [Int]]
     var specialTokens: Set<Int>
+    var byteTokens: Set<Int> = []
     var endTokens: Set<Int>
     var eosToken: Int
     var vocabSize: Int
@@ -80,6 +81,8 @@ struct MockTokenBackend: TokenBackend {
         capture.specialTokenCalls += 1
         return specialTokens.contains(token)
     }
+
+    func isByteToken(_ token: Int) -> Bool { byteTokens.contains(token) }
 
     mutating func decode(_ token: Int) async throws {
         capture.record(token: token)

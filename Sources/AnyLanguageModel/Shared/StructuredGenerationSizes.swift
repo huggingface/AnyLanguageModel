@@ -43,7 +43,7 @@ struct StructuredGenerationSizes {
 
     /// The tokens that the property `key` typically takes, with the comma before it.
     func size(ofKey key: String, _ node: GenerationSchema.Node) throws -> Int {
-        try tokenCount(",\"\(key)\":") + size(of: node)
+        try tokenCount(",\(GenerationSchema.jsonString(key)):") + size(of: node)
     }
 
     /// The size of `node`, or `nil` when no finite value of it is known.
@@ -54,7 +54,7 @@ struct StructuredGenerationSizes {
             for key in object.required {
                 guard let property = object.properties[key] else { continue }
                 guard let propertySize = try knownSize(of: property) else { return nil }
-                size += try tokenCount(",\"\(key)\":") + propertySize
+                size += try tokenCount(",\(GenerationSchema.jsonString(key)):") + propertySize
             }
             return min(size, Self.largest)
         case .array(let array):

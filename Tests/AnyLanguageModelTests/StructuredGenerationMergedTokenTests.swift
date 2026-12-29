@@ -68,10 +68,12 @@ struct StructuredGenerationMergedTokenTests {
             ("\" ]", nil, "\"]"),
             (".\"", ".", "\""),
             (".\",\"", ".", "\",\""),
+            ("\\\"\"", "\\\"", "\""),
+            ("\\\\\",", "\\\\", "\","),
         ] as [(String, String?, String)]
     )
     func stringEndsKeepTheContentBeforeTheQuotationMark(text: String, content: String?, structure: String) throws {
-        let texts = Self.bare + [text]
+        let texts = Self.bare + ["\\\"", "\\\\", text]
         let backend = backend(texts)
         let end = try #require(StructuredGenerationTokenSets(backend: backend).stringEnds[texts.count - 1])
         #expect(end.content.map { texts[$0] } == content)
@@ -104,6 +106,48 @@ struct StructuredGenerationMergedTokenTests {
         let ends = StructuredGenerationTokenSets(backend: backend).stringEnds
         #expect(ends[13]?.content == 12)
         #expect(ends[14]?.content == 9)
+    }
+
+    /// Gemma and Llama 2 have a token for each byte before the normal tokens of the same characters.
+    @Test func contentTokenIsNotAByteToken() async throws {
+        let texts = [".", "\"", ",", "}", "]", ":", "a", ".", ".\""]
+        var vocabulary = backend(texts)
+        vocabulary.byteTokens = [0]
+        vocabulary.textToTokens = [".": [7]]
+        vocabulary.samplingQueue = [6, 8]
+        #expect(StructuredGenerationTokenSets(backend: vocabulary).stringEnds[8]?.content == 7)
+
+        var generator = try ConstrainedJSONGenerator(
+            backend: vocabulary,
+            schema: GenerationSchema(root: string, defs: [:])
+        )
+        #expect(try await generator.generate() == "\"a.\"")
+        #expect(vocabulary.capture.tokens == [1, 6, 7, 1])
+    }
+
+    /// The model spells `é` with two byte tokens in a choice, and it can still sample a byte token in a free string.
+    @Test func byteTokensStillWriteText() async throws {
+        let texts = ["\"", ",", "}", "]", ":", "\u{FFFD}", "\u{FFFD}", "~"]
+        var vocabulary = backend(texts)
+        vocabulary.byteTokens = [5, 6, 7]
+        vocabulary.textToTokens = ["é": [5, 6]]
+        let choice = GenerationSchema.Node.string(.init(description: nil, pattern: nil, enumChoices: ["é"]))
+        var generator = try ConstrainedJSONGenerator(
+            backend: vocabulary,
+            schema: GenerationSchema(root: choice, defs: [:])
+        )
+        #expect(try await generator.generate() == "\"é\"")
+
+        vocabulary.samplingQueue = [7, 0]
+        generator = try ConstrainedJSONGenerator(backend: vocabulary, schema: GenerationSchema(root: string, defs: [:]))
+        #expect(try await generator.generate() == "\"~\"")
+    }
+
+    @Test(arguments: [
+        ("<0x2E>", true), ("<0xff>", true), ("<0x+1>", false), ("<0xZZ>", false), ("<0x2E", false), (".", false),
+    ])
+    func bytePiecesHaveTwoHexadecimalDigits(piece: String, isByte: Bool) {
+        #expect(MockTokenBackend.isBytePiece(piece) == isByte)
     }
 
     /// Llama 2 writes each quotation mark as `▁"`, so the space of `▁",` isn't content, but the one of `▁("` is.
@@ -170,6 +214,78 @@ struct StructuredGenerationMergedTokenTests {
         #expect(run.decoded == run.output)
     }
 
+    // MARK: - Escape sequences
+
+    @Test(
+        arguments: [
+            (["a", "\\n", "\\n", "b", "\""], "a\n\nb"),
+            (["\\", "n", "\\", "t", "\\", "r", "\\", "/", "\""], "\n\t\r/"),
+            (["\\\"", "a", "\\", "\"", "\""], "\"a\""),
+            ([" \\", "\\", "\\\\", "\"}"], " \\\\"),
+            (["a", "\\\",", "b", "\\\"\""], "a\",b\""),
+        ]
+    )
+    func stringHasEscapeSequences(samples: [String], value: String) async throws {
+        let merged = ["\\", " \\", "\\n", "\\\"", "\\\\", "\\\",", "\\\"\"", "\"}", "n", "t", "r", "/"]
+        let run = try await generate(string, merged: merged, samples: samples)
+        #expect(try JSONDecoder().decode(String.self, from: Data(run.output.utf8)) == value)
+        #expect(run.decoded == run.output)
+    }
+
+    /// After a backslash, only a character that JSON can escape follows.
+    @Test(arguments: ["a", "na", " n", "\"}", ","])
+    func otherTokensDoNotFollowABackslash(text: String) async throws {
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(string, merged: ["\\", "n", "na", " n", "\"}"], samples: ["\\", text])
+        }
+    }
+
+    /// The string can use 4 of 6 tokens, so an escape sequence can't start with the last one.
+    @Test func escapeSequenceIsCompleteWhenTheStringReachesItsLimit() async throws {
+        let whole = try await generate(string, merged: ["\\", "n"], samples: ["a", "a", "\\", "n"], budget: 6)
+        #expect(whole.output == #""aa\n""#)
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(string, merged: ["\\", "n"], samples: ["a", "a", "a", "\\"], budget: 6)
+        }
+    }
+
+    /// Some decoders drop the leading space of a token that they decode alone,
+    /// so `▁n` looks like the end of an escape sequence.
+    @Test func escapeSequenceHasNoSpace() throws {
+        let pieces = Self.bare + ["\\", "n", "▁n"]
+        var backend = backend(pieces.map { $0.replacingOccurrences(of: "▁", with: "") })
+        backend.decodeTogether = { tokens in
+            let text = tokens.map { pieces[$0] }.joined().replacingOccurrences(of: "▁", with: " ")
+            return text.hasPrefix(" ") ? String(text.dropFirst()) : text
+        }
+        let ends = StructuredGenerationTokenSets(backend: backend).stringEscapeEnds
+        #expect(ends == [0, 12, 13])
+    }
+
+    @Test func randomStringsAreValidJSON() async throws {
+        let merged = ["\\", "n", " n", "\\n", "\\\"", ".\\", "\\\\\"", "\\\",", "\",", "\"]", ".\"", " "]
+        for seed in 1 ... 300 {
+            let backend = RandomBackend(texts: Self.bare + merged, budget: 100, seed: UInt64(seed))
+            var generator = try ConstrainedJSONGenerator(
+                backend: backend,
+                schema: GenerationSchema(root: array(of: string), defs: [:])
+            )
+            let output = try await generator.generate()
+            #expect(output == backend.decoded.withLock { $0 })
+            #expect(throws: Never.self) { try JSONDecoder().decode([String].self, from: Data(output.utf8)) }
+        }
+    }
+
+    @Test func patternDescribesTheValueAndNotItsJSON() async throws {
+        let pattern = GenerationSchema.Node.string(.init(description: nil, pattern: "^a\n\"b\"$", enumChoices: nil))
+        let run = try await generate(
+            pattern,
+            merged: ["\\n", "\\\""],
+            samples: ["a", "\\n", "\\\"", "b", "\\\"", "\""]
+        )
+        #expect(run.output == #""a\n\"b\"""#)
+    }
+
     // MARK: - Arrays
 
     @Test func endOfAnItemShowsWhetherTheArrayContinues() async throws {
@@ -219,12 +335,80 @@ struct StructuredGenerationMergedTokenTests {
         #expect(run.decoded == run.output)
     }
 
+    // MARK: - Objects
+
+    private func objectWithOptional(_ value: GenerationSchema.Node) -> GenerationSchema.Node {
+        .object(.init(description: nil, properties: ["a": value, "b": value], required: ["a"]))
+    }
+
+    /// Nothing is sampled between the end of the value and the end of the object or the next key.
+    @Test func endOfAValueShowsWhetherTheObjectContinues() async throws {
+        let key = ["\"", "a", "\"", ":"]
+        let closed = try await generate(objectWithOptional(string), merged: ["\"}"], samples: key + ["a", "\"}"])
+        #expect(closed.output == "{\"a\":\"a\"}")
+        #expect(closed.decoded == closed.output)
+
+        let number = try await generate(objectWithOptional(integer), merged: ["}\n"], samples: key + ["1", "}\n"])
+        #expect(number.output == "{\"a\":1}")
+
+        // After `",` the brace isn't offered.
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(objectWithOptional(string), merged: ["\","], samples: key + ["a", "\",", "}"])
+        }
+    }
+
+    @Test(arguments: ["}", "}\n", "}}", "},", "\n}"])
+    func objectEndsOnAMergedToken(end: String) async throws {
+        let run = try await generate(
+            objectWithOptional(string),
+            merged: ["}\n", "}}", "},", "\n}"],
+            samples: ["\"", "a", "\"", ":", "a", "\"", end]
+        )
+        #expect(run.output == "{\"a\":\"a\"}")
+        #expect(run.decoded == run.output)
+
+        let empty = try await generate(
+            .object(.init(description: nil, properties: ["a": string], required: [])),
+            merged: ["}\n", "}}", "},", "\n}"],
+            samples: [end]
+        )
+        #expect(empty.output == "{}")
+    }
+
+    /// A comma is as easy to choose as a brace, also when it's joined to whitespace,
+    /// after a value whose last token shows nothing.
+    @Test(arguments: [",\n", ","])
+    func objectContinuesOnAMergedToken(comma: String) async throws {
+        let key = ["\"", "a", "\"", ":"]
+        let next = comma == ",\n" ? [comma, ",", "\"", "b", "\"", ":"] : [",", "\"", "b", "\"", ":"]
+        let run = try await generate(
+            objectWithOptional(.boolean),
+            merged: [",\n", "true", "false"],
+            samples: key + ["true"] + next + ["false"]
+        )
+        #expect(run.output == "{\"a\":true,\"b\":false}")
+        #expect(run.decoded == run.output)
+    }
+
+    /// The token that ends the object also shows whether the array around it continues.
+    @Test func endOfAnObjectShowsTheChoiceAfterIt() async throws {
+        let item = ["{", "\"", "a", "\"", ":", "a", "\""]
+        let run = try await generate(
+            array(of: objectWithOptional(string)),
+            merged: ["},", "}]"],
+            samples: item + ["},"] + item.dropFirst() + ["}]"]
+        )
+        #expect(run.output == "[{\"a\":\"a\"},{\"a\":\"a\"}]")
+        #expect(run.decoded == run.output)
+    }
+
     // MARK: - Random samples
 
     @Test func modelSeesTheTextThatIsReturned() async throws {
         let merged = [
             "\",", "\"}", "\"]", "\"},", "\"}]", "\",\"", ".\"", ".\",", ".\"}", "a\"]", " ", " a", " .\"",
             ",\"", "],", "]}", "},", "\n", "[\"", "{\"", "[]", "-", "0", "-1", "tru", "e", "fals", "null",
+            "\\", "n", "\\n", "\\\"", ".\\", "\\\\\"",
         ]
         let schema = array(
             of: .object(
@@ -251,12 +435,64 @@ struct StructuredGenerationMergedTokenTests {
                 let output = try await generator.generate()
                 #expect(output == backend.decoded.withLock { $0 })
                 #expect(generator.generatedTokenCount <= 400)
-            } catch ConstrainedGenerationError.numberOutOfRange {
-                // Random digits and signs don't always make a number.
             } catch ConstrainedGenerationError.tokenBudgetExceeded {
                 // Random samples can start more than the limit has room for.
             }
         }
+    }
+
+    /// Vocabularies have tokens of several digits, and of a sign and digits.
+    @Test func numbersAreValidAndInRange() async throws {
+        let merged = [
+            "0", "3", "4", "5", "6", "7", "8", "9", "-", "-1", "00", "007", "12", "999", ".5", "1.", "0.0", "-.", " ",
+            ",\"",
+        ]
+        let integers: [Bounds<Int>] = [
+            .unbounded, .from(5), .through(-3), .closed(0 ... 10), .closed(-12 ... 7), .closed(50 ... 1200),
+            .closed(.max - 1 ... .max), .closed(.min ... .min + 1),
+        ]
+        let decimals: [Bounds<Double>] = [
+            .unbounded, .from(0.1), .through(-0.5), .closed(0 ... 1), .closed(-0.25 ... 0.5), .closed(99.5 ... 1000),
+            .closed(0.3 ... 0.3),
+        ]
+        func random(_ node: GenerationSchema.NumberNode, seed: UInt64) async throws -> String {
+            var generator = try ConstrainedJSONGenerator(
+                backend: RandomBackend(texts: Self.bare + merged, budget: 100, seed: seed),
+                schema: GenerationSchema(root: array(of: .number(node), minItems: 1, maxItems: 1), defs: [:])
+            )
+            return try await generator.generate()
+        }
+        for seed in 1 ... 200 {
+            for bounds in integers {
+                let json = try await random(.integer(description: nil, bounds: bounds), seed: UInt64(seed))
+                let value = try #require(JSONDecoder().decode([Int].self, from: Data(json.utf8)).first)
+                #expect(bounds.contains(value), "\(json) is not in \(bounds)")
+            }
+            for bounds in decimals {
+                let json = try await random(.floatingPoint(description: nil, bounds: bounds), seed: UInt64(seed))
+                let value = try #require(JSONDecoder().decode([Double].self, from: Data(json.utf8)).first)
+                #expect(bounds.contains(value), "\(json) is not in \(bounds)")
+            }
+        }
+    }
+
+    /// The model can end the number after any of its digits.
+    @Test(arguments: ["-0.0", "-0"], [Bounds<Double>.unbounded, .closed(-1 ... 1)])
+    func negativeZeroCanEnd(text: String, bounds: Bounds<Double>) async throws {
+        let run = try await generate(
+            array(of: .number(.floatingPoint(description: nil, bounds: bounds)), minItems: 1, maxItems: 1),
+            merged: ["-", "0", "5"],
+            samples: text.map(String.init) + ["]"]
+        )
+        #expect(run.output == "[\(text)]")
+
+        let integers = try await generate(
+            array(of: integer, minItems: 1, maxItems: 1),
+            merged: ["-", "0"],
+            samples: ["-", "0", "]"]
+        )
+        #expect(integers.output == "[-0]")
+        #expect(try [Int](GeneratedContent(json: integers.output)) == [0])
     }
 
     /// Samples any allowed token, and encodes text with the longest token at each position.

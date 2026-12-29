@@ -437,7 +437,7 @@ final class SessionHistoryBinding: @unchecked Sendable {
         var result = durable
         for item in items where !knownKeys.contains(item.key) {
             // Providers reject a request with an entry between a tool call and its output.
-            if case .toolOutput(let round?, _) = item.key,
+            if case .toolOutput(let round?, _, _) = item.key,
                 let index = keyedTranscriptEntries(result).lastIndex(where: { $0.key.isInRound(round) }),
                 !keyedTranscriptEntries(result).contains(where: { $0.key == item.key })
             {

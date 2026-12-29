@@ -582,6 +582,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             hasDynamicProfile: requestContext.hasDynamicProfile
                         )
                         let params = try OpenResponsesAPI.createRequestBody(
+                            baseURL: baseURL,
                             model: model,
                             messages: messages,
                             tools: tools,
@@ -789,6 +790,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                 hasDynamicProfile: requestContext.hasDynamicProfile
             )
             let params = try OpenResponsesAPI.createRequestBody(
+                baseURL: baseURL,
                 model: model,
                 messages: messages,
                 tools: tools,
@@ -906,6 +908,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
 
 private enum OpenResponsesAPI {
     static func createRequestBody<Content: Generable>(
+        baseURL: URL,
         model: String,
         messages: [OpenResponsesMessage],
         tools: [OpenResponsesTool]?,
@@ -932,7 +935,11 @@ private enum OpenResponsesAPI {
                         switch b {
                         case .text(let t): return .object(["type": .string("input_text"), "text": .string(t)])
                         case .imageURL(let url):
-                            let url = try LocalImageFile.sendableURL(for: url, provider: "Open Responses")
+                            let url = try LocalImageFile.sendableURL(
+                                for: url,
+                                provider: "Open Responses",
+                                baseURL: baseURL
+                            )
                             return .object(["type": .string("input_image"), "image_url": .string(url)])
                         }
                     }
