@@ -487,12 +487,13 @@
             return tokens
         }
 
-        private func toStructuredGenerationConfig(_ options: GenerationOptions) -> GenerationConfig {
+        static func toStructuredGenerationConfig(_ options: GenerationOptions) -> GenerationConfig {
             var config = GenerationConfig(maxNewTokens: options.maximumResponseTokens ?? 512)
 
             config.doSample = true
             if let temperature = options.temperature {
                 config.temperature = Float(temperature)
+                config.doSample = temperature > 0
             } else {
                 config.temperature = 0.2
             }
@@ -530,7 +531,7 @@
                 includeSchemaInPrompt: includeSchemaInPrompt
             )
 
-            let requestedConfig = toStructuredGenerationConfig(options)
+            let requestedConfig = Self.toStructuredGenerationConfig(options)
             let generationConfig = try limited(requestedConfig, promptTokenCount: promptTokens.count)
 
             return try await generationSerializer.run {
