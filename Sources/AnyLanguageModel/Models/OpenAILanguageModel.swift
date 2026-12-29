@@ -2316,6 +2316,15 @@ private struct OpenAIStreamedToolCalls {
     }
 
     private mutating func resolveSlot(index: Int?, id: String?, startsNamedCall: Bool) -> Int {
+        // Calls at different indexes can share an ID, so the index decides between them,
+        // and a name at an index without a call starts one.
+        if let index {
+            if let existing = activeSlotByIndex[index] {
+                if entries[existing].call.id == id { return existing }
+            } else if startsNamedCall {
+                return createSlot(index: index)
+            }
+        }
         if let id, let existing = slotByID[id] {
             return existing
         }

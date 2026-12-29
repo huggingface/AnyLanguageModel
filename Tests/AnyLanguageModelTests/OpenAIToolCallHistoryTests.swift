@@ -959,6 +959,35 @@ import Testing
             #expect(try calls.map { try $0.arguments.value(String.self, forProperty: "city") } == ["Paris", "London"])
         }
 
+        @Test func streamedToolCallsWithOneIDAtTwoIndexesStaySeparate() async throws {
+            let stream =
+                chunk(
+                    #"{"role": "assistant", "tool_calls": [{"index": 0, "id": "getWeather", "type": "function", "function": {"name": "getWeather", "arguments": "{\"unit\": \"celsius\","}}]}"#
+                )
+                + chunk(
+                    #"{"tool_calls": [{"index": 1, "id": "getWeather", "type": "function", "function": {"name": "getWeather", "arguments": "{\"unit\": \"celsius\","}}]}"#
+                )
+                + chunk(
+                    #"{"tool_calls": [{"index": 0, "id": "getWeather", "function": {"arguments": " \"city\": \"Paris\"}"}}]}"#
+                )
+                + chunk(
+                    #"{"tool_calls": [{"index": 1, "id": "getWeather", "function": {"arguments": " \"city\": \"London\"}"}}]}"#
+                )
+                + chunk("{}", finish: #""tool_calls""#) + "data: [DONE]\n\n"
+            ToolCallHistoryURLProtocol.reset(responses: [stream, textStream("Sunny in both.")])
+            let model = OpenAILanguageModel(
+                apiKey: "test",
+                model: "test",
+                transport: ToolCallHistoryURLProtocol.makeSession()
+            )
+            let session = LanguageModelSession(model: model, tools: [ReorderedWeatherTool()])
+            for try await _ in session.streamResponse(to: "Weather in Paris and London?") {}
+
+            let calls = transcriptToolCalls(in: session)
+            #expect(calls.map(\.toolName) == ["getWeather", "getWeather"])
+            #expect(try calls.map { try $0.arguments.value(String.self, forProperty: "city") } == ["Paris", "London"])
+        }
+
         @Test func streamedIndexedToolCallsAreOrderedByIndex() async throws {
             let stream =
                 chunk(
