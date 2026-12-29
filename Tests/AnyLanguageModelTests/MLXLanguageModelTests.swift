@@ -878,9 +878,27 @@ import Testing
             #expect(images == urls)
             if schemaPrompt != nil {
                 #expect(chat.map(\.role) == [.user, .assistant, .user])
-                #expect(chat.map(\.content) == ["Schema\n\nBe brief.\n\nOne.\nTwo.", "Yes.", "Three."])
+                #expect(chat.map(\.content) == ["Be brief.\n\nOne.\nTwo.", "Yes.", "Schema\n\nThree."])
                 #expect(chat.map(\.images.count) == [2, 0, 1])
             }
+        }
+
+        /// The model answers the last user message, also when a tool ran after it.
+        @Test func schemaIsInTheLastUserMessage() {
+            var chat = normalizeChatForStructuredGeneration(
+                [.system("Be brief."), .user("One.")],
+                schemaPrompt: "Schema"
+            )
+            #expect(chat.map(\.content) == ["Schema\n\nBe brief.\n\nOne."])
+
+            chat = normalizeChatForStructuredGeneration(
+                [.user("One."), .assistant("Yes."), .user("Two."), .assistant("Call."), .tool("Output.")],
+                schemaPrompt: "Schema"
+            )
+            #expect(chat.map(\.content) == ["One.", "Yes.", "Schema\n\nTwo.", "Call.", "Output."])
+
+            chat = normalizeChatForStructuredGeneration([.system("Be brief.")], schemaPrompt: "Schema")
+            #expect(chat.map(\.content) == ["Schema\n\nBe brief."])
         }
     }
 
