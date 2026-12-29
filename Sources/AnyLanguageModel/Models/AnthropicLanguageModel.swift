@@ -1607,6 +1607,10 @@ private func requireAnswer<Content>(
     // Without this case, the text returns as it does at a limit that the caller set.
     case "max_tokens" where type == String.self && !setsMaxTokens(options):
         throw incompleteReplyError(provider: "Anthropic", reason: "max_tokens")
+    // Claude paused a long turn that runs server tools, so the answer can still be to come.
+    // Its text so far can be only an introduction, whatever limit the caller set.
+    case "pause_turn" where type == String.self:
+        throw incompleteReplyError(provider: "Anthropic", reason: "pause_turn")
     default:
         break
     }

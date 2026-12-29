@@ -1,0 +1,542 @@
+import Foundation
+import Testing
+
+@testable import AnyLanguageModel
+
+/// Real vocabularies join the end of a value to the structure after it.
+struct StructuredGenerationMergedTokenTests {
+    private static let bare = ["\"", ",", "}", "]", ":", "{", "[", "a", "b", ".", "1", "2"]
+
+    private struct Run {
+        var output: String
+        /// The text of the tokens that the model decoded.
+        var decoded: String
+    }
+
+    /// Generates JSON with a vocabulary of `bare` and `merged` tokens, sampling the tokens
+    /// whose text is in `samples`, in order.
+    private func generate(
+        _ root: GenerationSchema.Node,
+        merged: [String],
+        samples: [String],
+        budget: Int = 200
+    ) async throws -> Run {
+        let texts = Self.bare + merged
+        let backend = MockTokenBackend(
+            tokenToText: Dictionary(uniqueKeysWithValues: texts.enumerated().map { ($0.offset, $0.element) }),
+            textToTokens: [
+                ",\"b\":": [1, 0, 8, 0, 4],
+                "\"a\":": [0, 7, 0, 4],
+                "\"b\":": [0, 8, 0, 4],
+            ],
+            eosToken: 1000,
+            endTokens: [],
+            maximumTokens: budget,
+            samplingQueue: try samples.map { try #require(texts.firstIndex(of: $0)) }
+        )
+        var generator = try ConstrainedJSONGenerator(
+            backend: backend,
+            schema: GenerationSchema(root: root, defs: [:])
+        )
+        let output = try await generator.generate()
+        return Run(output: output, decoded: backend.capture.decodedText)
+    }
+
+    private var string: GenerationSchema.Node { .string(.init(description: nil, pattern: nil, enumChoices: nil)) }
+    private var integer: GenerationSchema.Node {
+        .number(.integer(description: nil, bounds: Bounds(minimum: nil, maximum: nil)!))
+    }
+
+    private func array(
+        of items: GenerationSchema.Node,
+        minItems: Int? = nil,
+        maxItems: Int? = nil
+    ) -> GenerationSchema.Node {
+        .array(.init(description: nil, items: items, minItems: minItems, maxItems: maxItems))
+    }
+
+    private func object(_ properties: [String: GenerationSchema.Node]) -> GenerationSchema.Node {
+        .object(.init(description: nil, properties: properties, required: Set(properties.keys)))
+    }
+
+    // MARK: - Classification
+
+    @Test(
+        arguments: [
+            ("\",", nil, "\","),
+            ("\"}\n", nil, "\"}"),
+            ("\" ]", nil, "\"]"),
+            (".\"", ".", "\""),
+            (".\",\"", ".", "\",\""),
+            ("\\\"\"", "\\\"", "\""),
+            ("\\\\\",", "\\\\", "\","),
+        ] as [(String, String?, String)]
+    )
+    func stringEndsKeepTheContentBeforeTheQuotationMark(text: String, content: String?, structure: String) throws {
+        let texts = Self.bare + ["\\\"", "\\\\", text]
+        let backend = backend(texts)
+        let end = try #require(StructuredGenerationTokenSets(backend: backend).stringEnds[texts.count - 1])
+        #expect(end.content.map { texts[$0] } == content)
+        #expect(end.structure == structure)
+    }
+
+    /// `é"` has no token for its content, so the model couldn't see the text that the JSON has.
+    @Test(arguments: ["\"a", "\\\"", "\\\",", ",", "é\""])
+    func otherTokensDoNotEndAString(text: String) {
+        let texts = Self.bare + ["\\", text]
+        let sets = StructuredGenerationTokenSets(backend: backend(texts))
+        #expect(sets.stringEnds.keys.sorted() == [0])
+    }
+
+    @Test func numbersEndOnStructureOrWhitespace() {
+        let texts = Self.bare + [",\"", "},", "]\n", " a", "\n", "a,", "-1"]
+        let sets = StructuredGenerationTokenSets(backend: backend(texts))
+        #expect(sets.numberEnds == [1, 2, 3, 12, 13, 14, 15, 16])
+    }
+
+    /// Some decoders drop the leading space of a token that they decode alone,
+    /// so `▁.` and `.` have the same text until they follow another token.
+    @Test func contentTokenIsTheOneThatTheModelWouldSeeInTheString() throws {
+        let pieces = Self.bare.map { $0 == "." ? "▁." : $0 } + [".", ".\"", "▁.\""]
+        var backend = backend(pieces.map { $0.replacingOccurrences(of: "▁", with: "") })
+        backend.decodeTogether = { tokens in
+            let text = tokens.map { pieces[$0] }.joined().replacingOccurrences(of: "▁", with: " ")
+            return text.hasPrefix(" ") ? String(text.dropFirst()) : text
+        }
+        let ends = StructuredGenerationTokenSets(backend: backend).stringEnds
+        #expect(ends[13]?.content == 12)
+        #expect(ends[14]?.content == 9)
+    }
+
+    /// Gemma and Llama 2 have a token for each byte before the normal tokens of the same characters.
+    @Test func contentTokenIsNotAByteToken() async throws {
+        let texts = [".", "\"", ",", "}", "]", ":", "a", ".", ".\""]
+        var vocabulary = backend(texts)
+        vocabulary.byteTokens = [0]
+        vocabulary.textToTokens = [".": [7]]
+        vocabulary.samplingQueue = [6, 8]
+        #expect(StructuredGenerationTokenSets(backend: vocabulary).stringEnds[8]?.content == 7)
+
+        var generator = try ConstrainedJSONGenerator(
+            backend: vocabulary,
+            schema: GenerationSchema(root: string, defs: [:])
+        )
+        #expect(try await generator.generate() == "\"a.\"")
+        #expect(vocabulary.capture.tokens == [1, 6, 7, 1])
+    }
+
+    /// The model spells `é` with two byte tokens in a choice, and it can still sample a byte token in a free string.
+    @Test func byteTokensStillWriteText() async throws {
+        let texts = ["\"", ",", "}", "]", ":", "\u{FFFD}", "\u{FFFD}", "~"]
+        var vocabulary = backend(texts)
+        vocabulary.byteTokens = [5, 6, 7]
+        vocabulary.textToTokens = ["é": [5, 6]]
+        let choice = GenerationSchema.Node.string(.init(description: nil, pattern: nil, enumChoices: ["é"]))
+        var generator = try ConstrainedJSONGenerator(
+            backend: vocabulary,
+            schema: GenerationSchema(root: choice, defs: [:])
+        )
+        #expect(try await generator.generate() == "\"é\"")
+
+        vocabulary.samplingQueue = [7, 0]
+        generator = try ConstrainedJSONGenerator(backend: vocabulary, schema: GenerationSchema(root: string, defs: [:]))
+        #expect(try await generator.generate() == "\"~\"")
+    }
+
+    @Test(arguments: [
+        ("<0x2E>", true), ("<0xff>", true), ("<0x+1>", false), ("<0xZZ>", false), ("<0x2E", false), (".", false),
+    ])
+    func bytePiecesHaveTwoHexadecimalDigits(piece: String, isByte: Bool) {
+        #expect(MockTokenBackend.isBytePiece(piece) == isByte)
+    }
+
+    /// Llama 2 writes each quotation mark as `▁"`, so the space of `▁",` isn't content, but the one of `▁("` is.
+    @Test func spaceThatEveryQuotationMarkHasIsNotContent() throws {
+        let texts = [" \"", " \",", " (\"", " ", " ("]
+        var spaced = backend(texts)
+        spaced.textToTokens = ["\"": [0]]
+        let ends = StructuredGenerationTokenSets(backend: spaced).stringEnds
+        #expect(try #require(ends[1]).content == nil)
+        #expect(ends[2]?.content == 4)
+
+        // Without that space on the mark, it's the end of the content.
+        let bare = StructuredGenerationTokenSets(backend: backend(texts + ["\""])).stringEnds
+        #expect(bare[1]?.content == 3)
+    }
+
+    private func backend(_ texts: [String]) -> MockTokenBackend {
+        MockTokenBackend(
+            tokenToText: Dictionary(uniqueKeysWithValues: texts.enumerated().map { ($0.offset, $0.element) }),
+            eosToken: 1000,
+            endTokens: [],
+            maximumTokens: 10
+        )
+    }
+
+    // MARK: - Strings and numbers
+
+    @Test(arguments: ["\"", "\"}", ".\"", ".\"}"])
+    func stringEndsOnAMergedToken(end: String) async throws {
+        let run = try await generate(string, merged: ["\"}", ".\"", ".\"}"], samples: ["a", end])
+        #expect(run.output == (end.hasPrefix(".") ? "\"a.\"" : "\"a\""))
+        #expect(run.decoded == run.output)
+    }
+
+    /// The content of the last token is the last one that the limit of 16 tokens allows.
+    @Test func mergedEndKeepsAStringWithinItsLimit() async throws {
+        let samples = Array(repeating: "a", count: 15) + [".\""]
+        let run = try await generate(string, merged: [".\""], samples: samples, budget: 32)
+        #expect(run.output == "\"" + String(repeating: "a", count: 15) + ".\"")
+        #expect(run.decoded == run.output)
+    }
+
+    @Test func stringChoiceThatStartsAnotherEndsOnAMergedToken() async throws {
+        let choices = GenerationSchema.Node.string(.init(description: nil, pattern: nil, enumChoices: ["b", "b."]))
+        let texts = Self.bare + ["\","]
+        var backend = backend(texts)
+        backend.textToTokens = ["b.": [8, 9]]
+        backend.samplingQueue = [8, 12]
+        var generator = try ConstrainedJSONGenerator(
+            backend: backend,
+            schema: GenerationSchema(root: choices, defs: [:])
+        )
+        #expect(try await generator.generate() == "\"b\"")
+    }
+
+    @Test(arguments: [",\"", "}", "\n", " a"])
+    func numberEndsOnAMergedToken(end: String) async throws {
+        let run = try await generate(
+            object(["a": integer, "b": integer]),
+            merged: [",\"", "\n", " a"],
+            samples: ["\"", "a", "\"", ":", "1", "2", end, ",", "\"", "b", "\"", ":", "2", end]
+        )
+        #expect(run.output == "{\"a\":12,\"b\":2}")
+        #expect(run.decoded == run.output)
+    }
+
+    // MARK: - Escape sequences
+
+    @Test(
+        arguments: [
+            (["a", "\\n", "\\n", "b", "\""], "a\n\nb"),
+            (["\\", "n", "\\", "t", "\\", "r", "\\", "/", "\""], "\n\t\r/"),
+            (["\\\"", "a", "\\", "\"", "\""], "\"a\""),
+            ([" \\", "\\", "\\\\", "\"}"], " \\\\"),
+            (["a", "\\\",", "b", "\\\"\""], "a\",b\""),
+        ]
+    )
+    func stringHasEscapeSequences(samples: [String], value: String) async throws {
+        let merged = ["\\", " \\", "\\n", "\\\"", "\\\\", "\\\",", "\\\"\"", "\"}", "n", "t", "r", "/"]
+        let run = try await generate(string, merged: merged, samples: samples)
+        #expect(try JSONDecoder().decode(String.self, from: Data(run.output.utf8)) == value)
+        #expect(run.decoded == run.output)
+    }
+
+    /// After a backslash, only a character that JSON can escape follows.
+    @Test(arguments: ["a", "na", " n", "\"}", ","])
+    func otherTokensDoNotFollowABackslash(text: String) async throws {
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(string, merged: ["\\", "n", "na", " n", "\"}"], samples: ["\\", text])
+        }
+    }
+
+    /// The string can use 4 of 6 tokens, so an escape sequence can't start with the last one.
+    @Test func escapeSequenceIsCompleteWhenTheStringReachesItsLimit() async throws {
+        let whole = try await generate(string, merged: ["\\", "n"], samples: ["a", "a", "\\", "n"], budget: 6)
+        #expect(whole.output == #""aa\n""#)
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(string, merged: ["\\", "n"], samples: ["a", "a", "a", "\\"], budget: 6)
+        }
+    }
+
+    /// Some decoders drop the leading space of a token that they decode alone,
+    /// so `▁n` looks like the end of an escape sequence.
+    @Test func escapeSequenceHasNoSpace() throws {
+        let pieces = Self.bare + ["\\", "n", "▁n"]
+        var backend = backend(pieces.map { $0.replacingOccurrences(of: "▁", with: "") })
+        backend.decodeTogether = { tokens in
+            let text = tokens.map { pieces[$0] }.joined().replacingOccurrences(of: "▁", with: " ")
+            return text.hasPrefix(" ") ? String(text.dropFirst()) : text
+        }
+        let ends = StructuredGenerationTokenSets(backend: backend).stringEscapeEnds
+        #expect(ends == [0, 12, 13])
+    }
+
+    @Test func randomStringsAreValidJSON() async throws {
+        let merged = ["\\", "n", " n", "\\n", "\\\"", ".\\", "\\\\\"", "\\\",", "\",", "\"]", ".\"", " "]
+        for seed in 1 ... 300 {
+            let backend = RandomBackend(texts: Self.bare + merged, budget: 100, seed: UInt64(seed))
+            var generator = try ConstrainedJSONGenerator(
+                backend: backend,
+                schema: GenerationSchema(root: array(of: string), defs: [:])
+            )
+            let output = try await generator.generate()
+            #expect(output == backend.decoded.withLock { $0 })
+            #expect(throws: Never.self) { try JSONDecoder().decode([String].self, from: Data(output.utf8)) }
+        }
+    }
+
+    @Test func patternDescribesTheValueAndNotItsJSON() async throws {
+        let pattern = GenerationSchema.Node.string(.init(description: nil, pattern: "^a\n\"b\"$", enumChoices: nil))
+        let run = try await generate(
+            pattern,
+            merged: ["\\n", "\\\""],
+            samples: ["a", "\\n", "\\\"", "b", "\\\"", "\""]
+        )
+        #expect(run.output == #""a\n\"b\"""#)
+    }
+
+    // MARK: - Arrays
+
+    @Test func endOfAnItemShowsWhetherTheArrayContinues() async throws {
+        // Nothing is sampled between an item's end and the next item.
+        let strings = try await generate(
+            array(of: string),
+            merged: ["\",", ".\"]"],
+            samples: ["\"", "a", "\",", "b", ".\"]"]
+        )
+        #expect(strings.output == "[\"a\",\"b.\"]")
+        #expect(strings.decoded == strings.output)
+
+        let numbers = try await generate(array(of: integer), merged: ["],"], samples: ["1", "1", ",", "2", "],"])
+        #expect(numbers.output == "[1,2]")
+        #expect(numbers.decoded == numbers.output)
+    }
+
+    @Test func endOfAnItemShowsTheChoiceAfterTheObjectAroundIt() async throws {
+        let key = ["\"", "a", "\"", ":"]
+        let run = try await generate(
+            array(of: object(["a": string])),
+            merged: ["\"},", "\"}]"],
+            samples: ["{"] + key + ["a", "\"},"] + key + ["b", "\"}]"]
+        )
+        #expect(run.output == "[{\"a\":\"a\"},{\"a\":\"b\"}]")
+        #expect(run.decoded == run.output)
+    }
+
+    /// The structure after the item is the end of an object, which doesn't show the choice.
+    @Test func otherStructureLeavesTheChoiceToAnotherSample() async throws {
+        let run = try await generate(
+            array(of: string),
+            merged: ["\"}", ",\"", "],"],
+            samples: ["\"", "a", "\"}", ",\"", "b", "\"}", "],"]
+        )
+        #expect(run.output == "[\"a\",\"b\"]")
+        #expect(run.decoded == run.output)
+    }
+
+    @Test func boundsOfAnArrayOverrideTheEndOfAnItem() async throws {
+        let run = try await generate(
+            array(of: string, minItems: 2, maxItems: 2),
+            merged: ["\",", "\"]"],
+            samples: ["a", "\"]", "b", "\","]
+        )
+        #expect(run.output == "[\"a\",\"b\"]")
+        #expect(run.decoded == run.output)
+    }
+
+    // MARK: - Objects
+
+    private func objectWithOptional(_ value: GenerationSchema.Node) -> GenerationSchema.Node {
+        .object(.init(description: nil, properties: ["a": value, "b": value], required: ["a"]))
+    }
+
+    /// Nothing is sampled between the end of the value and the end of the object or the next key.
+    @Test func endOfAValueShowsWhetherTheObjectContinues() async throws {
+        let key = ["\"", "a", "\"", ":"]
+        let closed = try await generate(objectWithOptional(string), merged: ["\"}"], samples: key + ["a", "\"}"])
+        #expect(closed.output == "{\"a\":\"a\"}")
+        #expect(closed.decoded == closed.output)
+
+        let number = try await generate(objectWithOptional(integer), merged: ["}\n"], samples: key + ["1", "}\n"])
+        #expect(number.output == "{\"a\":1}")
+
+        // After `",` the brace isn't offered.
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(objectWithOptional(string), merged: ["\","], samples: key + ["a", "\",", "}"])
+        }
+    }
+
+    @Test(arguments: ["}", "}\n", "}}", "},", "\n}"])
+    func objectEndsOnAMergedToken(end: String) async throws {
+        let run = try await generate(
+            objectWithOptional(string),
+            merged: ["}\n", "}}", "},", "\n}"],
+            samples: ["\"", "a", "\"", ":", "a", "\"", end]
+        )
+        #expect(run.output == "{\"a\":\"a\"}")
+        #expect(run.decoded == run.output)
+
+        let empty = try await generate(
+            .object(.init(description: nil, properties: ["a": string], required: [])),
+            merged: ["}\n", "}}", "},", "\n}"],
+            samples: [end]
+        )
+        #expect(empty.output == "{}")
+    }
+
+    /// A comma is as easy to choose as a brace, also when it's joined to whitespace,
+    /// after a value whose last token shows nothing.
+    @Test(arguments: [",\n", ","])
+    func objectContinuesOnAMergedToken(comma: String) async throws {
+        let key = ["\"", "a", "\"", ":"]
+        let next = comma == ",\n" ? [comma, ",", "\"", "b", "\"", ":"] : [",", "\"", "b", "\"", ":"]
+        let run = try await generate(
+            objectWithOptional(.boolean),
+            merged: [",\n", "true", "false"],
+            samples: key + ["true"] + next + ["false"]
+        )
+        #expect(run.output == "{\"a\":true,\"b\":false}")
+        #expect(run.decoded == run.output)
+    }
+
+    /// The token that ends the object also shows whether the array around it continues.
+    @Test func endOfAnObjectShowsTheChoiceAfterIt() async throws {
+        let item = ["{", "\"", "a", "\"", ":", "a", "\""]
+        let run = try await generate(
+            array(of: objectWithOptional(string)),
+            merged: ["},", "}]"],
+            samples: item + ["},"] + item.dropFirst() + ["}]"]
+        )
+        #expect(run.output == "[{\"a\":\"a\"},{\"a\":\"a\"}]")
+        #expect(run.decoded == run.output)
+    }
+
+    // MARK: - Random samples
+
+    @Test func modelSeesTheTextThatIsReturned() async throws {
+        let merged = [
+            "\",", "\"}", "\"]", "\"},", "\"}]", "\",\"", ".\"", ".\",", ".\"}", "a\"]", " ", " a", " .\"",
+            ",\"", "],", "]}", "},", "\n", "[\"", "{\"", "[]", "-", "0", "-1", "tru", "e", "fals", "null",
+            "\\", "n", "\\n", "\\\"", ".\\", "\\\\\"",
+        ]
+        let schema = array(
+            of: .object(
+                .init(
+                    description: nil,
+                    properties: [
+                        "a": string,
+                        "b": array(of: string),
+                        "ab": integer,
+                        "ba": array(of: .anyOf([integer, string, .null])),
+                        ".": .string(.init(description: nil, pattern: nil, enumChoices: ["a", "a b", "a."])),
+                    ],
+                    required: ["a", "b"]
+                )
+            )
+        )
+        for seed in 1 ... 300 {
+            let backend = RandomBackend(texts: Self.bare + merged, budget: 400, seed: UInt64(seed))
+            var generator = try ConstrainedJSONGenerator(
+                backend: backend,
+                schema: GenerationSchema(root: schema, defs: [:])
+            )
+            do {
+                let output = try await generator.generate()
+                #expect(output == backend.decoded.withLock { $0 })
+                #expect(generator.generatedTokenCount <= 400)
+            } catch ConstrainedGenerationError.tokenBudgetExceeded {
+                // Random samples can start more than the limit has room for.
+            }
+        }
+    }
+
+    /// Vocabularies have tokens of several digits, and of a sign and digits.
+    @Test func numbersAreValidAndInRange() async throws {
+        let merged = [
+            "0", "3", "4", "5", "6", "7", "8", "9", "-", "-1", "00", "007", "12", "999", ".5", "1.", "0.0", "-.", " ",
+            ",\"",
+        ]
+        let integers: [Bounds<Int>] = [
+            .unbounded, .from(5), .through(-3), .closed(0 ... 10), .closed(-12 ... 7), .closed(50 ... 1200),
+            .closed(.max - 1 ... .max), .closed(.min ... .min + 1),
+        ]
+        let decimals: [Bounds<Double>] = [
+            .unbounded, .from(0.1), .through(-0.5), .closed(0 ... 1), .closed(-0.25 ... 0.5), .closed(99.5 ... 1000),
+            .closed(0.3 ... 0.3),
+        ]
+        func random(_ node: GenerationSchema.NumberNode, seed: UInt64) async throws -> String {
+            var generator = try ConstrainedJSONGenerator(
+                backend: RandomBackend(texts: Self.bare + merged, budget: 100, seed: seed),
+                schema: GenerationSchema(root: array(of: .number(node), minItems: 1, maxItems: 1), defs: [:])
+            )
+            return try await generator.generate()
+        }
+        for seed in 1 ... 200 {
+            for bounds in integers {
+                let json = try await random(.integer(description: nil, bounds: bounds), seed: UInt64(seed))
+                let value = try #require(JSONDecoder().decode([Int].self, from: Data(json.utf8)).first)
+                #expect(bounds.contains(value), "\(json) is not in \(bounds)")
+            }
+            for bounds in decimals {
+                let json = try await random(.floatingPoint(description: nil, bounds: bounds), seed: UInt64(seed))
+                let value = try #require(JSONDecoder().decode([Double].self, from: Data(json.utf8)).first)
+                #expect(bounds.contains(value), "\(json) is not in \(bounds)")
+            }
+        }
+    }
+
+    /// The model can end the number after any of its digits.
+    @Test(arguments: ["-0.0", "-0"], [Bounds<Double>.unbounded, .closed(-1 ... 1)])
+    func negativeZeroCanEnd(text: String, bounds: Bounds<Double>) async throws {
+        let run = try await generate(
+            array(of: .number(.floatingPoint(description: nil, bounds: bounds)), minItems: 1, maxItems: 1),
+            merged: ["-", "0", "5"],
+            samples: text.map(String.init) + ["]"]
+        )
+        #expect(run.output == "[\(text)]")
+
+        let integers = try await generate(
+            array(of: integer, minItems: 1, maxItems: 1),
+            merged: ["-", "0"],
+            samples: ["-", "0", "]"]
+        )
+        #expect(integers.output == "[-0]")
+        #expect(try [Int](GeneratedContent(json: integers.output)) == [0])
+    }
+
+    /// Samples any allowed token, and encodes text with the longest token at each position.
+    private struct RandomBackend: TokenBackend {
+        let texts: [String]
+        let decoded = Locked("")
+        var remainingTokens: Int
+        let totalTokenBudget: Int
+        var state: UInt64
+        var eosToken: Int { texts.count }
+        var endTokens: Set<Int> { [] }
+        var vocabSize: Int { texts.count }
+
+        init(texts: [String], budget: Int, seed: UInt64) {
+            self.texts = texts
+            remainingTokens = budget
+            totalTokenBudget = budget
+            state = seed
+        }
+
+        func tokenize(_ text: String) throws -> [Int] {
+            var tokens: [Int] = []
+            var rest = text[...]
+            while !rest.isEmpty {
+                let matches = texts.indices.filter { rest.hasPrefix(texts[$0]) }
+                let token = try #require(matches.max { texts[$0].count < texts[$1].count })
+                tokens.append(token)
+                rest.removeFirst(texts[token].count)
+            }
+            return tokens
+        }
+
+        func tokenText(_ token: Int) -> String? { texts.indices.contains(token) ? texts[token] : nil }
+        func isSpecialToken(_ token: Int) -> Bool { false }
+
+        mutating func decode(_ token: Int) async throws {
+            decoded.withLock { $0 += texts[token] }
+            remainingTokens -= 1
+        }
+
+        mutating func sample(from allowedTokens: Set<Int>) async throws -> Int {
+            let allowed = allowedTokens.sorted()
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return try #require(allowed.isEmpty ? nil : allowed[Int((state >> 33) % UInt64(allowed.count))])
+        }
+    }
+}

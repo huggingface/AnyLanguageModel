@@ -502,6 +502,11 @@ import Foundation
             /// stops at once.
             static let beforeToken = Locked<(@Sendable () -> Void)?>(nil)
 
+            /// Runs before each batch of a prompt and each token of a structured response is evaluated,
+            /// before the checks for cancellation and exit,
+            /// in the request's task.
+            static let beforeEvaluation = Locked<(@Sendable () -> Void)?>(nil)
+
             /// Runs for each llama.cpp log message, before the level filter,
             /// on the thread that logs it.
             static let onLog = Locked<(@Sendable () -> Void)?>(nil)

@@ -1239,6 +1239,15 @@ struct GeminiCustomOptionsTests {
             return options
         }
 
+        /// A new case would stop a client's exhaustive switch, like this one, from compiling.
+        @Test(arguments: [MLXLanguageModelError.invalidVocabSize, .unsupportedJSONValueType])
+        func errorCasesAreTheReleasedOnes(error: MLXLanguageModelError) {
+            switch error {
+            case .invalidVocabSize, .unsupportedJSONValueType:
+                #expect(error.errorDescription?.isEmpty == false)
+            }
+        }
+
         @Test func presenceWindowValidation() throws {
             let maximum = Int(Int32.max)
             for size in [nil, 1, 20, maximum, 0, -1, Int.min] as [Int?] {
@@ -1255,7 +1264,7 @@ struct GeminiCustomOptionsTests {
             #expect(throws: Never.self) { try validatePresencePenalty(GenerationOptions()) }
             if Int.bitWidth > 32 {
                 for penalty in [1.5, -0.5] as [Float] {
-                    #expect(throws: MLXLanguageModelError.invalidPresenceContextSize) {
+                    #expect(throws: MLXPresenceContextSizeError.self) {
                         try validatePresencePenalty(Self.presenceOptions(penalty: penalty, contextSize: Int.max))
                     }
                 }
@@ -1286,7 +1295,7 @@ struct GeminiCustomOptionsTests {
         func oversizedPresenceWindowThrowsBeforeLoading(streaming: Bool) async throws {
             let oversized = try #require(Int(exactly: Int64(Int32.max) + 1))
             let options = Self.presenceOptions(penalty: 1.5, contextSize: oversized)
-            await #expect(throws: MLXLanguageModelError.invalidPresenceContextSize) {
+            await #expect(throws: MLXPresenceContextSizeError.self) {
                 try await Self.respond(streaming: streaming, options: options)
             }
         }
@@ -1300,7 +1309,7 @@ struct GeminiCustomOptionsTests {
                 let error = await #expect(throws: (any Error).self) {
                     try await Self.respond(streaming: streaming, options: options)
                 }
-                #expect((error as? MLXLanguageModelError) != .invalidPresenceContextSize)
+                #expect(!(error is MLXPresenceContextSizeError))
             }
         }
 

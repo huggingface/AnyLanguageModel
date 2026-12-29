@@ -1594,8 +1594,8 @@ A positive `presencePenalty` lowers the scores of tokens
 that appear in the last `presenceContextSize` tokens.
 A `nil` or `0` penalty, or a window of `0` or less, turns the presence penalty off.
 While the penalty is on,
-a window larger than `Int32.max` makes the request throw
-`MLXLanguageModelError.invalidPresenceContextSize` before the model loads.
+a window larger than `Int32.max` makes the request throw an error
+before the model loads.
 
 GPU cache behavior can be configured when creating the model:
 

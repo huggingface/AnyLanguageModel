@@ -19,10 +19,14 @@
         private let lock = NSLock()
         private var _prompts: [[Int]] = []
         private var _passes: [Pass] = []
+        private var _evaluationCount = 0
 
         /// The full prompt of each pass, one token for each UTF-8 byte.
         var prompts: [[Int]] { lock.withLock { _prompts } }
         var passes: [Pass] { lock.withLock { _passes } }
+
+        /// The number of times the model ran, for a prompt or for one token.
+        var evaluationCount: Int { lock.withLock { _evaluationCount } }
 
         /// The full prompt of each pass, as text.
         var promptTexts: [String] { prompts.map(scriptedText) }
@@ -33,6 +37,10 @@
 
         func record(_ pass: Pass) {
             lock.withLock { _passes.append(pass) }
+        }
+
+        func recordEvaluation() {
+            lock.withLock { _evaluationCount += 1 }
         }
     }
 
@@ -226,6 +234,7 @@
         func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
             // The first tokens are evaluated before the response's stream starts.
             if pass == 0, index == 4 { pause?.pause() }
+            log.recordEvaluation()
             let length = inputs.size
             for layer in cache ?? [] {
                 if let convolution = layer as? RewindableConvolutionCache {

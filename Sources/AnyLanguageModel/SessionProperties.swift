@@ -150,19 +150,19 @@ public final class SessionPropertyValues: @unchecked Sendable {
 
     public subscript<Key>(key: Key.Type) -> Key.Value where Key: SessionPropertyKey {
         get {
-            if let value = customValues.withLock({ $0[ObjectIdentifier(key)] as? Key.Value }) {
-                return value
+            if let stored = customValues.withLock({ $0[ObjectIdentifier(key)] as? StoredValue<Key.Value> }) {
+                return stored.value
             }
             let defaultValue = Key.defaultValue
             return customValues.withLock { values in
-                if let value = values[ObjectIdentifier(key)] as? Key.Value { return value }
-                values[ObjectIdentifier(key)] = defaultValue
+                if let stored = values[ObjectIdentifier(key)] as? StoredValue<Key.Value> { return stored.value }
+                values[ObjectIdentifier(key)] = StoredValue(value: defaultValue)
                 return defaultValue
             }
         }
         set {
             customValues.withLock { values in
-                values[ObjectIdentifier(key)] = newValue
+                values[ObjectIdentifier(key)] = StoredValue(value: newValue)
             }
         }
     }
@@ -266,6 +266,14 @@ public final class SessionPropertyValues: @unchecked Sendable {
             mutation
         )
     }
+}
+
+/// A session property's value as it's stored.
+///
+/// A cast of a missing value to an optional type succeeds with `nil`,
+/// so the wrapper tells a value that was never set from one that was set to `nil`.
+private struct StoredValue<Value> {
+    let value: Value
 }
 
 enum SessionPropertyBinding {

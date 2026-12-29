@@ -807,6 +807,7 @@ import Foundation
             prompt: String,
             maxTokens: Int,
             options: ResolvedGenerationOptions,
+            controlPieces: Set<String>,
             onToken: (String) -> Bool
         ) throws -> LanguageModelSession.Usage {
             guard let model = self.model, let vocab = llama_model_get_vocab(model) else {
@@ -828,6 +829,7 @@ import Foundation
                     startIndex: 0,
                     maxTokens: maxTokens,
                     options: options,
+                    controlPieces: controlPieces,
                     onToken: onToken
                 )
             }
@@ -849,6 +851,7 @@ import Foundation
                     startIndex: startIndex,
                     maxTokens: maxTokens,
                     options: options,
+                    controlPieces: controlPieces,
                     onToken: onToken
                 )
             } catch {
@@ -1085,7 +1088,7 @@ import Foundation
                 var promptImages: [Data] = []
                 let fullPrompt = try formatPrompt(
                     requestContext: requestContext,
-                    extraSystemMessage: nil,
+                    schemaPrompt: nil,
                     assistantPrefill: runtimeOptions.assistantPrefill,
                     imageMarker: imageMarker,
                     images: &promptImages,
@@ -1093,12 +1096,11 @@ import Foundation
                 )
 
                 var accumulated = ""
-                let terminator = toolContext?.format.callTerminator
+                let callFormat = toolContext?.format
+                let controlPieces = callFormat?.controlPieces ?? []
                 let collectToken: (String) -> Bool = { tokenText in
                     accumulated += tokenText
-                    if let terminator,
-                        accumulated.suffix(terminator.count + 8).contains(terminator)
-                    {
+                    if let callFormat, callFormat.endsCall(in: accumulated) {
                         return false
                     }
                     return true
@@ -1111,6 +1113,7 @@ import Foundation
                         prompt: fullPrompt,
                         maxTokens: maxTokens,
                         options: runtimeOptions,
+                        controlPieces: controlPieces,
                         onToken: collectToken
                     )
                 } else {
@@ -1123,6 +1126,7 @@ import Foundation
                         images: promptImages,
                         maxTokens: maxTokens,
                         options: runtimeOptions,
+                        controlPieces: controlPieces,
                         onToken: collectToken
                     )
                 }
@@ -1207,7 +1211,7 @@ import Foundation
             var promptImages: [Data] = []
             let fullPrompt = try formatPrompt(
                 requestContext: requestContext,
-                extraSystemMessage: includeSchemaInPrompt ? schema.schemaPrompt() : nil,
+                schemaPrompt: includeSchemaInPrompt ? schema.schemaPrompt() : nil,
                 assistantPrefill: runtimeOptions.assistantPrefill,
                 imageMarker: imageMarker,
                 images: &promptImages,
@@ -1336,7 +1340,7 @@ import Foundation
                                 var promptImages: [Data] = []
                                 let fullPrompt = try self.formatPrompt(
                                     requestContext: requestContext,
-                                    extraSystemMessage: nil,
+                                    schemaPrompt: nil,
                                     assistantPrefill: runtimeOptions.assistantPrefill,
                                     imageMarker: imageMarker,
                                     images: &promptImages,
@@ -1344,7 +1348,8 @@ import Foundation
                                 )
 
                                 var roundRaw = ""
-                                let terminator = toolContext?.format.callTerminator
+                                let callFormat = toolContext?.format
+                                let controlPieces = callFormat?.controlPieces ?? []
                                 let withholdToolCalls = toolContext != nil
                                 let collectToken: (String) -> Bool = { tokenText in
                                     roundRaw += tokenText
@@ -1356,9 +1361,7 @@ import Foundation
                                     if !total.isEmpty, total != lastYieldedText {
                                         yieldSnapshot(total)
                                     }
-                                    if let terminator,
-                                        roundRaw.suffix(terminator.count + 8).contains(terminator)
-                                    {
+                                    if let callFormat, callFormat.endsCall(in: roundRaw) {
                                         return false
                                     }
                                     return true
@@ -1371,6 +1374,7 @@ import Foundation
                                         prompt: fullPrompt,
                                         maxTokens: maxTokens,
                                         options: runtimeOptions,
+                                        controlPieces: controlPieces,
                                         onToken: collectToken
                                     )
                                 } else {
@@ -1383,6 +1387,7 @@ import Foundation
                                         images: promptImages,
                                         maxTokens: maxTokens,
                                         options: runtimeOptions,
+                                        controlPieces: controlPieces,
                                         onToken: collectToken
                                     )
                                 }
@@ -1739,6 +1744,8 @@ import Foundation
             let vocabSize = Int(llama_vocab_n_tokens(vocab))
             let initialPosition: Int32 = hasEncoder ? 1 : Int32(promptTokens.count)
 
+            // A value that fills the context can't be decoded, so the context limits the response too.
+            let contextRoom = Int(options.contextSize) - Int(initialPosition)
             let backend = LlamaTokenBackend(
                 context: context,
                 vocab: vocab,
@@ -1746,12 +1753,12 @@ import Foundation
                 sampler: samplerPointer,
                 batch: batch,
                 position: initialPosition,
-                maximumTokens: maxTokens,
+                maximumTokens: min(maxTokens, contextRoom),
                 endTokens: [],
                 tokenToTextFn: { [self] token in self.tokenToText(vocab: vocab, token: llama_token(token)) }
             )
             var generator = try ConstrainedJSONGenerator(backend: backend, schema: schema, tokenCache: tokenCache)
-            let json = try await generator.generate()
+            let json = try await generator.generate(requestedTokens: maxTokens)
             return (
                 json,
                 LocalGenerationUsage(
@@ -1817,6 +1824,11 @@ import Foundation
                 return (attributes.rawValue & LLAMA_TOKEN_ATTR_CONTROL.rawValue) != 0
             }
 
+            func isByteToken(_ token: Int) -> Bool {
+                let attributes = llama_vocab_get_attr(vocab, llama_token(token))
+                return (attributes.rawValue & LLAMA_TOKEN_ATTR_BYTE.rawValue) != 0
+            }
+
             private static func buildTokensExcludedFromRepetitionPenalty(
                 vocabSize: Int,
                 tokenToText: (Int) -> String?
@@ -1860,7 +1872,11 @@ import Foundation
             }
 
             mutating func decode(_ token: Int) async throws {
+                #if DEBUG
+                    LlamaTestHooks.beforeEvaluation.withLock { $0 }?()
+                #endif
                 try LlamaLifecycle.shared.stopIfExiting()
+                try Task.checkCancellation()
                 let llamaToken = llama_token(token)
 
                 let isFilled = LlamaLanguageModel.fillBatch(
@@ -1924,6 +1940,7 @@ import Foundation
             startIndex: Int,
             maxTokens: Int,
             options: ResolvedGenerationOptions,
+            controlPieces: Set<String> = [],
             onToken: (String) -> Bool
         ) throws -> LanguageModelSession.Usage {
             guard let model = self.model else {
@@ -1993,7 +2010,7 @@ import Foundation
                 }
 
                 // Convert token to text and yield it
-                if let piece = tokenToBytes(vocab: vocab, token: nextToken) {
+                if let piece = tokenToBytes(vocab: vocab, token: nextToken, controlPieces: controlPieces) {
                     guard utf8.append(piece, to: onToken) else { break }
                 }
 
@@ -2034,6 +2051,7 @@ import Foundation
             images: [Data],
             maxTokens: Int,
             options: ResolvedGenerationOptions,
+            controlPieces: Set<String>,
             onToken: (String) -> Bool
         ) throws -> LanguageModelSession.Usage {
             guard let mtmdContext, let model = self.model,
@@ -2152,7 +2170,7 @@ import Foundation
                     break
                 }
 
-                if let piece = tokenToBytes(vocab: vocab, token: nextToken) {
+                if let piece = tokenToBytes(vocab: vocab, token: nextToken, controlPieces: controlPieces) {
                     guard utf8.append(piece, to: onToken) else { break }
                 }
 
@@ -2276,7 +2294,11 @@ import Foundation
                 let capacity = min(Int(batchSize), Int(llama_n_batch(context)))
                 var start = startIndex
                 while start < promptTokens.count {
+                    #if DEBUG
+                        LlamaTestHooks.beforeEvaluation.withLock { $0 }?()
+                    #endif
                     try LlamaLifecycle.shared.stopIfExiting()
+                    try Task.checkCancellation()
                     let count = min(capacity, promptTokens.count - start)
                     guard
                         Self.fillBatch(
@@ -2323,14 +2345,14 @@ import Foundation
 
         private func formatPrompt(
             requestContext: LanguageModelSession.RequestContext,
-            extraSystemMessage: String? = nil,
+            schemaPrompt: String? = nil,
             assistantPrefill: String? = nil,
             toolContext: LlamaToolPromptContext? = nil
         ) throws -> String {
             var images: [Data] = []
             return try formatPrompt(
                 requestContext: requestContext,
-                extraSystemMessage: extraSystemMessage,
+                schemaPrompt: schemaPrompt,
                 assistantPrefill: assistantPrefill,
                 imageMarker: nil,
                 images: &images,
@@ -2340,7 +2362,7 @@ import Foundation
 
         private func formatPrompt(
             requestContext: LanguageModelSession.RequestContext,
-            extraSystemMessage: String?,
+            schemaPrompt: String?,
             assistantPrefill: String?,
             imageMarker: String?,
             images: inout [Data],
@@ -2416,13 +2438,14 @@ import Foundation
                 }
             }
 
-            for entry in requestContext.transcript {
+            // A system message after the prompt would get lost or misplaced:
+            // Gemma's template drops it, and Mistral's puts it after the user's turn.
+            let entries = Array(requestContext.transcript) + (toolContext?.pendingEntries ?? [])
+            for entry in Transcript(entries: entries).saying(schemaPrompt.map { "\n\n\($0)" }) {
                 try appendEntry(entry)
             }
-            if let toolContext {
-                for entry in toolContext.pendingEntries {
-                    try appendEntry(entry)
-                }
+            if let schemaPrompt, !entries.contains(where: { if case .prompt = $0 { true } else { false } }) {
+                messages.append(("user", schemaPrompt))
             }
 
             if let toolContext, !toolContext.definitions.isEmpty {
@@ -2438,10 +2461,6 @@ import Foundation
                     )
                     messages.insert(("system", systemText), at: 0)
                 }
-            }
-
-            if let extraSystemMessage, !extraSystemMessage.isEmpty {
-                messages.append(("system", extraSystemMessage))
             }
 
             // Keep C strings alive while using them
@@ -2617,7 +2636,14 @@ import Foundation
             return Array(UnsafeBufferPointer(start: tokens, count: Int(tokenCount)))
         }
 
-        private func tokenToBytes(vocab: OpaquePointer, token: llama_token) -> [UInt8]? {
+        /// Returns the bytes of a token's text.
+        ///
+        /// Control tokens have no text, except those named in `controlPieces`.
+        func tokenToBytes(
+            vocab: OpaquePointer,
+            token: llama_token,
+            controlPieces: Set<String> = []
+        ) -> [UInt8]? {
             // First attempt with a reasonable buffer
             var cap: Int32 = 64
             var buf = UnsafeMutablePointer<CChar>.allocate(capacity: Int(cap))
@@ -2647,8 +2673,21 @@ import Foundation
                 )
             }
 
-            let count = Int(max(0, written))
-            if count == 0 { return nil }
+            var count = Int(max(0, written))
+            if count == 0 {
+                guard !controlPieces.isEmpty else { return nil }
+                // Some vocabularies mark tool-call markup as control tokens,
+                // which render as empty text. Those pieces are needed to
+                // recognize a call, so they are rendered by name.
+                let specialWritten = llama_token_to_piece(vocab, token, buf, cap, 0, true)
+                guard specialWritten > 0 else { return nil }
+                let piece = String(
+                    decoding: UnsafeRawBufferPointer(start: buf, count: Int(specialWritten)),
+                    as: UTF8.self
+                )
+                guard controlPieces.contains(piece) else { return nil }
+                count = Int(specialWritten)
+            }
 
             // Exact byte count (no reliance on NUL termination). A piece may end mid-character.
             let rawPtr = UnsafeRawPointer(buf)

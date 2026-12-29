@@ -57,6 +57,23 @@ struct GenerationGuideTests {
         #expect(range.maximum == .floatingPoint(8.5))
     }
 
+    /// `Float` has no exact 0.1, and `NSDecimalNumber.doubleValue` makes 0.011 larger.
+    @Test func boundsAreTheNumbersInTheCode() throws {
+        #expect(GenerationGuide<Float>.minimum(0.1).minimum == .floatingPoint(0.1))
+        #expect(GenerationGuide<Float>.maximum(0.9).maximum == .floatingPoint(0.9))
+        let floats = GenerationGuide<Float>.range(-0.7 ... 3.4e38)
+        #expect(floats.minimum == .floatingPoint(-0.7))
+        #expect(floats.maximum == .floatingPoint(3.4e38))
+
+        let small = try #require(Decimal(string: "0.011"))
+        let large = try #require(Decimal(string: "0.014"))
+        #expect(GenerationGuide<Decimal>.minimum(small).minimum == .floatingPoint(0.011))
+        #expect(GenerationGuide<Decimal>.maximum(large).maximum == .floatingPoint(0.014))
+        let decimals = GenerationGuide<Decimal>.range(small ... large)
+        #expect(decimals.minimum == .floatingPoint(0.011))
+        #expect(decimals.maximum == .floatingPoint(0.014))
+    }
+
     @Test func arrayFactoriesSetCountBounds() {
         let minimum = GenerationGuide<[String]>.minimumCount(1)
         let maximum = GenerationGuide<[String]>.maximumCount(5)
