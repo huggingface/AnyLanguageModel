@@ -251,6 +251,35 @@ struct StructuredGenerationTests {
         }
     }
 
+    @Test(arguments: ["5\" pipe", #"C:\new"#, "one\ntwo", "a/b"])
+    func propertyNamesAreEscaped(name: String) async throws {
+        let choice = GenerationSchema.Node.string(.init(enumChoices: ["x"]))
+        let root = GenerationSchema.Node.object(
+            .init(description: nil, properties: [name: choice, "z": choice], required: [name, "z"])
+        )
+        let escapedName = try GenerationSchema.escapedForJSON(name)
+        // Each character is a token, and the budget has room for the required structure only.
+        let json = #"{"\#(escapedName)":"x","z":"x"}"#
+        let texts = Array(Set(json + "]")).map(String.init).sorted()
+        var backend = MockTokenBackend(
+            tokenToText: Dictionary(uniqueKeysWithValues: texts.enumerated().map { ($0.offset, $0.element) }),
+            eosToken: 50,
+            endTokens: [],
+            maximumTokens: json.count
+        )
+        func tokens(_ text: String) -> [Int] { text.compactMap { texts.firstIndex(of: String($0)) } }
+        for text in [escapedName, "z"].flatMap({ [#""\#($0)":"#, #","\#($0)":"#] }) {
+            backend.textToTokens[text] = tokens(text)
+        }
+        // The model writes the names. The generator writes the braces and the values' quotation marks.
+        backend.samplingQueue = tokens(#""\#(escapedName)":x,"z":x"#)
+        var generator = try ConstrainedJSONGenerator(backend: backend, schema: GenerationSchema(root: root, defs: [:]))
+        let result = try await generator.generate()
+        #expect(result == json)
+        #expect(backend.capture.decodedText == json)
+        #expect(try JSONDecoder().decode([String: String].self, from: Data(result.utf8)) == [name: "x", "z": "x"])
+    }
+
     @Test func eosStopsGenerationAndReturnsPartialOutput() async throws {
         let maps = baseTokenMaps()
         let stringNode = GenerationSchema.StringNode(
