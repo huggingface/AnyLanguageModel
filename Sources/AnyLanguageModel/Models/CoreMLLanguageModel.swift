@@ -688,7 +688,9 @@
             }
         }
 
-        /// Makes each of `tokens` less likely, once, however many times it occurs.
+        /// Applies the repetition penalty once to each of `tokens`, however many times it occurs.
+        ///
+        /// A penalty above 1 makes a token less likely.
         static func penalize(_ tokens: [Int], in scores: inout [Float], by penalty: Float) {
             guard penalty > 0, penalty != 1 else { return }
             for token in Set(tokens) where scores.indices.contains(token) {
@@ -720,7 +722,7 @@
         /// with their scores divided by the temperature.
         ///
         /// This gives the result of swift-transformers' temperature, top-k, and top-p steps.
-        /// It runs on the CPU, because its top-p step compares a tensor with a number.
+        /// It runs on the CPU, because the top-p step of swift-transformers compares a tensor with a number.
         /// On macOS 27, that comparison can stop the process
         /// for a vocabulary of 131,072 tokens or more.
         static func likelyTokens(
@@ -749,7 +751,7 @@
         }
 
         /// Returns the lowest of the `count` highest scores of `tokens`,
-        /// or negative infinity if there are fewer scores.
+        /// or negative infinity if there are no more than `count` scores.
         private static func lowestOfHighest(
             _ count: Int,
             from scores: [Float],
