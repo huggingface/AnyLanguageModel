@@ -80,9 +80,10 @@ extension GenerationSchema {
                 remainingNodes: &remainingNodes
             )
         case .object(var object):
-            object.properties = try object.properties.mapValues {
-                try inlineReferences(
-                    in: $0,
+            // In a fixed order, so that a schema gives the same error each time.
+            for (key, property) in object.properties.sorted(by: { $0.key < $1.key }) {
+                object.properties[key] = try inlineReferences(
+                    in: property,
                     activeReferences: activeReferences,
                     depth: depth + 1,
                     remainingNodes: &remainingNodes

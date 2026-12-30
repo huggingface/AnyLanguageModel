@@ -592,6 +592,12 @@ struct RecursiveTypeSchemaTests {
                 try schema.inlinedJSONSchema()
             }
         }
+        // A team contains people and teams, and the error always names the same one.
+        for _ in 0 ..< 20 {
+            #expect(throws: GenerationSchema.InliningError.recursiveReference(name(Recursive.Person.self))) {
+                try Recursive.Person.generationSchema.inlinedJSONSchema()
+            }
+        }
         let message = GenerationSchema.InliningError.recursiveReference(tree).localizedDescription
         #expect(message.contains("contains itself"))
     }
