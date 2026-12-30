@@ -10,8 +10,9 @@ import Foundation
 /// the type and description of its target, and a pointer this resolver cannot follow,
 /// or a schema exceeding the depth or node budget, to `{"type": "string"}`.
 /// No `$ref` outlives the tables it was resolved against:
-/// every subschema slot is walked, and a reference anywhere else collapses too. A resolved `anyOf`/`oneOf` still carries no scalar `"type"`, so follow this
-/// with ``normalizeToolSchemaTypes(_:)``.
+/// every subschema slot is walked, and a reference anywhere else collapses too.
+/// A resolved `anyOf`/`oneOf` still carries no scalar `"type"`,
+/// so follow this with ``normalizeToolSchemaTypes(_:)``.
 func resolveToolSchemaRefs(_ schema: [String: Any]) -> [String: Any] {
     resolveSchemaReferences(schema, defs: [:], activePath: [], depth: 0, budget: ExpansionBudget())
 }
