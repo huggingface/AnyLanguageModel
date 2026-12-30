@@ -573,7 +573,8 @@ struct StructuredGenerationMergedTokenTests {
     /// A question about the sign of a value that the model leaves out doesn't need its definition.
     @Test(arguments: [
         (
-            ##"{"type":"array","items":{"$ref":"#"}}"##, ##""a","b""##, ["1", ",", ",", "\"", "b", "\"", ":"],
+            ##"{"type":"array","items":{"$ref":"#/definitions/B"}}"##, ##""a","b""##,
+            ["1", ",", ",", "\"", "b", "\"", ":"],
             "{\"a\":1,\"b\":[]}"
         ),
         (##"{"type":"array","items":{"$ref":"#/definitions/B"}}"##, ##""a""##, ["1", "}"], "{\"a\":1}"),

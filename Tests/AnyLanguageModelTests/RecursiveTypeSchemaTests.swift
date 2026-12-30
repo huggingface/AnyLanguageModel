@@ -354,6 +354,28 @@ struct RecursiveTypeSchemaTests {
 
     // MARK: - Reading a schema
 
+    /// Foundation Models encodes a type that contains itself with references to the root.
+    @Test func aReferenceToTheRootHasADefinition() throws {
+        func decoded(_ json: String) throws -> GenerationSchema {
+            try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8))
+        }
+        let properties = ##""properties":{"children":{"type":"array","items":{"$ref":"#"}}},"required":["children"]"##
+        let titled = try decoded(#"{"type":"object","title":"Tree",\#(properties)}"#)
+        #expect(titled.root == .ref("Tree"))
+        let children = GenerationSchema.Node.array(.init(items: .ref("Tree")))
+        let object = GenerationSchema.ObjectNode(
+            description: nil,
+            properties: ["children": children],
+            required: ["children"]
+        )
+        #expect(titled.defs == ["Tree": .object(object)])
+        try expectComplete(titled)
+
+        let taken = try decoded(#"{"type":"object",\#(properties),"$defs":{"Root":{"type":"string"}}}"#)
+        #expect(taken.root == .ref("Root_"))
+        try expectComplete(taken)
+    }
+
     @Test func aSchemaWithoutReferencesIsNotPossible() {
         let tree = name(Recursive.Tree.self)
         for schema in [Recursive.Tree.generationSchema, [Recursive.Tree].generationSchema] {

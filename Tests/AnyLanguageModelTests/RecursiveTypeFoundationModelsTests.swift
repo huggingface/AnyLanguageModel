@@ -84,6 +84,14 @@ import Testing
             }
         }
 
+        /// This package reads the schema that Foundation Models encodes.
+        @available(macOS 27.0, iOS 27.0, watchOS 27.0, visionOS 27.0, *)
+        @Test(.enabled(if: isFoundationModels27Available)) func theNativeSchemaCanBeDecoded() throws {
+            let data = try JSONEncoder().encode(FoundationModelsRecursive.Tree.generationSchema)
+            let decoded = try JSONDecoder().decode(AnyLanguageModel.GenerationSchema.self, from: data)
+            #expect(try outline(encoded(decoded)) == outline(encoded(Recursive.Tree.generationSchema)))
+        }
+
         @available(macOS 26.0, iOS 26.0, watchOS 27.0, visionOS 26.0, *)
         @Test(.enabled(if: isFoundationModelsAvailable)) func theSchemasConvert() throws {
             for schema in [

@@ -777,6 +777,7 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
     private enum CodingKeys: String, CodingKey {
         case defs = "$defs"
         case ref = "$ref"
+        case title
     }
 
     private struct DynamicCodingKey: CodingKey {
@@ -817,6 +818,7 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
             // Inline root - decode as a node
             self.storedRoot = try Node(from: decoder)
         }
+        nameReferencesToRoot(title: try? container.decode(String.self, forKey: .title))
     }
 
     public func encode(to encoder: any Encoder) throws {
