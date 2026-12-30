@@ -9,6 +9,8 @@ public struct GenerationGuide<Value>: Sendable {
     var maximum: Bound?
     var stringChoices: [String]?
     var isConstant = false
+    /// Applies the guide of an `element(_:)` guide to the schema of an array's items.
+    var constrainItems: (@Sendable (GenerationSchema.Node) -> GenerationSchema.Node)?
 
     /// Creates a guide with no constraints.
     ///
@@ -33,9 +35,11 @@ public struct GenerationGuide<Value>: Sendable {
         self.maximum = maximum.map(Bound.integer)
     }
 
+    /// Creates a guide without the bounds that aren't finite:
+    /// JSON has no number for infinity, and no number is above or below NaN.
     init(minimum: Double?, maximum: Double?) {
-        self.minimum = minimum.map(Bound.floatingPoint)
-        self.maximum = maximum.map(Bound.floatingPoint)
+        self.minimum = minimum.flatMap { $0.isFinite ? .floatingPoint($0) : nil }
+        self.maximum = maximum.flatMap { $0.isFinite ? .floatingPoint($0) : nil }
     }
 
     init(stringChoices: [String], isConstant: Bool) {
@@ -43,25 +47,36 @@ public struct GenerationGuide<Value>: Sendable {
         self.isConstant = isConstant
     }
 
-    /// The string choices that `guides` allow, if any of them is a `.constant(_:)` or `.anyOf(_:)` guide.
+    /// Returns `node` with this guide applied after the ones that it already has.
     ///
-    /// As in Foundation Models, a constant takes precedence over `anyOf`,
-    /// and a later guide replaces an earlier one of the same kind.
-    static func stringChoices(of guides: [GenerationGuide<Value>]) -> (choices: [String], isConstant: Bool)? {
-        var constant: String?
-        var choices: [String]?
-        for guide in guides {
-            guard let guideChoices = guide.stringChoices else { continue }
-            if guide.isConstant {
-                constant = guideChoices.first
-            } else {
-                choices = guideChoices
+    /// As in Foundation Models, a later guide replaces an earlier one of the same kind,
+    /// but a constant takes precedence over `anyOf`.
+    /// A bound also replaces an earlier one of the other kind that it contradicts,
+    /// so guides that no number satisfies together still make a schema.
+    func constraining(_ node: GenerationSchema.Node) -> GenerationSchema.Node {
+        switch node {
+        case .string(var string):
+            if let stringChoices, isConstant || !string.isConstant {
+                string.enumChoices = stringChoices
+                string.isConstant = isConstant
             }
+            return .string(string)
+        case .number(.integer(let description, var bounds)):
+            if case .integer(let minimum)? = minimum { bounds = bounds.replacing(minimum: minimum) }
+            if case .integer(let maximum)? = maximum { bounds = bounds.replacing(maximum: maximum) }
+            return .number(.integer(description: description, bounds: bounds))
+        case .number(.floatingPoint(let description, var bounds)):
+            if case .floatingPoint(let minimum)? = minimum { bounds = bounds.replacing(minimum: minimum) }
+            if case .floatingPoint(let maximum)? = maximum { bounds = bounds.replacing(maximum: maximum) }
+            return .number(.floatingPoint(description: description, bounds: bounds))
+        case .array(var array):
+            if let minimumCount { array.minItems = minimumCount }
+            if let maximumCount { array.maxItems = maximumCount }
+            if let constrainItems { array.items = constrainItems(array.items) }
+            return .array(array)
+        case .object, .boolean, .null, .anyOf, .ref:
+            return node
         }
-        if let constant {
-            return ([constant], true)
-        }
-        return choices.map { ($0, false) }
     }
 }
 
@@ -272,7 +287,9 @@ extension GenerationGuide {
     /// Enforces a guide on the elements within the array.
     public static func element<Element>(_ guide: GenerationGuide<Element>) -> GenerationGuide<[Element]>
     where Value == [Element] {
-        GenerationGuide<[Element]>()
+        var elementGuide = GenerationGuide<[Element]>()
+        elementGuide.constrainItems = { guide.constraining($0) }
+        return elementGuide
     }
 }
 

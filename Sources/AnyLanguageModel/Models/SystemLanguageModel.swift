@@ -1399,6 +1399,12 @@
             return unique
         }
         func at(_ base: String, _ step: String) -> String { base.isEmpty ? step : "\(base).\(step)" }
+        // Only an object, a choice, and an enumeration have a name of their own. Any other named
+        // node, such as a definition that is a number, an array, or only a reference, is a
+        // one-choice `anyOf` that keeps the name, or the references to it are undefined.
+        func named(_ schema: FoundationModels.DynamicGenerationSchema) -> FoundationModels.DynamicGenerationSchema {
+            if let name { .init(name: name, description: node.description, anyOf: [schema]) } else { schema }
+        }
         switch node {
         case .object(let object):
             let objectName = claimName()
@@ -1427,22 +1433,22 @@
             if let pattern = string.pattern, let regex = try? Regex(pattern) {
                 guides.append(.pattern(regex))
             }
-            return .init(type: String.self, guides: guides)
+            return named(.init(type: String.self, guides: guides))
 
         case .number(.integer(_, let bounds)):
             var guides: [FoundationModels.GenerationGuide<Int>] = []
             if let minimum = bounds.minimum { guides.append(.minimum(minimum)) }
             if let maximum = bounds.maximum { guides.append(.maximum(maximum)) }
-            return .init(type: Int.self, guides: guides)
+            return named(.init(type: Int.self, guides: guides))
 
         case .number(.floatingPoint(_, let bounds)):
             var guides: [FoundationModels.GenerationGuide<Double>] = []
             if let minimum = bounds.minimum { guides.append(.minimum(minimum)) }
             if let maximum = bounds.maximum { guides.append(.maximum(maximum)) }
-            return .init(type: Double.self, guides: guides)
+            return named(.init(type: Double.self, guides: guides))
 
         case .boolean:
-            return .init(type: Bool.self)
+            return named(.init(type: Bool.self))
 
         case .anyOf(let nodes):
             // Before OS 26.4, Foundation Models has no null schema.
@@ -1472,26 +1478,18 @@
                 minimumElements: array.minItems,
                 maximumElements: array.maxItems
             )
-            // An array has no name of its own, so a named one is a one-choice `anyOf` that keeps
-            // the name, or the references to it are undefined.
-            if let name { return .init(name: name, anyOf: [schema]) }
-            return schema
+            return named(schema)
 
         case .ref(let typeName):
-            // A named definition that is only a reference, such as a one-choice `anyOf`, keeps its
-            // name, or the references to it are undefined.
-            if let name {
-                return .init(name: name, anyOf: [.init(referenceTo: typeName)])
-            }
-            return .init(referenceTo: typeName)
+            return named(.init(referenceTo: typeName))
 
         case .null:
             #if compiler(>=6.3) && !os(tvOS)
                 if #available(macOS 26.4, iOS 26.4, watchOS 27.0, visionOS 26.4, *) {
-                    return .null
+                    return named(.null)
                 }
             #endif
-            return .init(type: String.self)
+            return named(.init(type: String.self))
         }
     }
 

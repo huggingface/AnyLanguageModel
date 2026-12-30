@@ -16,6 +16,7 @@ private struct GuidedValue {
     @Guide(.range(1 ... 9)) var decimal: Decimal
     @Guide(.minimum(1), .maximum(9)) var optionalDecimal: Decimal?
     @Guide(.count(2)) var array: Array<Int>
+    @Guide(.maximumCount(3), .element(.range(1 ... 9))) var elements: [Int]?
     @Guide(.range(0 ... Limits.top)) var constant: Int
     @Guide(.maximum(1_000)) var grouped: Int
     @Guide(description: Limits.text) var described: Int
@@ -74,6 +75,12 @@ struct GuideSchemaTests {
         }
         #expect(array.minItems == 2)
         #expect(array.maxItems == 2)
+        guard case .array(let elements)? = try object().properties["elements"] else {
+            Issue.record("Expected an array schema")
+            return
+        }
+        #expect(elements.maxItems == 3)
+        #expect(elements.items == .number(.integer(description: nil, bounds: .closed(1 ... 9))))
     }
 
     @Test func descriptionsKeepTheirValue() throws {
@@ -95,6 +102,7 @@ struct GuideSchemaTests {
             decimal: 1,
             optionalDecimal: nil,
             array: [1, 2],
+            elements: nil,
             constant: 1,
             grouped: 1,
             described: 1,
