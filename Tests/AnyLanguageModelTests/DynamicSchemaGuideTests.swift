@@ -31,6 +31,17 @@ private struct Owner {
     @Guide(.count(2)) var others: [Pet]
 }
 
+/// A type whose schema is the one of another type.
+private struct Wrapper: Generable {
+    var pet: Pet
+
+    static var generationSchema: GenerationSchema { Pet.generationSchema }
+
+    init(_ content: GeneratedContent) throws { pet = try Pet(content) }
+
+    var generatedContent: GeneratedContent { pet.generatedContent }
+}
+
 /// A type whose own schema can't be made, because it never ends.
 @Generable
 private struct Tree {
@@ -185,6 +196,18 @@ struct DynamicSchemaGuideTests {
         // As in Foundation Models, a type that is a dependency can be referred to by its name.
         let reference = try GenerationSchema(root: .init(referenceTo: pet), dependencies: [.init(type: Owner.self)])
         #expect(reference.defs == Owner.generationSchema.defs)
+    }
+
+    @Test func typeCanHaveTheSchemaOfAnotherType() throws {
+        let pet = GenerationSchema.Node.ref(String(reflecting: Pet.self))
+        #expect(try root(Wrapper.self, []) == pet)
+        #expect(GenerationSchema.Property(name: "value", type: Wrapper.self).node == pet)
+    }
+
+    @Test func unionMembersCanHaveTheSchemaOfAnotherType() throws {
+        let schema = GenerationSchema(type: Placeholder.self, anyOf: [Wrapper.self, Int.self])
+        #expect(schema.root == .anyOf([.ref(String(reflecting: Pet.self)), .ref(String(reflecting: Int.self))]))
+        _ = try schema.inlinedJSONSchema()
     }
 
     /// An app that defines a schema with the name of a type means that schema.

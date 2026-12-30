@@ -569,9 +569,6 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
         var allDefs: [String: Node] = [:]
 
         for t in types {
-            let tName = String(reflecting: t)
-            members.append(.ref(tName))
-
             let tSchema = t.generationSchema
             for (defName, defNode) in tSchema.defs {
                 if let existing = allDefs[defName], existing != defNode {
@@ -580,10 +577,13 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
                 allDefs[defName] = defNode
             }
 
-            if case .ref(_) = tSchema.root {
-                // Already in defs
+            // The definition can have another name than the type, as in a property.
+            if case .ref = tSchema.root {
+                members.append(tSchema.root)
             } else {
+                let tName = String(reflecting: t)
                 allDefs[tName] = tSchema.root
+                members.append(.ref(tName))
             }
         }
 
@@ -960,15 +960,15 @@ extension GenerationSchema {
                     return (constrained(.array(updatedArrayNode)), schema.defs)
                 }
 
-                let typeName = String(reflecting: Value.self)
-
-                var deps = schema.defs
-                if case .ref(_) = schema.root {
-                    // Already a ref
-                } else {
-                    deps[typeName] = schema.root
+                // The definition can have another name than the type,
+                // when the type's schema is the schema of another type or a dynamic one.
+                if case .ref = schema.root {
+                    return (schema.root, schema.defs)
                 }
 
+                let typeName = String(reflecting: Value.self)
+                var deps = schema.defs
+                deps[typeName] = schema.root
                 return (.ref(typeName), deps)
             }
         }
