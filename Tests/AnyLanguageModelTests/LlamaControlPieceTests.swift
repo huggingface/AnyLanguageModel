@@ -7,11 +7,11 @@ import Testing
     import LlamaSwift
 
     /// Tests which control tokens a request shows,
-    /// with a small vocabulary that marks tool-call markup as control tokens.
+    /// and which end a response, with a small vocabulary that marks tool-call markup as control tokens.
     @Suite("LlamaLanguageModel control pieces")
     struct LlamaControlPieceTests {
         private static let controlPieces = [
-            "<tool_call>", "</tool_call>", "<function", "</function>", "<param", "</param>", "<|im_end|>",
+            "<tool_call>", "</tool_call>", "<function", "</function>", "<param", "</param>", "<|im_end|>", "<turn|>",
         ]
 
         @Test func requestWithoutToolsDropsControlTokens() throws {
@@ -31,10 +31,29 @@ import Testing
             #expect(pieces == expected)
         }
 
+        /// Gemma 4 ends its turns with `<turn|>`, which isn't the end token of the vocabulary.
+        @Test func everyTokenThatEndsATurnEndsAResponse() throws {
+            try withVocabulary { _, vocab in
+                let tokens = LlamaLanguageModel.endOfGenerationTokens(in: vocab)
+                let texts = tokens.map { String(cString: llama_vocab_get_text(vocab, llama_token($0))) }
+                #expect(Set(texts) == ["</s>", "<|im_end|>", "<turn|>"])
+            }
+        }
+
         /// Renders every control token and one normal token.
         private func renderedPieces(
             _ render: (LlamaLanguageModel, OpaquePointer, llama_token) -> [UInt8]?
         ) throws -> [String] {
+            try withVocabulary { model, vocab in
+                (3 ..< llama_vocab_n_tokens(vocab)).compactMap { token in
+                    render(model, vocab, token).map { String(decoding: $0, as: UTF8.self) }
+                }
+            }
+        }
+
+        private func withVocabulary<Result>(
+            _ body: (LlamaLanguageModel, OpaquePointer) throws -> Result
+        ) throws -> Result {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).gguf")
             defer { try? FileManager.default.removeItem(at: url) }
             try writeVocabulary(to: url)
@@ -46,10 +65,7 @@ import Testing
             defer { llama_model_free(vocabularyModel) }
             let vocab = try #require(llama_model_get_vocab(vocabularyModel))
 
-            let model = LlamaLanguageModel(modelPath: url.path)
-            return (3 ..< llama_vocab_n_tokens(vocab)).compactMap { token in
-                render(model, vocab, token).map { String(decoding: $0, as: UTF8.self) }
-            }
+            return try body(LlamaLanguageModel(modelPath: url.path), vocab)
         }
 
         private func writeVocabulary(to url: URL) throws {

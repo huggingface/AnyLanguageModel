@@ -1768,6 +1768,13 @@ import Foundation
             )
         }
 
+        /// The tokens that end a response.
+        ///
+        /// Some vocabularies, like Gemma 4's, name the token that ends a turn neither as EOS nor as EOT.
+        static func endOfGenerationTokens(in vocab: OpaquePointer) -> Set<Int> {
+            Set((0 ..< llama_vocab_n_tokens(vocab)).filter { llama_vocab_is_eog(vocab, $0) }.map(Int.init))
+        }
+
         private struct LlamaTokenBackend: TokenBackend {
             let context: OpaquePointer
             let vocab: OpaquePointer
@@ -1777,6 +1784,7 @@ import Foundation
             let tokenToTextFn: (Int) -> String?
             let tokensExcludedFromRepetitionPenalty: Set<Int>
             let endTokens: Set<Int>
+            let turnEndTokens: Set<Int>
 
             var position: Int32
             var remainingTokens: Int
@@ -1812,15 +1820,12 @@ import Foundation
                     self.endTokens = [self.eosToken, endOfTurnToken]
                 }
 
+                self.turnEndTokens = LlamaLanguageModel.endOfGenerationTokens(in: vocab)
                 self.tokenToTextFn = tokenToTextFn
                 self.tokensExcludedFromRepetitionPenalty = Self.buildTokensExcludedFromRepetitionPenalty(
                     vocabSize: vocabSize,
                     tokenToText: tokenToTextFn
                 )
-            }
-
-            var turnEndTokens: Set<Int> {
-                Set([llama_vocab_eos(vocab), llama_vocab_eot(vocab)].filter { $0 != LLAMA_TOKEN_NULL }.map(Int.init))
             }
 
             func isSpecialToken(_ token: Int) -> Bool {
