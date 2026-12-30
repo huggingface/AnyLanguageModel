@@ -1001,6 +1001,38 @@ the latest value is kept for each metadata key.
 > [Foundation Models 27 usage API](https://developer.apple.com/documentation/foundationmodels/languagemodelsession/usage-swift.struct).
 > `Codable` and `Equatable` support are AnyLanguageModel extensions.
 
+### Token Limits
+
+A model stops when its reply reaches the token limit of the request:
+`maximumResponseTokens`, or the most the provider lets a response take.
+Text that's cut off there is still an answer,
+and `reachedTokenLimit` says that it isn't all of it:
+
+```swift
+let options = GenerationOptions(maximumResponseTokens: 256)
+let response = try await session.respond(to: "Tell me a story", options: options)
+if response.reachedTokenLimit {
+    // The story stops partway. Ask for the rest, or raise the limit.
+}
+```
+
+A streamed response's snapshots have the same property,
+which is `true` from the snapshot that ends the reply.
+A reply that isn't usable when it's cut off, such as a structured response without its end,
+throws `LanguageModelSession.GenerationError.decodingFailure` instead,
+and the error's context says that the limit is the reason:
+
+```swift
+do {
+    let recipe = try await session.respond(to: "A recipe for bread", generating: Recipe.self, options: options)
+} catch LanguageModelSession.GenerationError.decodingFailure(let context) where context.reachedTokenLimit {
+    // Raise the limit and ask again.
+}
+```
+
+The OpenAI, Open Responses, Anthropic, Gemini, and Ollama models report it.
+It's `false` when the model finished and when the provider doesn't say.
+
 ### HTTP Transport
 
 The remote models
@@ -1361,6 +1393,8 @@ say which API they follow.
 - `Usage` and the `usage` properties:
   [token usage](#token-usage),
   which follows the Foundation Models 27 API.
+- `reachedTokenLimit` on a response, a snapshot, and an error's context:
+  whether a reply stopped at its [token limit](#token-limits).
 - `DynamicInstructions`, its builder, and `LanguageModelSession.init(model:dynamicInstructions:history:)`:
   [dynamic instructions](#dynamic-instructions),
   which follow the Foundation Models 27 API.

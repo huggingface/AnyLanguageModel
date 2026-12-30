@@ -545,6 +545,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         var earlierText = ""
         // The text of the final round alone.
         var roundText = ""
+        var reachedTokenLimit = false
         var inFlightMessages: [OpenAIMessage] = []
 
         let toolRounds = session.toolRoundLimit(for: "OpenAI", options: options)
@@ -680,6 +681,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             if let reasoning { entries.append(.reasoning(reasoning)) }
             roundText = choice.message.content ?? ""
             text = earlierText + roundText
+            reachedTokenLimit = choice.finishReason == "length"
             break
         }
 
@@ -689,7 +691,8 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 rawContent: GeneratedContent(text),
                 transcriptEntries: ArraySlice(entries),
                 requests: usage,
-                providerMetadata: responseContentMetadata(text, roundText: roundText)
+                providerMetadata: responseContentMetadata(text, roundText: roundText),
+                reachedTokenLimit: reachedTokenLimit
             )
         }
 
@@ -699,7 +702,8 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             content: content,
             rawContent: generatedContent,
             transcriptEntries: ArraySlice(entries),
-            requests: usage
+            requests: usage,
+            reachedTokenLimit: reachedTokenLimit
         )
     }
 
@@ -720,6 +724,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         var earlierText = ""
         // The text of the final round, which replay sends as the response.
         var roundText = ""
+        var reachedTokenLimit = false
         var structuredText: String?
         var inFlightMessages: [OpenAIMessage] = []
 
@@ -788,6 +793,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
 
             let toolCalls = extractToolCallsFromOutput(resp.output)
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
+            reachedTokenLimit = resp.cutOffReason == "max_output_tokens"
             if resp.status == "failed" {
                 throw OpenAILanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
             }
@@ -862,7 +868,8 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 rawContent: GeneratedContent(text),
                 transcriptEntries: ArraySlice(entries),
                 requests: usage,
-                providerMetadata: responseContentMetadata(text, roundText: roundText)
+                providerMetadata: responseContentMetadata(text, roundText: roundText),
+                reachedTokenLimit: reachedTokenLimit
             )
         }
 
@@ -873,7 +880,8 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 content: content,
                 rawContent: generatedContent,
                 transcriptEntries: ArraySlice(entries),
-                requests: usage
+                requests: usage,
+                reachedTokenLimit: reachedTokenLimit
             )
         }
         throw OpenAILanguageModelError.noResponseGenerated
@@ -1027,6 +1035,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 case .completed(let response, let isIncomplete):
                                     state.usage.merge(response?.usage?.reportedUsage)
                                     roundCutOffReason = response?.cutOffReason ?? (isIncomplete ? "incomplete" : nil)
+                                    state.reachedTokenLimit = roundCutOffReason == "max_output_tokens"
                                     refusal.recordCompletedOutput(response?.output)
                                     if refusal.message != nil {
                                         if !state.usage.isEmpty {
@@ -1094,6 +1103,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 state.usage.merge(chunk.usage?.reportedUsage)
                                 let choice = chunk.choices.first { !hasSeveralCompletions || ($0.index ?? 0) == 0 }
                                 finishReason = choice?.finishReason ?? finishReason
+                                if choice?.finishReason != nil { state.reachedTokenLimit = finishReason == "length" }
                                 let delta = choice?.delta
                                 if let piece = delta?.content { state.text += piece }
                                 if let piece = delta?.refusal { roundRefusal += piece }
@@ -1101,7 +1111,9 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 for toolCallDelta in delta?.toolCalls ?? [] {
                                     calls.append(toolCallDelta)
                                 }
-                                if delta?.content?.isEmpty == false || chunk.usage?.reportedUsage != nil {
+                                if delta?.content?.isEmpty == false || chunk.usage?.reportedUsage != nil
+                                    || choice?.finishReason != nil
+                                {
                                     let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                     if let snapshot = state.snapshot(providerMetadata: metadata) {
                                         continuation.yield(snapshot)

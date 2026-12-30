@@ -673,6 +673,8 @@ struct IncompleteReplyTests {
                 ("content_filter", .decodingFailure(let context)),
                 (provider.limitReason, .decodingFailure(let context)):
                 #expect(context.debugDescription.contains(reason))
+                // Only the limit of the request is one that the caller can raise.
+                #expect(context.reachedTokenLimit == (reason == provider.limitReason))
             default:
                 Issue.record("Unexpected error for \(reason): \(error)")
             }
@@ -864,12 +866,32 @@ struct IncompleteReplyTests {
         ])
         let session = LanguageModelSession(model: provider.model(transport))
         let options = GenerationOptions(maximumResponseTokens: 5)
-        let text =
+        let response =
             if streaming {
-                try await session.streamResponse(to: "Hi", options: options).collect().content
+                try await session.streamResponse(to: "Hi", options: options).collect()
             } else {
-                try await session.respond(to: "Hi", options: options).content
+                try await session.respond(to: "Hi", options: options)
             }
-        #expect(text == "Once upon")
+        #expect(response.content == "Once upon")
+        // The text is an answer, and the response says that it isn't all of it.
+        #expect(response.reachedTokenLimit)
+    }
+
+    /// The limit that Anthropic applies by itself is one that the caller can raise too.
+    @Test(arguments: [false, true])
+    func saysThatTextReachedAnthropicsOwnLimit(streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.textReply(.anthropic, "Once upon", cutOffFor: "max_tokens", streaming: streaming)
+        ])
+        let session = LanguageModelSession(model: Provider.anthropic.model(transport))
+
+        let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
+            try await Self.answer(from: session, streaming: streaming)
+        }
+        guard case .decodingFailure(let context) = error else {
+            Issue.record("Unexpected error: \(error)")
+            return
+        }
+        #expect(context.reachedTokenLimit)
     }
 }

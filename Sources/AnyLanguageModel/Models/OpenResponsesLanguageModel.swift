@@ -620,6 +620,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             case .completed(let response, let isIncomplete):
                                 state.usage.merge(response?.usage?.reportedUsage)
                                 cutOffReason = response?.cutOffReason ?? (isIncomplete ? "incomplete" : nil)
+                                state.reachedTokenLimit = cutOffReason == "max_output_tokens"
                                 refusal.recordCompletedOutput(response?.output)
                                 if refusal.message != nil {
                                     if !state.usage.isEmpty {
@@ -749,6 +750,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
         var earlierText = ""
         // The text of the final round, which replay sends as the response.
         var roundText = ""
+        var reachedTokenLimit = false
         var structuredText: String?
         var inFlightMessages: [OpenResponsesMessage] = []
         let url = baseURL.appendingPathComponent("responses")
@@ -813,6 +815,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
 
             let toolCalls = extractToolCallsFromOutput(resp.output)
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
+            reachedTokenLimit = resp.cutOffReason == "max_output_tokens"
             if resp.status == "failed" {
                 throw OpenResponsesLanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
             }
@@ -886,7 +889,8 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                 rawContent: GeneratedContent(text),
                 transcriptEntries: ArraySlice(entries),
                 requests: usage,
-                providerMetadata: responseContentMetadata(text, roundText: roundText)
+                providerMetadata: responseContentMetadata(text, roundText: roundText),
+                reachedTokenLimit: reachedTokenLimit
             )
         }
         if let structuredText {
@@ -896,7 +900,8 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                 content: content,
                 rawContent: generatedContent,
                 transcriptEntries: ArraySlice(entries),
-                requests: usage
+                requests: usage,
+                reachedTokenLimit: reachedTokenLimit
             )
         }
         throw OpenResponsesLanguageModelError.noResponseGenerated

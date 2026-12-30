@@ -13,6 +13,8 @@ struct StreamingResponseState<Content: Generable> {
     }
     /// The part of the current round's usage that's counted.
     private var countedUsage = LanguageModelSession.Usage.zero
+    /// Whether the provider said the current round's request stopped at its token limit.
+    var reachedTokenLimit = false
     /// The usage of the rounds before the current one.
     private var earlierRequests = RequestsUsage()
 
@@ -53,6 +55,7 @@ struct StreamingResponseState<Content: Generable> {
         else { return nil }
         snapshot.transcriptEntries = ArraySlice(entries)
         snapshot.providerMetadata = providerMetadata
+        snapshot.reachedTokenLimit = reachedTokenLimit
         return snapshot
     }
 
@@ -101,6 +104,7 @@ struct StreamingResponseState<Content: Generable> {
         earlierRequests.append(usage.value)
         usage = ReportedUsage()
         countedUsage = .zero
+        reachedTokenLimit = false
         earlierText = responseText
         text = ""
     }

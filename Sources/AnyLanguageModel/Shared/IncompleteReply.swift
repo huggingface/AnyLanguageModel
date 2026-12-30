@@ -49,7 +49,10 @@ func incompleteReplyError(provider: String, reason: String) -> LanguageModelSess
         ? "Raise the token limit, such as maximumResponseTokens in the generation options."
         : "Try again, or change the prompt."
     return .decodingFailure(
-        .init(debugDescription: "The \(provider) reply isn't complete (\(reason)). \(suggestion)")
+        .init(
+            debugDescription: "The \(provider) reply isn't complete (\(reason)). \(suggestion)",
+            reachedTokenLimit: requestLimitReasons.contains(reason)
+        )
     )
 }
 
