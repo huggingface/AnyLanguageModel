@@ -1028,7 +1028,31 @@ import Foundation
         ///
         /// Tests use this to run generation with a scripted model and tokenizer.
         internal func insertIntoCache(_ context: ModelContext) {
-            modelCache.insert(context, for: directory?.absoluteString ?? modelId)
+            modelCache.insert(Self.addingTurnEndTokens(to: context), for: directory?.absoluteString ?? modelId)
+        }
+
+        /// Adds the tokens that end a turn to the end tokens in the configuration of `context`.
+        ///
+        /// Some copies of models, such as Gemma 3 1B and Phi-3 mini, name only the end of a text there,
+        /// and would go on after their turn until the token limit.
+        /// Text responses, tool calls, and structured responses all read the configuration.
+        private static func addingTurnEndTokens(to context: ModelContext) -> ModelContext {
+            var context = context
+            let tokenizer = context.tokenizer
+            context.configuration.eosTokenIds.formUnion(
+                turnEndTokens { token in
+                    // Some tokenizers return the unknown token's ID for a token that they don't have.
+                    guard let id = tokenizer.convertTokenToId(token), tokenizer.convertIdToToken(id) == token
+                    else { return nil }
+                    // An `<|end|>` that isn't a control token can end a part of the turn,
+                    // such as the thought, with the answer after it.
+                    if token == "<|end|>", !tokenizer.decode(tokenIds: [id], skipSpecialTokens: true).isEmpty {
+                        return nil
+                    }
+                    return id
+                }
+            )
+            return context
         }
 
         /// Get or load model context with caching
@@ -1038,23 +1062,23 @@ import Foundation
             return try await modelCache.context(for: key) {
                 // mlx-swift-lm 3 requires explicit downloader and tokenizer loaders,
                 // macros resolve them to be backed by HubClient, AutoTokenizer.
+                let context: ModelContext
                 if let directory {
-                    return try await loadModel(from: directory, using: #huggingFaceTokenizerLoader())
-                }
-
-                if let hub {
-                    return try await loadModel(
+                    context = try await loadModel(from: directory, using: #huggingFaceTokenizerLoader())
+                } else if let hub {
+                    context = try await loadModel(
                         from: #hubDownloader(hub),
                         using: #huggingFaceTokenizerLoader(),
                         id: modelId
                     )
+                } else {
+                    context = try await loadModel(
+                        from: #hubDownloader(),
+                        using: #huggingFaceTokenizerLoader(),
+                        id: modelId
+                    )
                 }
-
-                return try await loadModel(
-                    from: #hubDownloader(),
-                    using: #huggingFaceTokenizerLoader(),
-                    id: modelId
-                )
+                return Self.addingTurnEndTokens(to: context)
             }
         }
 

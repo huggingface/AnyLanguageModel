@@ -111,6 +111,8 @@
     ///   - pause: When set, stops the model in its first pass.
     ///   - prefillPause: When set, stops the model before its first pass evaluates the prompt.
     ///   - seesImages: Whether the scripted model is a vision model, whose template loads each image.
+    ///   - turnEnd: When set, a token that ends the model's turns instead of its end token,
+    ///     and that its configuration doesn't name.
     ///   - onDeinit: Runs when nothing uses the scripted model any longer.
     func makeScriptedMLXModel(
         outputs: [String],
@@ -121,9 +123,11 @@
         pause: ScriptedMLXPause? = nil,
         prefillPause: ScriptedMLXPause? = nil,
         seesImages: Bool = false,
+        turnEnd: ScriptedTurnEnd? = nil,
         onDeinit: @escaping @Sendable () -> Void = {}
     ) -> (model: MLXLanguageModel, log: ScriptedMLXLog) {
         let log = ScriptedMLXLog()
+        let end = turnEnd == nil ? ScriptedTokenizer.endOfTurn : ScriptedTokenizer.turnEnd
         let context = ModelContext(
             configuration: ModelConfiguration(
                 id: "scripted",
@@ -132,7 +136,7 @@
                 reasoningConfig: reasoning
             ),
             model: (seesImages ? ScriptedVisionModel.self : ScriptedModel.self).init(
-                outputs: outputs.map { scriptedTokens($0) + [ScriptedTokenizer.endOfTurn] },
+                outputs: outputs.map { scriptedTokens($0) + [end] },
                 rewindLimit: rewindLimit,
                 log: log,
                 pause: pause,
@@ -140,11 +144,18 @@
                 onDeinit: onDeinit
             ),
             processor: ScriptedTemplate(generationPrompt: generationPrompt, seesImages: seesImages, log: log),
-            tokenizer: ScriptedTokenizer()
+            tokenizer: ScriptedTokenizer(turnEnd: turnEnd)
         )
         let model = replaced ?? MLXLanguageModel(modelId: "scripted-\(UUID().uuidString)", memoryManager: .shared)
         model.insertIntoCache(context)
         return (model, log)
+    }
+
+    /// A token that ends the turns of a scripted MLX model, but isn't in its configuration.
+    struct ScriptedTurnEnd {
+        var text: String
+        /// Whether the token is a control token, which decoded text can leave out.
+        var isControl = true
     }
 
     private func scriptedTokens(_ text: String) -> [Int] { text.utf8.map(Int.init) }
@@ -187,7 +198,10 @@
     private struct ScriptedTokenizer: MLXLMCommon.Tokenizer {
         static let endOfTurn = 256
         static let endOfTurnText = "<end>"
+        static let turnEnd = 257
         static let vocabularySize = 258
+
+        var turnEnd: ScriptedTurnEnd?
 
         var bosToken: String? { nil }
         var eosToken: String? { Self.endOfTurnText }
@@ -195,15 +209,22 @@
         var eosTokenId: Int? { Self.endOfTurn }
 
         func encode(text: String, addSpecialTokens: Bool) -> [Int] { scriptedTokens(text) }
-        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { scriptedText(tokenIds) }
+        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+            guard let turnEnd, !(skipSpecialTokens && turnEnd.isControl) else { return scriptedText(tokenIds) }
+            return tokenIds.split(separator: Self.turnEnd, omittingEmptySubsequences: false)
+                .map { scriptedText(Array($0)) }
+                .joined(separator: turnEnd.text)
+        }
 
         func convertTokenToId(_ token: String) -> Int? {
             if token == Self.endOfTurnText { return Self.endOfTurn }
+            if token == turnEnd?.text { return Self.turnEnd }
             return token.utf8.count == 1 ? token.utf8.first.map(Int.init) : nil
         }
 
         func convertIdToToken(_ id: Int) -> String? {
-            UInt8(exactly: id).map { String(decoding: [$0], as: UTF8.self) }
+            if id == Self.turnEnd { return turnEnd?.text }
+            return UInt8(exactly: id).map { String(decoding: [$0], as: UTF8.self) }
         }
 
         func applyChatTemplate(
