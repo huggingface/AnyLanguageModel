@@ -376,6 +376,19 @@ struct RecursiveTypeSchemaTests {
         try expectComplete(taken)
     }
 
+    @Test func thePromptHasTheDefinitions() throws {
+        let tree = name(Recursive.Tree.self)
+        for (schema, header) in [
+            (Recursive.Tree.generationSchema, "object schema (A part of a tree)"),
+            ([Recursive.Tree].generationSchema, "array schema"),
+        ] {
+            let prompt = schema.schemaPrompt()
+            #expect(prompt.contains(header), "\(prompt)")
+            #expect(prompt.contains("$defs"))
+            #expect(prompt.contains(tree))
+        }
+    }
+
     @Test func aSchemaWithoutReferencesIsNotPossible() {
         let tree = name(Recursive.Tree.self)
         for schema in [Recursive.Tree.generationSchema, [Recursive.Tree].generationSchema] {
@@ -383,6 +396,8 @@ struct RecursiveTypeSchemaTests {
                 try schema.inlinedJSONSchema()
             }
         }
+        let message = GenerationSchema.InliningError.recursiveReference(tree).localizedDescription
+        #expect(message.contains("contains itself"))
     }
 
     // MARK: - Values
