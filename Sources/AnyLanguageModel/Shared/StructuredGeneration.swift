@@ -407,6 +407,13 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     private static var maxDecimalTokenLimit: Int { 32 }
     /// The largest part of the token budget to keep free for long numbers, as a divisor.
     private static var numberMarginDivisor: Int { 16 }
+    /// The number of open arrays and objects from which the model gets only what the schema requires.
+    ///
+    /// In a schema that contains itself, a model can open one level after another until the tokens run out.
+    /// What reads the JSON recurses for each level, and overflows the stack of a concurrency thread
+    /// at about 200 levels in a debug build.
+    /// This leaves room for required values below ``JSONCompleter/maximumDepth``.
+    private static var maximumNesting: Int { 100 }
 
     /// Includes sampled content and forced syntax decoded through the backend.
     var generatedTokenCount: Int { backend.totalTokenBudget - backend.remainingTokens }
@@ -441,6 +448,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     private var extraItemTokens: [(items: GenerationSchema.Node, tokens: Int)] = []
     /// The tokens that the current value, with what is optional in it, can use.
     private var availableTokens: Int { backend.remainingTokens - reservedTokens - numberMargin }
+    /// The number of arrays and objects that are open.
+    private var nesting = 0
+    /// The tokens for the parts of a value that the schema doesn't require, such as another item of an array.
+    private var optionalTokens: Int { nesting < Self.maximumNesting ? availableTokens : 0 }
 
     /// Creates a constrained JSON generator.
     ///
@@ -842,7 +853,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         case .object(let objectNode):
             return try await generateObject(objectNode)
         case .array(let arrayNode):
-            return try await generateArray(arrayNode)
+            nesting += 1
+            let output = try await generateArray(arrayNode)
+            nesting -= 1
+            return output
         case .string(let stringNode):
             return try await generateString(stringNode)
         case .number(let numberNode):
@@ -855,6 +869,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             guard let referenced = schema.defs[typeName] else {
                 throw ConstrainedGenerationError.missingReference(typeName)
             }
+            // A definition that is only a reference can lead back to itself.
+            if case .ref = referenced { return try await generateAnyOf([referenced]) }
             return try await generateNode(referenced)
         case .anyOf(let variants):
             guard !variants.isEmpty else {
@@ -902,7 +918,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         of node: GenerationSchema.Node,
         leaving reserve: Int = 0
     ) throws -> [GenerationSchema.Node] {
-        let tokens = try max(sizes.size(of: node), availableTokens - reserve)
+        let tokens = try max(sizes.size(of: node), optionalTokens - reserve)
         return try flattenedVariants([node]).filter { try sizes.size(of: $0) <= tokens }
     }
 
@@ -995,6 +1011,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         // properties. For schemas with no required properties that makes `{}`
         // reachable (schema-valid, and what the model asked for) — a visible
         // behaviour change for such schemas.
+        nesting += 1
+        defer { nesting -= 1 }
         var live = Array(variants.indices)
         var emittedKeys = Set<String>()
         var output = try await emit("{")
@@ -1024,7 +1042,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
         while true {
             // A string that several variants share can leave too few tokens for the larger ones.
-            let tokens = max(availableTokens, live.map(tokensToFinish).min() ?? 1)
+            let tokens = max(optionalTokens, live.map(tokensToFinish).min() ?? 1)
             live = live.filter { tokensToFinish($0) <= tokens }
 
             let closable = live.filter { index in
@@ -1036,7 +1054,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             // An optional key is offered when its typical value fits before the required structure of its variant.
             var keysByVariant: [Int: Set<String>] = [:]
             for index in live {
-                let spareTokens = availableTokens - tokensToFinish(index)
+                let spareTokens = optionalTokens - tokensToFinish(index)
                 for (key, size) in sizesByKey[index] where !emittedKeys.contains(key) {
                     let isRequired = variants[index].required.contains(key)
                     if isRequired || size <= spareTokens {
@@ -1323,7 +1341,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
             let canClose = count >= minItems
             // Another item is offered when a typical one fits with its comma and the closing bracket.
-            if canClose, availableTokens < itemTokens + extraItemTokens[extra].tokens + (count > 0 ? 1 : 0) {
+            if canClose, optionalTokens < itemTokens + extraItemTokens[extra].tokens + (count > 0 ? 1 : 0) {
                 break
             }
 
@@ -1459,17 +1477,9 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             let starts = numberNode.isInteger ? tokens.integerContent : tokens.decimalStarts
             let canBeNegative = StructuredGenerationNumber(node: numberNode).canStart(with: "-")
             return canBeNegative ? starts.union(tokens.spacedSigns) : starts
-        case .ref(let typeName):
-            guard let referenced = schema.defs[typeName] else {
-                throw ConstrainedGenerationError.missingReference(typeName)
-            }
-            return try itemStartTokens(for: referenced)
-        case .anyOf(let variants):
-            var starts = Set<Int>()
-            for variant in variants {
-                starts.formUnion(try itemStartTokens(for: variant))
-            }
-            return starts
+        case .ref, .anyOf:
+            // A definition can lead back to itself, so this doesn't follow the references one by one.
+            return try flattenedVariants([node]).reduce(into: []) { $0.formUnion(try itemStartTokens(for: $1)) }
         }
     }
 
