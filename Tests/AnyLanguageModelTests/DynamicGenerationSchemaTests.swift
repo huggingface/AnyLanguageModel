@@ -69,12 +69,20 @@ struct DynamicGenerationSchemaTests {
         let decimalSchema = DynamicGenerationSchema(type: Decimal.self)
         let referenceSchema = DynamicGenerationSchema(type: GeneratedContent.self)
 
-        if case .scalar(.bool) = boolSchema.body {} else { Issue.record("Expected bool scalar mapping") }
-        if case .scalar(.string) = stringSchema.body {} else { Issue.record("Expected string scalar mapping") }
-        if case .scalar(.integer) = intSchema.body {} else { Issue.record("Expected integer scalar mapping") }
-        if case .scalar(.number) = floatSchema.body {} else { Issue.record("Expected float number mapping") }
-        if case .scalar(.number) = doubleSchema.body {} else { Issue.record("Expected double number mapping") }
-        if case .scalar(.decimal) = decimalSchema.body {} else { Issue.record("Expected decimal mapping") }
+        for (schema, expected) in [
+            (boolSchema, Bool.generationSchema),
+            (stringSchema, String.generationSchema),
+            (intSchema, Int.generationSchema),
+            (floatSchema, Float.generationSchema),
+            (doubleSchema, Double.generationSchema),
+            (decimalSchema, Decimal.generationSchema),
+        ] {
+            guard case .scalar(let makeNode) = schema.body else {
+                Issue.record("Expected a scalar for \(expected)")
+                continue
+            }
+            #expect(makeNode(nil) == expected.root)
+        }
 
         if case .reference(let name) = referenceSchema.body {
             #expect(name.contains("GeneratedContent"))

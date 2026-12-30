@@ -12,19 +12,11 @@ public struct DynamicGenerationSchema: Sendable {
         case anyOf(name: String?, description: String?, choices: [DynamicGenerationSchema])
         case stringEnum(name: String?, description: String?, choices: [String])
         case array(item: DynamicGenerationSchema, min: Int?, max: Int?)
-        case scalar(Scalar)
-        case reference(String)
-    }
-
-    internal enum Scalar: Sendable {
-        case bool
-        case string
-        /// A string that `.constant(_:)` or `.anyOf(_:)` guides constrain to `choices`.
-        case guidedString(choices: [String], isConstant: Bool)
-        case number
-        case integer
-        case decimal
+        /// A Boolean, string, or number,
+        /// from a function that makes its node with a description.
+        case scalar(@Sendable (_ description: String?) -> GenerationSchema.Node)
         case null
+        case reference(String)
     }
 
     internal let body: Body
@@ -33,7 +25,7 @@ public struct DynamicGenerationSchema: Sendable {
         switch body {
         case .object(let name, _, _), .anyOf(let name, _, _), .stringEnum(let name, _, _):
             return name
-        case .array, .scalar, .reference:
+        case .array, .scalar, .null, .reference:
             return nil
         }
     }
@@ -117,25 +109,19 @@ public struct DynamicGenerationSchema: Sendable {
     /// - Parameters:
     ///   - type: A `Generable` type
     ///   - guides: Generation guides to apply to this `DynamicGenerationSchema`.
+    ///     They have the same effect as in a ``Guide(description:_:)`` attribute:
+    ///     when several guides set the same bound, the last one applies.
+    ///     A `pattern` guide has no effect.
     public init<Value>(
         type: Value.Type,
         guides: [GenerationGuide<Value>] = []
     ) where Value: Generable {
-        // Map to scalar types
-        if type == Bool.self {
-            self.body = .scalar(.bool)
-        } else if type == String.self {
-            if let (choices, isConstant) = GenerationGuide.stringChoices(of: guides) {
-                self.body = .scalar(.guidedString(choices: choices, isConstant: isConstant))
-            } else {
-                self.body = .scalar(.string)
+        if type == Bool.self || type == String.self || type == Int.self
+            || type == Float.self || type == Double.self || type == Decimal.self
+        {
+            self.body = .scalar { description in
+                GenerationSchema.Property.buildNode(for: type, description: description, guides: guides).0
             }
-        } else if type == Int.self {
-            self.body = .scalar(.integer)
-        } else if type == Float.self || type == Double.self {
-            self.body = .scalar(.number)
-        } else if type == Decimal.self {
-            self.body = .scalar(.decimal)
         } else {
             // Complex type - create a reference
             let typeName = String(reflecting: Value.self)
@@ -165,7 +151,7 @@ public struct DynamicGenerationSchema: Sendable {
     /// let schema = try GenerationSchema(root: nullablePerson, dependencies: [])
     /// ```
     public static var null: DynamicGenerationSchema {
-        DynamicGenerationSchema(body: .scalar(.null))
+        DynamicGenerationSchema(body: .null)
     }
 
     private init(body: Body) {

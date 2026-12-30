@@ -732,36 +732,11 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
                 ArrayNode(description: dynamicProp?.description, items: itemNode, minItems: min, maxItems: max)
             )
 
-        case .scalar(let scalar):
-            switch scalar {
-            case .bool:
-                return .boolean
-            case .null:
-                return .null
-            case .string:
-                return .string(StringNode(description: dynamicProp?.description, pattern: nil, enumChoices: nil))
-            case .guidedString(let choices, let isConstant):
-                return .string(
-                    StringNode(
-                        description: dynamicProp?.description,
-                        pattern: nil,
-                        enumChoices: choices,
-                        isConstant: isConstant
-                    )
-                )
-            case .number:
-                return .number(
-                    .floatingPoint(description: dynamicProp?.description, bounds: .unbounded)
-                )
-            case .integer:
-                return .number(
-                    .integer(description: dynamicProp?.description, bounds: .unbounded)
-                )
-            case .decimal:
-                return .number(
-                    .floatingPoint(description: dynamicProp?.description, bounds: .unbounded)
-                )
-            }
+        case .scalar(let makeNode):
+            return makeNode(dynamicProp?.description)
+
+        case .null:
+            return .null
 
         case .reference(let name):
             return .ref(name)
@@ -952,7 +927,7 @@ extension GenerationSchema {
             self.deps = [:]
         }
 
-        private static func buildNode<Value: Generable>(
+        static func buildNode<Value: Generable>(
             for type: Value.Type,
             description: String?,
             guides: [GenerationGuide<Value>]
