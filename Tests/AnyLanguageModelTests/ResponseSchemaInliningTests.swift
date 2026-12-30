@@ -196,6 +196,7 @@ struct ResponseSchemaInliningTests {
         (#"{"type":"integer","minimum":1,"maximum":5}"#, "integer"),
         (#"{"description":"The price in cents","type":"integer"}"#, "integer"),
         (#"{"description":"A share","maximum":0.5,"type":"number"}"#, "number"),
+        (#"{"description":"The speed in km/h","type":"number"}"#, "number"),
     ])
     func oneValueKeepsItsDescriptionAndRange(json: String, type: String) throws {
         let prompt = try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8)).schemaPrompt()
@@ -203,6 +204,7 @@ struct ResponseSchemaInliningTests {
         #expect(header == "Respond with only the \(type). It must match this schema:")
         let said = try JSONDecoder().decode(JSONValue.self, from: Data(schema.utf8))
         #expect(try said == JSONDecoder().decode(JSONValue.self, from: Data(json.utf8)))
+        #expect(!schema.contains("\\"))
     }
 
     /// OpenAI gets the value in an object, so the prompt still asks for the object. Gemini gets the value alone.

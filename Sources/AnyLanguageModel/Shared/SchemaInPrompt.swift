@@ -18,8 +18,9 @@ extension GenerationSchema {
     }
 
     /// The schema in words. One number or Boolean without a description or range needs no more,
-    /// also when it can be null. Any other schema comes with its JSON Schema: inlined, as a model reads it best, or, when it
-    /// can't be, as a recursive schema can't, as it's encoded, with its definitions.
+    /// also when it can be null. Any other schema comes with its JSON Schema: inlined,
+    /// as a model reads it best, or, when it can't be, as a recursive schema can't,
+    /// as it's encoded, with its definitions.
     func schemaPrompt() -> String {
         if let valuePrompt = valuePrompt() { return valuePrompt }
         let encoder = JSONEncoder()
@@ -57,7 +58,8 @@ extension GenerationSchema {
     /// A model that reads a schema and "valid JSON" can start its answer with a code fence.
     /// Structured generation allows only the value, so the model then writes an unlikely one.
     ///
-    /// - Returns: The text, or `nil` when the root is another kind of value.
+    /// - Returns: The text, or `nil` when the root is another kind of value,
+    ///   or can be null and has a description or range.
     private func valuePrompt() -> String? {
         if case .anyOf(let choices) = resolvedRoot, choices.count == 2, choices.contains(.null),
             let value = choices.first(where: { $0 != .null }),
@@ -86,7 +88,7 @@ extension GenerationSchema {
         if isBare { return header }
 
         let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         guard let schema = try? inlinedJSONSchema(constantsAsEnums: false),
             let data = try? encoder.encode(schema)
         else { return header }
