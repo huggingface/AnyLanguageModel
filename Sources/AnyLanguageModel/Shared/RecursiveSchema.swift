@@ -181,9 +181,12 @@ extension GenerationSchema {
     /// Makes the root a definition, if there are references to `#`, the root itself.
     ///
     /// Foundation Models encodes a type that contains itself with such references.
+    /// When there's a definition with the name `#`, they refer to that one.
     mutating func nameReferencesToRoot(title: String?) {
         let rootName = "#"
-        guard ([storedRoot] + storedDefs.values).contains(where: { $0.references.contains(rootName) }) else { return }
+        guard storedDefs[rootName] == nil,
+            ([storedRoot] + storedDefs.values).contains(where: { $0.references.contains(rootName) })
+        else { return }
         let name = sequence(first: title ?? "Root") { "\($0)_" }.first { storedDefs[$0] == nil }!
         storedDefs[name] = storedRoot
         storedRoot = .ref(name)

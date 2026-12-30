@@ -545,6 +545,16 @@ struct RecursiveTypeSchemaTests {
         try expectComplete(taken)
     }
 
+    /// Both `#` and `#/$defs/#` then name the definition.
+    @Test func aDefinitionCanHaveTheNameOfTheRoot() throws {
+        for root in [##""$ref":"#/$defs/#""##, ##""type":"object","properties":{"next":{"$ref":"#"}},"required":[]"##] {
+            let json = ##"{\##(root),"$defs":{"#":{"type":"string"}}}"##
+            let schema = try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8))
+            #expect(Array(schema.defs.keys) == ["#"])
+            try expectComplete(schema)
+        }
+    }
+
     @Test func thePromptHasTheDefinitions() throws {
         let tree = name(Recursive.Tree.self)
         for (schema, header) in [
