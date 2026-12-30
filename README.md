@@ -103,7 +103,7 @@ Add this package to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.5.3")
+    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.6.0")
 ]
 ```
 
@@ -134,7 +134,7 @@ To enable specific traits, specify them in your package's dependencies:
 dependencies: [
     .package(
         url: "https://github.com/huggingface/AnyLanguageModel.git",
-        from: "1.5.3",
+        from: "1.6.0",
         traits: ["CoreML", "MLX"] // Enable CoreML and MLX support
     )
 ]
@@ -151,10 +151,10 @@ dependencies: [
 > dependencies: [
 >     .package(
 >         url: "https://github.com/huggingface/AnyLanguageModel.git",
->         from: "1.5.3",
+>         from: "1.6.0",
 >         traits: ["CoreML", "MLX", "Llama"]
 >     ),
->     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.0.0"),           // CoreML
+>     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.4"),           // CoreML
 >     .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.33.0")), // MLX
 >     .package(url: "https://github.com/mattt/llama.swift", .upToNextMajor(from: "3.0.0")),        // Llama
 > ]
@@ -206,7 +206,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/huggingface/AnyLanguageModel",
-            from: "0.4.0",
+            from: "1.6.0",
             traits: ["MLX"]
         )
     ],
@@ -1519,7 +1519,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.3",
+    from: "1.6.0",
     traits: ["CoreML"]
 )
 ```
@@ -1672,7 +1672,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.3",
+    from: "1.6.0",
     traits: ["MLX"]
 )
 ```
@@ -1723,7 +1723,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.5.3",
+    from: "1.6.0",
     traits: ["Llama"]
 )
 ```
