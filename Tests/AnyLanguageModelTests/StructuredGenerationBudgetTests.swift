@@ -141,10 +141,10 @@ struct StructuredGenerationBudgetTests {
         #expect(items.json == "[false,false]")
     }
 
-    /// Each definition has the next one twice, so there are many paths to the last one.
+    /// Each definition has the next one twice, so there are a billion paths to the last one.
     @Test func definitionsThatShareADefinition() async throws {
-        var defs: [String: GenerationSchema.Node] = ["A10": .boolean]
-        for index in 0 ..< 10 { defs["A\(index)"] = .anyOf([.ref("A\(index + 1)"), .ref("A\(index + 1)")]) }
+        var defs: [String: GenerationSchema.Node] = ["A30": .boolean]
+        for index in 0 ..< 30 { defs["A\(index)"] = .anyOf([.ref("A\(index + 1)"), .ref("A\(index + 1)")]) }
         let result = try await generateWithLowestTokens(array(of: .ref("A0")), defs: defs, budget: 12)
         #expect(result.json == "[false,false]")
     }

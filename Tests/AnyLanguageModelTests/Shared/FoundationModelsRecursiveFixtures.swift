@@ -3,7 +3,7 @@
 // This file doesn't import AnyLanguageModel,
 // whose macro expansions would make names like `GeneratedContent` ambiguous.
 
-#if canImport(FoundationModels) && compiler(>=6.4) && !os(tvOS)
+#if canImport(FoundationModels) && !os(tvOS)
     import FoundationModels
 
     /// A type whose schema is written by hand, as `@Generable` writes it.
@@ -65,11 +65,14 @@
             }
         }
 
-        @Generable(description: "A calculation")
-        indirect enum Expression {
-            case number(Int)
-            case negative(Expression)
-            case sum(Expression, Expression)
-        }
+        // Like the enumerations in `FoundationModelsEnums`, this one needs the macro of Swift 6.4.
+        #if compiler(>=6.4)
+            @Generable(description: "A calculation")
+            indirect enum Expression {
+                case number(Int)
+                case negative(Expression)
+                case sum(Expression, Expression)
+            }
+        #endif
     }
 #endif

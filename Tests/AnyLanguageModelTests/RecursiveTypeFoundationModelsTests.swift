@@ -3,8 +3,7 @@ import Testing
 
 @testable import AnyLanguageModel
 
-// The types of Foundation Models' own that this compares with need its macro of Swift 6.4.
-#if canImport(FoundationModels) && compiler(>=6.4) && !os(tvOS)
+#if canImport(FoundationModels) && !os(tvOS)
     import FoundationModels
 
     private let isFoundationModels27Available: Bool = {
@@ -73,12 +72,15 @@ import Testing
         @available(macOS 27.0, iOS 27.0, watchOS 27.0, visionOS 27.0, *)
         @Test(.enabled(if: isFoundationModels27Available)) func theSchemasHaveTheSameStructure() throws {
             typealias Native = FoundationModelsRecursive
-            let pairs: [(AnyLanguageModel.GenerationSchema, FoundationModels.GenerationSchema)] = [
+            var pairs: [(AnyLanguageModel.GenerationSchema, FoundationModels.GenerationSchema)] = [
                 (Recursive.Tree.generationSchema, Native.Tree.generationSchema),
                 ([Recursive.Tree].generationSchema, [Native.Tree].generationSchema),
                 (Recursive.Person.generationSchema, Native.Person.generationSchema),
                 (Recursive.Team.generationSchema, Native.Team.generationSchema),
             ]
+            #if compiler(>=6.4)
+                pairs.append((Recursive.Expression.generationSchema, Native.Expression.generationSchema))
+            #endif
             for (schema, native) in pairs {
                 #expect(try outline(encoded(schema)) == outline(encoded(native)))
             }

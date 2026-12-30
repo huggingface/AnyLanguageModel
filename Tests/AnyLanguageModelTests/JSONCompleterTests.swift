@@ -211,6 +211,22 @@ struct JSONCompleterTests {
         )
     }
 
+    /// Guided generation can open about 100 levels of a type that contains itself.
+    @Test func completesAPartialReplyWithManyLevels() throws {
+        let levels = 50
+        let json = String(repeating: #"{"name":"a","children":["#, count: levels)
+        #expect(try completer.complete(json) == json + String(repeating: "]}", count: levels))
+
+        var tree: Recursive.Tree.PartiallyGenerated? = try .init(GeneratedContent(json: json))
+        var count = 0
+        while let current = tree {
+            #expect(current.name == "a")
+            count += 1
+            tree = current.children?.first
+        }
+        #expect(count == levels)
+    }
+
     @Test func completesArraysWithMissingValues() throws {
         #expect(try completer.complete("[1, 2, 3,") == "[1, 2, 3]")
         #expect(try completer.complete("[1, 2,") == "[1, 2]")

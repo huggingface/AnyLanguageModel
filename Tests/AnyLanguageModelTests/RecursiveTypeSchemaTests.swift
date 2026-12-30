@@ -676,6 +676,7 @@ struct RecursiveTypeSchemaTests {
     }
 
     @Test func typesThatAllContainEachOtherAreNotVisitedAlongEachPath() throws {
+        partSchemaCount.withLock { $0 = 0 }
         let schema = Part<Int>.generationSchema
         #expect(schema.defs.count == 6)
         // Each of the six properties visits the six types once.
