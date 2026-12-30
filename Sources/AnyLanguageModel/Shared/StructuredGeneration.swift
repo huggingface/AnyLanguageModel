@@ -522,6 +522,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     ///   ``LanguageModelSession/GenerationError/exceededContextWindowSize(_:)``
     ///   if the budget runs out and the context set it.
     mutating func generate(requestedTokens: Int? = nil) async throws -> String {
+        // No number of tokens is enough for such a value.
+        if let name = try sizes.endlessDefinition(in: schema.root, defs: schema.defs) {
+            throw ConstrainedGenerationError.endlessValue(name)
+        }
         do {
             return try await generateNode(schema.root)
         } catch let error as ConstrainedGenerationError {
@@ -1595,6 +1599,11 @@ enum ConstrainedGenerationError: LocalizedError {
     /// An any-of schema has no choices.
     case emptyAnyOf
 
+    /// Each value of a type needs another value of the same type.
+    ///
+    /// The associated value is the name of the type's definition.
+    case endlessValue(String)
+
     var errorDescription: String? {
         switch self {
         case .tokenizationFailed:
@@ -1616,6 +1625,9 @@ enum ConstrainedGenerationError: LocalizedError {
             return "Missing referenced schema definition '\(name)'"
         case .emptyAnyOf:
             return "Any-of schema has no choices"
+        case .endlessValue(let name):
+            return "Each value of '\(name)' needs another value of '\(name)', so no value can be complete. "
+                + "Make the property that leads back to the type optional, or an array that can be empty."
         }
     }
 }

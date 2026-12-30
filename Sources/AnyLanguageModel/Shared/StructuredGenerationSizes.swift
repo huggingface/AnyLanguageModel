@@ -46,6 +46,39 @@ struct StructuredGenerationSizes {
         try tokenCount(",\(GenerationSchema.jsonString(key)):") + size(of: node)
     }
 
+    /// Returns the name of a definition that each value of `node` contains again and again,
+    /// or `nil` when some value of `node` ends.
+    ///
+    /// It's also `nil` when there's no value for another reason, such as a reference without a definition.
+    func endlessDefinition(
+        in node: GenerationSchema.Node,
+        defs: [String: GenerationSchema.Node]
+    ) throws -> String? {
+        var node = node
+        var visitedNames: Set<String> = []
+        // Follow what has no known size until a definition comes again.
+        while try knownSize(of: node) == nil {
+            let next: GenerationSchema.Node?
+            switch node {
+            case .ref(let name):
+                guard visitedNames.insert(name).inserted else { return name }
+                next = defs[name]
+            case .object(let object):
+                next = try object.required.sorted().lazy.compactMap { object.properties[$0] }
+                    .first { try knownSize(of: $0) == nil }
+            case .array(let array):
+                next = array.items
+            case .anyOf(let variants):
+                next = variants.first
+            case .string, .number, .boolean, .null:
+                next = nil
+            }
+            guard let next else { return nil }
+            node = next
+        }
+        return nil
+    }
+
     /// The size of `node`, or `nil` when no finite value of it is known.
     private func knownSize(of node: GenerationSchema.Node) throws -> Int? {
         switch node {

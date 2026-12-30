@@ -117,11 +117,48 @@ struct StructuredGenerationBudgetTests {
         try parse(result.json)
     }
 
-    /// No value of such a type ends, so there are never enough tokens for one.
-    @Test func requiredPropertyOfTheSameTypeThrows() async throws {
-        await #expect(throws: ConstrainedGenerationError.self) {
-            try await generateWithLowestTokens(.ref("A"), defs: ["A": object(["x": .ref("A")])], budget: 2_000)
+    @Generable struct Endless {
+        var name: String
+        @Guide(.count(1)) var next: [Endless]
+    }
+
+    /// No value of such a type ends, so the error names the type and doesn't ask for more tokens.
+    @Test func typeThatAlwaysNeedsAnotherValueThrows() async throws {
+        func expectEndless(
+            _ name: String,
+            _ root: GenerationSchema.Node,
+            _ defs: [String: GenerationSchema.Node]
+        ) async throws {
+            var generator = try ConstrainedJSONGenerator(
+                backend: TextBackend(writing: "", budget: 2_000),
+                schema: GenerationSchema(root: root, defs: defs)
+            )
+            let error = await #expect(throws: ConstrainedGenerationError.self) { try await generator.generate() }
+            guard case .endlessValue(name)? = error else {
+                Issue.record("Unexpected error: \(String(describing: error))")
+                return
+            }
+            #expect(generator.generatedTokenCount == 0)
+            #expect(error?.errorDescription?.contains("maximumResponseTokens") == false)
         }
+        let endless = Endless.generationSchema
+        let name = String(reflecting: Endless.self)
+        try await expectEndless(name, endless.root, endless.defs)
+        try await expectEndless(name, .array(.init(items: endless.root, minItems: 1)), endless.defs)
+        let union = GenerationSchema.Node.anyOf([object(["x": .ref("A")])])
+        try await expectEndless("A", object(["x": .boolean, "y": .ref("A")]), ["A": union])
+    }
+
+    /// These schemas have no value either, but not because one contains another.
+    @Test func otherSchemasWithoutAValueKeepTheirErrors() async throws {
+        let missing = await #expect(throws: ConstrainedGenerationError.self) {
+            try await generateWithLowestTokens(.ref("A"), defs: ["A": object(["x": .ref("B")])], budget: 100)
+        }
+        if case .missingReference("B")? = missing {} else { Issue.record("\(String(describing: missing))") }
+        let empty = await #expect(throws: ConstrainedGenerationError.self) {
+            try await generateWithLowestTokens(.ref("A"), defs: ["A": object(["x": .anyOf([])])], budget: 100)
+        }
+        if case .emptyAnyOf? = empty {} else { Issue.record("\(String(describing: empty))") }
     }
 
     /// The references lead back to the definition before any value does.
@@ -488,12 +525,12 @@ struct StructuredGenerationBudgetTests {
         }
     }
 
-    @Test func schemaWithoutFiniteValuesRunsOutOfTokens() async throws {
+    @Test func schemaWithoutFiniteValuesThrows() async throws {
         let defs = ["Node": object(["x": .anyOf([.ref("Node")])])]
         let error = await #expect(throws: ConstrainedGenerationError.self) {
             _ = try await generateWithLowestTokens(.ref("Node"), defs: defs, budget: 50)
         }
-        guard case .tokenBudgetExceeded = error else {
+        guard case .endlessValue("Node")? = error else {
             Issue.record("Unexpected error: \(String(describing: error))")
             return
         }
