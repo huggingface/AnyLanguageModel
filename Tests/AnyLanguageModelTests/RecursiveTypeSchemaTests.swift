@@ -560,6 +560,14 @@ struct RecursiveTypeSchemaTests {
         let taken = try decoded(#"{"type":"object",\#(properties),"$defs":{"Root":{"type":"string"}}}"#)
         #expect(taken.root == .ref("Root_"))
         try expectComplete(taken)
+
+        // A JSON Pointer reads `/` as another level, and `~` and `%` start an escape.
+        let names = ["Tree/Node": "Root", "A~1": "Root", "50%": "Root", "": "Root", "A.b-c_1": "A.b-c_1"]
+        for (title, name) in names {
+            let schema = try decoded(#"{"type":"object","title":"\#(title)",\#(properties)}"#)
+            #expect(schema.root == .ref(name))
+            try expectComplete(schema)
+        }
     }
 
     /// Both `#` and `#/$defs/#` then name the definition.
