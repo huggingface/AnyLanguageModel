@@ -947,7 +947,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     ) async throws -> [Int] {
         // The structure before the value, like `,-`, can already have the sign of a number.
         if sampledStructure == "-" {
-            let negative = try variants.indices.filter { try canBeNegativeNumber(variants[$0]) }
+            let negative = variants.indices.filter { canBeNegativeNumber(variants[$0]) }
             if !negative.isEmpty { return negative }
         }
         let starts = try variants.map { try itemStartTokens(for: $0) }
@@ -957,7 +957,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         let allowed = starts.reduce(into: Set<Int>()) { $0.formUnion($1) }
         guard !allowed.isEmpty else { return Array(variants.indices) }
         let token =
-            if try variants.contains(where: canBeNegativeNumber) {
+            if variants.contains(where: canBeNegativeNumber) {
                 try await sampleStart(from: allowed)
             } else {
                 try await backend.sample(from: allowed)
@@ -1064,8 +1064,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 sample = choice.sample
             }
 
-            let signedNames = try keysToOffer.indices.filter { index in
-                try live.contains { try variants[$0].properties[keysToOffer[index]].map(canStartWithSign) ?? false }
+            let signedNames = keysToOffer.indices.filter { index in
+                live.contains { variants[$0].properties[keysToOffer[index]].map(canStartWithSign) ?? false }
             }
             let (choice, index) = try await generateIndexedChoice(
                 candidates,
@@ -1308,7 +1308,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         // At the start of a response, the question didn't give more right answers.
         if !emittedText.isEmpty, !emittedText.hasSuffix("["), !sampledStructure.hasPrefix("["),
             !tokens.signedBrackets.isEmpty,
-            try canBeNegativeNumber(node.items)
+            canBeNegativeNumber(node.items)
         {
             let token = try await backend.sample(from: tokens.starting(with: "["))
             if tokens.signedBrackets.contains(token) { sampledStructure = "[-" }
@@ -1345,7 +1345,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 // (see ``sampleWhetherToCloseEmptyArray``); the element is then generated
                 // from the same decode state.
                 // A sign that the model already sampled starts an item, if the items can have one.
-                let hasSign = try sampledStructure == "-" && canBeNegativeNumber(node.items)
+                let hasSign = sampledStructure == "-" && canBeNegativeNumber(node.items)
                 if !hasSign, try await sampleWhetherToCloseEmptyArray(items: node.items) {
                     output += try await emit("]")
                     return output
@@ -1400,18 +1400,23 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     }
 
     /// Whether `node` is a number that can have a sign, or a union with one, through references.
-    private func canBeNegativeNumber(_ node: GenerationSchema.Node) throws -> Bool {
-        try flattenedVariants([node]).contains { variant in
+    ///
+    /// A reference without a definition has no sign.
+    /// It isn't an error here, because the model can leave its value out.
+    private func canBeNegativeNumber(_ node: GenerationSchema.Node) -> Bool {
+        guard let variants = try? flattenedVariants([node]) else { return false }
+        return variants.contains { variant in
             guard case .number(let number) = variant else { return false }
             return StructuredGenerationNumber(node: number).canStart(with: "-")
         }
     }
 
     /// Whether `node` is such a number or an array of them.
-    private func canStartWithSign(_ node: GenerationSchema.Node) throws -> Bool {
-        let variants = try flattenedVariants([node])
-        guard variants.count == 1, case .array(let array) = variants[0] else { return try canBeNegativeNumber(node) }
-        return try canBeNegativeNumber(array.items)
+    private func canStartWithSign(_ node: GenerationSchema.Node) -> Bool {
+        if let variants = try? flattenedVariants([node]), variants.count == 1, case .array(let array) = variants[0] {
+            return canBeNegativeNumber(array.items)
+        }
+        return canBeNegativeNumber(node)
     }
 
     /// Probe after `[` when `minItems == 0`: model may close immediately or start an item.

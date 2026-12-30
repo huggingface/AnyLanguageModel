@@ -570,6 +570,32 @@ struct StructuredGenerationMergedTokenTests {
         #expect(first.output == "{\"a\":[-1]}")
     }
 
+    /// A question about the sign of a value that the model leaves out doesn't need its definition.
+    @Test(arguments: [
+        (
+            ##"{"type":"array","items":{"$ref":"#"}}"##, ##""a","b""##, ["1", ",", ",", "\"", "b", "\"", ":"],
+            "{\"a\":1,\"b\":[]}"
+        ),
+        (##"{"type":"array","items":{"$ref":"#/definitions/B"}}"##, ##""a""##, ["1", "}"], "{\"a\":1}"),
+        (##"{"anyOf":[{"type":"null"},{"$ref":"#/definitions/B"}]}"##, ##""a""##, ["1", "}"], "{\"a\":1}"),
+    ])
+    func referenceWithoutADefinitionHasNoSign(
+        value: String,
+        required: String,
+        samples: [String],
+        output: String
+    ) async throws {
+        let properties = ##"{"a":{"type":"integer","minimum":1,"maximum":2},"b":\##(value)}"##
+        let json = ##"{"type":"object","properties":\##(properties),"required":[\##(required)]}"##
+        let schema = try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8))
+        let run = try await generate(
+            schema.root,
+            merged: ["-", ",-", "[-", ":["],
+            samples: ["\"", "a", "\"", ":"] + samples
+        )
+        #expect(run.output == output)
+    }
+
     /// The model can't choose a sign, so a sample of one isn't allowed.
     @Test func numberThatCannotBeNegativeHasNoSign() async throws {
         let positive = GenerationSchema.Node.number(.integer(description: nil, bounds: .from(0)))
