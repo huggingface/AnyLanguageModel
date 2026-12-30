@@ -1746,7 +1746,7 @@ options[custom: LlamaLanguageModel.self] = .init(
     frequencyPenalty: 0.1,    // Frequency-based penalty
     presencePenalty: 0.1,     // Presence-based penalty
     mirostat: .v2(tau: 5.0, eta: 0.1),  // Adaptive perplexity control
-    assistantPrefill: "<think></think>"  // Text the response continues from
+    assistantPrefill: "<think>\n\n</think>\n\n"  // Text the response continues from
 )
 
 let response = try await session.respond(
@@ -1754,6 +1754,15 @@ let response = try await session.respond(
     options: options
 )
 ```
+
+The `assistantPrefill` in this example is an empty thought,
+after which a model such as Qwen3 answers without reasoning.
+Write it exactly as the model's chat template does, with its line breaks.
+With other text, the model can still reason.
+For a structured response, you don't need to set it for such a model:
+if its chat template has this text and reads `enable_thinking`,
+the prompt ends with the empty thought unless you set `assistantPrefill` yourself,
+because the model can't write its thought before the JSON.
 
 llama.cpp's Metal backend stops a process with an assertion
 if the process exits while a model has layers on the GPU,
