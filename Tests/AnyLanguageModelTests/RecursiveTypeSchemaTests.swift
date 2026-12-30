@@ -336,6 +336,84 @@ struct RecursiveTypeSchemaTests {
         #expect(schema.schemaPrompt().contains("$defs"))
     }
 
+    // MARK: - Getters that do more than make a schema
+
+    /// Starts work while its schema is being made.
+    fileprivate struct Category: SchemaOnly {
+        @TaskLocal static var work: (@Sendable () -> Void)?
+        static var generationSchema: GenerationSchema {
+            work?()
+            return GenerationSchema(type: Self.self, anyOf: ["a", "b"])
+        }
+    }
+    fileprivate struct Item: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(
+                type: Self.self,
+                properties: [.init(name: "category", type: Category.self), .init(name: "parts", type: [Item].self)]
+            )
+        }
+    }
+
+    private static func itemSchemas() throws -> [GenerationSchema] {
+        [
+            Category.generationSchema, Item.generationSchema, [Item].generationSchema,
+            try GenerationSchema(root: .init(type: Item.self), dependencies: []),
+        ]
+    }
+
+    private func jsonOfItemSchemas() throws -> [String] { try Self.itemSchemas().map(json) }
+
+    /// The task inherits the task-local values of the getter, and goes on after the getter returns.
+    @Test func aTaskThatAGetterStartsMakesCompleteSchemas() async throws {
+        let expected = try jsonOfItemSchemas()
+        let (gate, opening) = AsyncStream<Void>.makeStream()
+        let started = Locked<Task<[String], any Error>?>(nil)
+        let schema = Category.$work.withValue(
+            {
+                started.withLock { task in
+                    if task != nil { return }
+                    task = Task {
+                        for await _ in gate {}
+                        return try Category.$work.withValue(nil) { try jsonOfItemSchemas() }
+                    }
+                }
+            },
+            operation: { [Item].generationSchema }
+        )
+        opening.finish()
+        let task = try #require(started.withLock { $0 })
+        #expect(try await task.value == expected)
+        #expect(try json(schema) == expected[2])
+    }
+
+    /// The getter waits, so the types are still in progress while the other task and thread make their schemas.
+    @available(macOS 15.0, iOS 18.0, macCatalyst 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+    @Test func aGetterCanWaitForOtherThreads() throws {
+        let expected = try jsonOfItemSchemas()
+        let made = Locked<[[String]]>([])
+        let executor = BlockingTaskExecutor()
+        let schema = Category.$work.withValue(
+            {
+                let group = DispatchGroup()
+                @Sendable func make() {
+                    let schemas = Category.$work.withValue(nil) { try? jsonOfItemSchemas() }
+                    made.withLock { $0.append(schemas ?? []) }
+                    group.leave()
+                }
+                group.enter()
+                Task(executorPreference: executor) { make() }
+                group.enter()
+                DispatchQueue(label: "RecursiveTypeSchemaTests").async { make() }
+                group.wait()
+            },
+            operation: { [Item].generationSchema }
+        )
+        let results = made.withLock { $0 }
+        #expect(!results.isEmpty && results.allSatisfy { $0 == expected })
+        #expect(try json(schema) == expected[2])
+    }
+
     // MARK: - Dynamic schemas
 
     @Test func aDynamicSchemaTakesThePlaceOfATypeInACycle() throws {

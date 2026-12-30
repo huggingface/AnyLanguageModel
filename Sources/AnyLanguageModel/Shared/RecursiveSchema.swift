@@ -8,37 +8,58 @@ import Foundation
 /// Only that call knows the name of the definition,
 /// which is another one when a type returns the schema of another type or a dynamic one.
 private struct SchemaScope: Sendable {
-    @TaskLocal static var current: SchemaScope?
+    @TaskLocal private static var inherited: SchemaScope?
 
+    /// The scope of the getter that calls this.
+    ///
+    /// A task that a getter starts inherits the scope and can go on after the getter returns.
+    /// It isn't a part of the getter, so it has no scope and makes complete schemas.
+    static var current: SchemaScope? {
+        guard let scope = inherited, scope.task == currentTask, scope.isActive else { return nil }
+        return scope
+    }
+
+    /// Identifies the task that calls this, or is `nil` outside of a task.
+    ///
+    /// Another task can have the same value after this one ends, but the scope isn't active then.
+    private static var currentTask: Int? { withUnsafeCurrentTask { $0?.hashValue } }
+
+    private let task = SchemaScope.currentTask
     private(set) var types: Set<ObjectIdentifier> = []
-    /// The schemas that are ready.
+    /// The schemas that are ready, or `nil` after the outermost getter returned.
     ///
     /// Without them, types that all contain each other would be visited along every path between them.
-    private let schemas = Locked<[ObjectIdentifier: GenerationSchema]>([:])
+    private let schemas = Locked<[ObjectIdentifier: GenerationSchema]?>([:])
+
+    private var isActive: Bool { schemas.withLock { $0 != nil } }
 
     func contains(_ type: any Generable.Type) -> Bool { types.contains(ObjectIdentifier(type)) }
 
     func schema(of type: any Generable.Type) -> GenerationSchema? {
-        schemas.withLock { $0[ObjectIdentifier(type)] }
+        schemas.withLock { $0?[ObjectIdentifier(type)] }
     }
 
-    func entering(_ type: any Generable.Type) -> SchemaScope {
+    /// Calls `body`, which makes the schema of `type`.
+    func entering<Result>(_ type: any Generable.Type, _ body: () -> Result) -> Result {
         var scope = self
         scope.types.insert(ObjectIdentifier(type))
-        return scope
+        return Self.$inherited.withValue(scope, operation: body)
     }
 
     /// Keeps the schema of `type`, and completes those that have an open reference to it.
     func leave(_ type: any Generable.Type, with schema: GenerationSchema) {
         schemas.withLock { schemas in
-            schemas = schemas.mapValues { other in
+            schemas = schemas?.mapValues { other in
                 var other = other
                 other.replaceOpenReference(to: type, with: schema)
                 return other
             }
-            schemas[ObjectIdentifier(type)] = schema
+            schemas?[ObjectIdentifier(type)] = schema
         }
     }
+
+    /// Ends the scope, when its outermost getter has returned.
+    func end() { schemas.withLock { $0 = nil } }
 }
 
 /// A type whose schema is always written in place, so its items are what can contain it.
@@ -55,7 +76,9 @@ extension GenerationSchema {
     static func schema(of type: any Generable.Type) -> GenerationSchema {
         if type is any InlineArraySchema.Type { return type.generationSchema }
 
-        let scope = SchemaScope.current ?? SchemaScope()
+        let outerScope = SchemaScope.current
+        let scope = outerScope ?? SchemaScope()
+        defer { if outerScope == nil { scope.end() } }
         if scope.contains(type) {
             let name = openName(of: type)
             var schema = GenerationSchema(root: .ref(name), defs: [:])
@@ -64,7 +87,7 @@ extension GenerationSchema {
         }
         if let schema = scope.schema(of: type) { return schema }
 
-        var schema = SchemaScope.$current.withValue(scope.entering(type)) {
+        var schema = scope.entering(type) {
             var schema = type.generationSchema
             schema.replaceOpenReferences()
             return schema
