@@ -13,6 +13,47 @@ import Testing
         return false
     }()
 
+    /// A type whose schema is a number.
+    private struct Celsius: AnyLanguageModel.Generable {
+        var degrees: Int
+
+        static var generationSchema: AnyLanguageModel.GenerationSchema { Int.generationSchema }
+
+        init(_ content: AnyLanguageModel.GeneratedContent) throws { degrees = try Int(content) }
+
+        var generatedContent: AnyLanguageModel.GeneratedContent { degrees.generatedContent }
+    }
+
+    /// A type whose schema is a union of plain values.
+    private struct Scalar: AnyLanguageModel.Generable {
+        static var generationSchema: AnyLanguageModel.GenerationSchema {
+            .init(type: Scalar.self, anyOf: [Int.self, Double.self, Bool.self, String.self])
+        }
+
+        init(_ content: AnyLanguageModel.GeneratedContent) throws {}
+
+        var generatedContent: AnyLanguageModel.GeneratedContent { .init(properties: [:]) }
+    }
+
+    /// The schema is the one that the macro makes.
+    /// The macro itself is ambiguous in a file that imports both modules.
+    private struct Reading: AnyLanguageModel.Generable {
+        static var generationSchema: AnyLanguageModel.GenerationSchema {
+            .init(
+                type: Reading.self,
+                properties: [
+                    .init(name: "temperature", type: Celsius.self),
+                    .init(name: "value", type: Scalar.self),
+                    .init(name: "details", type: AnyLanguageModel.GeneratedContent.self),
+                ]
+            )
+        }
+
+        init(_ content: AnyLanguageModel.GeneratedContent) throws {}
+
+        var generatedContent: AnyLanguageModel.GeneratedContent { .init(properties: [:]) }
+    }
+
     @Suite("Guides in dynamic schemas in Foundation Models", .enabled(if: isFoundationModelsAvailable))
     struct DynamicSchemaGuideFoundationModelsTests {
         /// Checks that a dynamic schema, converted for the system model,
@@ -76,6 +117,67 @@ import Testing
                 .init(type: [[Int]].self, guides: [.element(.count(2)), .element(.element(.minimum(1)))]),
                 .init(type: [[Int]].self, guides: [.element(.count(2)), .element(.element(.minimum(1)))])
             )
+        }
+
+        /// A schema that can't be converted becomes an empty object.
+        @available(macOS 26.0, iOS 26.0, watchOS 27.0, tvOS 26.0, visionOS 26.0, *)
+        @Test func plainValuesWithNamesAreConverted() throws {
+            let dynamic = try AnyLanguageModel.GenerationSchema(
+                root: .init(
+                    name: "Reading",
+                    properties: [
+                        .init(name: "temperature", schema: .init(type: Celsius.self)),
+                        .init(name: "value", schema: .init(type: Scalar.self)),
+                        .init(name: "details", schema: .init(type: AnyLanguageModel.GeneratedContent.self)),
+                    ]
+                ),
+                dependencies: []
+            )
+            for schema in [Reading.generationSchema, dynamic] {
+                let data = try JSONEncoder().encode(FoundationModels.GenerationSchema(schema))
+                let converted = try JSONDecoder().decode(AnyLanguageModel.GenerationSchema.self, from: data)
+                let root = try #require(try JSONValue(converted.inlinedJSONSchema()).objectValue)
+                let properties = try #require(root["properties"]?.objectValue)
+                #expect(properties.keys.sorted() == ["details", "temperature", "value"])
+                func types(_ value: JSONValue?) -> [String] {
+                    guard let object = value?.objectValue else { return [] }
+                    if let type = object["type"]?.stringValue { return [type] }
+                    return object["anyOf"]?.arrayValue?.flatMap { types($0) } ?? []
+                }
+                #expect(types(properties["temperature"]) == ["integer"])
+                #expect(types(properties["value"]) == ["integer", "number", "boolean", "string"])
+                #expect(types(properties["details"]) == ["string"])
+            }
+        }
+
+        @available(macOS 26.0, iOS 26.0, watchOS 27.0, tvOS 26.0, visionOS 26.0, *)
+        @Test func plainValuesWithNamesKeepTheirDescriptions() throws {
+            let schema = try JSONDecoder().decode(
+                AnyLanguageModel.GenerationSchema.self,
+                from: Data(
+                    #"""
+                    {
+                        "type": "object", "required": ["temperature", "unit", "tags"],
+                        "properties": {
+                            "temperature": {"$ref": "#/$defs/Temperature"},
+                            "unit": {"$ref": "#/$defs/Unit"},
+                            "tags": {"$ref": "#/$defs/Tags"}
+                        },
+                        "$defs": {
+                            "Temperature": {"type": "integer", "description": "Degrees Celsius"},
+                            "Unit": {"type": "string", "description": "A unit symbol"},
+                            "Tags": {"type": "array", "description": "Short labels", "items": {"type": "string"}}
+                        }
+                    }
+                    """#.utf8
+                )
+            )
+            let data = try JSONEncoder().encode(FoundationModels.GenerationSchema(schema))
+            let encoded = try JSONDecoder().decode(JSONValue.self, from: data)
+            let definitions = try #require(encoded.objectValue?["$defs"]?.objectValue)
+            #expect(definitions["Temperature"]?.objectValue?["description"] == "Degrees Celsius")
+            #expect(definitions["Unit"]?.objectValue?["description"] == "A unit symbol")
+            #expect(definitions["Tags"]?.objectValue?["description"] == "Short labels")
         }
 
         @available(macOS 26.0, iOS 26.0, watchOS 27.0, tvOS 26.0, visionOS 26.0, *)

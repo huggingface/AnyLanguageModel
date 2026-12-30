@@ -42,6 +42,17 @@ private struct Wrapper: Generable {
     var generatedContent: GeneratedContent { pet.generatedContent }
 }
 
+/// A type whose schema is a number.
+private struct Celsius: Generable {
+    var degrees: Int
+
+    static var generationSchema: GenerationSchema { Int.generationSchema }
+
+    init(_ content: GeneratedContent) throws { degrees = try Int(content) }
+
+    var generatedContent: GeneratedContent { degrees.generatedContent }
+}
+
 /// Types that each define "Address", with different properties.
 private struct Home: Generable {
     static var generationSchema: GenerationSchema { addressSchema(property: "street") }
@@ -237,6 +248,8 @@ struct DynamicSchemaGuideTests {
         try expectSameNode(Shape.self, [])
         try expectSameNode(Pet.self, [])
         try expectSameNode(Owner.self, [])
+        try expectSameNode(Celsius.self, [])
+        try expectSameNode(GeneratedContent.self, [])
     }
 
     @Test func generableTypeNeedsNoDependencies() throws {
