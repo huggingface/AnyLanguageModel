@@ -494,7 +494,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
     ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
         let url = baseURL.appendingPathComponent("v1/messages")
         let headers = buildHeaders()
-        let responseSchema = type == String.self ? nil : try convertSchemaToAnthropicFormat(schema)
+        let responseSchema = type == String.self ? nil : try convertResponseSchemaToAnthropicFormat(schema)
         var entries: [Transcript.Entry] = []
         var usage = RequestsUsage()
         var earlierText = ""
@@ -697,7 +697,7 @@ public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLan
                 do {
                     let headers = buildHeaders()
                     let responseSchema =
-                        type == String.self ? nil : try convertSchemaToAnthropicFormat(schema)
+                        type == String.self ? nil : try convertResponseSchemaToAnthropicFormat(schema)
                     var inFlightMessages: [AnthropicMessage] = []
                     let toolRounds = session.toolRoundLimit(for: "Anthropic", options: options)
                     while true {
@@ -1137,8 +1137,68 @@ private func partialSnapshot<Content: Generable>(
     return .init(content: content, rawContent: raw)
 }
 
-private func convertSchemaToAnthropicFormat(_ schema: GenerationSchema) throws -> JSONSchema {
-    try schema.inlinedJSONSchema()
+/// Converts the schema of a structured response to the JSON Schema that Anthropic accepts.
+///
+/// Structured outputs return a 400 error for the bounds of numbers and for array counts,
+/// except a `minItems` of 0 or 1:
+/// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules
+/// The description of a value has its other constraints instead,
+/// in the form that Anthropic's Python and TypeScript SDKs use.
+/// A tool's schema keeps them: for tools, the rules apply only with `strict: true`.
+private func convertResponseSchemaToAnthropicFormat(_ schema: GenerationSchema) throws -> JSONSchema {
+    try GenerationSchema(
+        root: schema.root.describingUnsupportedConstraints(),
+        defs: schema.defs.mapValues { $0.describingUnsupportedConstraints() }
+    ).inlinedJSONSchema()
+}
+
+extension GenerationSchema.Node {
+    /// Returns this node with each constraint that Anthropic's structured outputs reject
+    /// moved to the description of the value it constrains.
+    fileprivate func describingUnsupportedConstraints() -> Self {
+        switch self {
+        case .object(var object):
+            object.properties = object.properties.mapValues { $0.describingUnsupportedConstraints() }
+            return .object(object)
+        case .array(var array):
+            array.items = array.items.describingUnsupportedConstraints()
+            let minItems = array.minItems.flatMap { $0 > 1 ? $0 : nil }
+            array.description = appendConstraints(
+                [("minItems", minItems.map(String.init)), ("maxItems", array.maxItems.map(String.init))],
+                to: array.description
+            )
+            if minItems != nil { array.minItems = nil }
+            array.maxItems = nil
+            return .array(array)
+        case .number(.integer(let description, let bounds)):
+            let constraints = [
+                ("minimum", bounds.minimum.map(String.init)), ("maximum", bounds.maximum.map(String.init)),
+            ]
+            return .number(
+                .integer(description: appendConstraints(constraints, to: description), bounds: .unbounded)
+            )
+        case .number(.floatingPoint(let description, let bounds)):
+            let constraints = [
+                ("minimum", bounds.minimum.map { "\($0)" }), ("maximum", bounds.maximum.map { "\($0)" }),
+            ]
+            return .number(
+                .floatingPoint(description: appendConstraints(constraints, to: description), bounds: .unbounded)
+            )
+        case .anyOf(let choices):
+            return .anyOf(choices.map { $0.describingUnsupportedConstraints() })
+        case .string, .boolean, .null, .ref:
+            return self
+        }
+    }
+}
+
+/// Adds the constraints that have a value to a description, such as `{minimum: 1, maximum: 5}`.
+private func appendConstraints(_ constraints: [(name: String, value: String?)], to description: String?) -> String? {
+    let listed = constraints.compactMap { name, value in value.map { "\(name): \($0)" } }
+    guard !listed.isEmpty else { return description }
+    let text = "{\(listed.joined(separator: ", "))}"
+    guard let description, !description.isEmpty else { return text }
+    return "\(description)\n\n\(text)"
 }
 
 private func resolveToolUses(
@@ -1184,7 +1244,7 @@ private func anthropicUserMessage(_ prompt: Transcript.Prompt) throws -> Anthrop
 
 // Convert our GenerationSchema into Anthropic's expected JSON Schema payload
 private func convertToolToAnthropicFormat(_ tool: any Tool) throws -> AnthropicTool {
-    let schema = try convertSchemaToAnthropicFormat(tool.parameters)
+    let schema = try tool.parameters.inlinedJSONSchema()
     return AnthropicTool(name: tool.name, description: tool.description, inputSchema: schema)
 }
 
