@@ -1819,6 +1819,10 @@ import Foundation
                 )
             }
 
+            var turnEndTokens: Set<Int> {
+                Set([llama_vocab_eos(vocab), llama_vocab_eot(vocab)].filter { $0 != LLAMA_TOKEN_NULL }.map(Int.init))
+            }
+
             func isSpecialToken(_ token: Int) -> Bool {
                 let attributes = llama_vocab_get_attr(vocab, llama_token(token))
                 return (attributes.rawValue & LLAMA_TOKEN_ATTR_CONTROL.rawValue) != 0

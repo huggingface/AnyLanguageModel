@@ -17,6 +17,10 @@ protocol TokenBackend {
 
     var eosToken: Int { get }
     var endTokens: Set<Int> { get }
+    /// The tokens that end the model's turn, which can end a response that is one integer.
+    ///
+    /// Unlike ``endTokens``, a string can't end with them.
+    var turnEndTokens: Set<Int> { get }
     var vocabSize: Int { get }
     var remainingTokens: Int { get set }
     var totalTokenBudget: Int { get }
@@ -27,6 +31,7 @@ protocol TokenBackend {
 
 extension TokenBackend {
     func isByteToken(_ token: Int) -> Bool { false }
+    var turnEndTokens: Set<Int> { [] }
 
     /// Returns the text of one token.
     ///
@@ -773,7 +778,13 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 if number.isComplete(result), candidates.isEmpty { break }
                 throw ConstrainedGenerationError.tokenBudgetExceeded
             }
-            if number.isComplete(result) { candidates.formUnion(numberTerminators) }
+            if number.isComplete(result) {
+                candidates.formUnion(numberTerminators)
+                // After an integer that is the whole response, a model ends its turn.
+                // Without that token, it can choose another digit.
+                // Small models also end their turn at the decimal point of a number, which would cut it.
+                if node.isInteger, emittedText == result { candidates.formUnion(backend.turnEndTokens) }
+            }
             guard !candidates.isEmpty else {
                 throw ConstrainedGenerationError.numberOutOfRange(
                     "No number that the schema allows starts with '\(result)'"

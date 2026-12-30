@@ -642,6 +642,40 @@ struct StructuredGenerationMergedTokenTests {
         #expect(run.decoded == run.output)
     }
 
+    // MARK: - Roots
+
+    private func generateRoot(_ root: GenerationSchema.Node, samples: [String]) async throws -> String {
+        let texts = Self.bare + ["-", "null", "<end>"]
+        var backend = backend(texts)
+        backend.turnEndTokens = [texts.count - 1]
+        backend.specialTokens = backend.turnEndTokens
+        backend.samplingQueue = try samples.map { try #require(texts.firstIndex(of: $0)) }
+        var generator = try ConstrainedJSONGenerator(
+            backend: backend,
+            schema: GenerationSchema(root: root, defs: [:])
+        )
+        return try await generator.generate()
+    }
+
+    /// After the integer, a model wants to end its turn, and without that token it can choose another digit.
+    @Test func integerEndsWithTheTurn() async throws {
+        #expect(try await generateRoot(integer, samples: ["2", "1", "<end>"]) == "21")
+        #expect(try await generateRoot(.anyOf([integer, .null]), samples: ["2", "2", "<end>"]) == "2")
+    }
+
+    /// The end of the turn would cut a number, and a value in an array has more after it.
+    @Test func otherValuesDoNotEndWithTheTurn() async throws {
+        let decimal = GenerationSchema.Node.number(.floatingPoint(description: nil, bounds: .unbounded))
+        for (root, samples) in [
+            (integer, ["<end>"]), (integer, ["-", "<end>"]), (decimal, ["2", "<end>"]),
+            (array(of: integer, minItems: 1), ["2", "<end>"]), (string, ["a", "<end>"]),
+        ] {
+            await #expect(throws: ConstrainedGenerationError.self) {
+                try await generateRoot(root, samples: samples)
+            }
+        }
+    }
+
     // MARK: - Objects
 
     private func objectWithOptional(_ value: GenerationSchema.Node) -> GenerationSchema.Node {

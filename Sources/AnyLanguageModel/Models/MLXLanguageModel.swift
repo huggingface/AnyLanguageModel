@@ -2587,6 +2587,7 @@ import Foundation
         let sampler: MLXLMCommon.LogitSampler
         let tokensExcludedFromRepetitionPenalty: Set<Int>
         let endTokens: Set<Int>
+        let turnEndTokens: Set<Int>
 
         var currentLogits: MLXArray
         let vocabSize: Int
@@ -2613,15 +2614,12 @@ import Foundation
                 throw MLXLanguageModelError.invalidVocabSize
             }
             self.eosToken = eosTokenId
-            if let endTokens {
-                self.endTokens = endTokens
-            } else {
-                self.endTokens = Self.buildEndTokens(
-                    eosTokenId: eosTokenId,
-                    tokenizer: context.tokenizer,
-                    configuration: context.configuration
-                )
-            }
+            self.turnEndTokens = Self.buildEndTokens(
+                eosTokenId: eosTokenId,
+                tokenizer: context.tokenizer,
+                configuration: context.configuration
+            )
+            self.endTokens = endTokens ?? turnEndTokens
 
             self.tokensExcludedFromRepetitionPenalty = Self.buildTokensExcludedFromRepetitionPenalty(
                 tokenizer: context.tokenizer
@@ -2665,7 +2663,8 @@ import Foundation
             tokenizer: any MLXLMCommon.Tokenizer,
             configuration: ModelConfiguration
         ) -> Set<Int> {
-            var tokens: Set<Int> = [eosTokenId]
+            // A chat model can name the token that ends its turns only in its configuration, like Gemma.
+            var tokens = configuration.eosTokenIds.union([eosTokenId])
 
             // If the tokenizer declares an EOS token string, prefer treating its ID as an end token too.
             // Some chat models use a string EOS marker (e.g. "<end_of_turn>") whose ID may differ from eosTokenId.

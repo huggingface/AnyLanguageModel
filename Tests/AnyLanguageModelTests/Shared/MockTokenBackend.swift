@@ -27,6 +27,7 @@ struct MockTokenBackend: TokenBackend {
     var specialTokens: Set<Int>
     var byteTokens: Set<Int> = []
     var endTokens: Set<Int>
+    var turnEndTokens: Set<Int> = []
     var eosToken: Int
     var vocabSize: Int
     var remainingTokens: Int
