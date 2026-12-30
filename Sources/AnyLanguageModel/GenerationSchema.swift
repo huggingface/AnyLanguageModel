@@ -623,13 +623,17 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
         }
 
         let definedNames = dependencies.reduce(into: root.definedNames) { $0.formUnion($1.definedNames) }
+        var typeDefs: [String: Node] = [:]
 
         // Convert root
-        let rootNode = try Self.convertDynamic(root, definedNames: definedNames, defs: &allDefs)
+        let rootNode = try Self.convertDynamic(root, definedNames: definedNames, defs: &allDefs, typeDefs: &typeDefs)
 
         // Convert all dependencies
         for dep in dependencies {
-            _ = try Self.convertDynamic(dep, definedNames: definedNames, defs: &allDefs)
+            _ = try Self.convertDynamic(dep, definedNames: definedNames, defs: &allDefs, typeDefs: &typeDefs)
+        }
+        for (name, node) in typeDefs {
+            try Self.define(name, as: node, in: &allDefs)
         }
 
         // Validate all references
@@ -669,10 +673,30 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
         return nil
     }
 
+    /// Adds a definition, or keeps an equal one that is there, with its order of properties.
+    private static func define(_ name: String, as node: Node, in defs: inout [String: Node]) throws {
+        guard let existing = defs[name] else {
+            defs[name] = node
+            return
+        }
+        if existing != node {
+            throw SchemaError.duplicateType(
+                schema: nil,
+                type: name,
+                context: SchemaError.Context(debugDescription: "Different definitions with one name")
+            )
+        }
+    }
+
+    /// Returns the node of a dynamic schema.
+    ///
+    /// The schemas that the app defines go to `defs`,
+    /// and those that generable types bring go to `typeDefs`.
     private static func convertDynamic(
         _ dynamic: DynamicGenerationSchema,
         definedNames: Set<String>,
         defs: inout [String: Node],
+        typeDefs: inout [String: Node],
         dynamicProp: DynamicGenerationSchema.Property? = nil
     ) throws -> Node {
         switch dynamic.body {
@@ -684,6 +708,7 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
                     prop.schema,
                     definedNames: definedNames,
                     defs: &defs,
+                    typeDefs: &typeDefs,
                     dynamicProp: prop
                 )
                 if !prop.isOptional {
@@ -706,7 +731,9 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
             return node
 
         case .anyOf(let name, _, let choices):
-            let nodes = try choices.map { try convertDynamic($0, definedNames: definedNames, defs: &defs) }
+            let nodes = try choices.map {
+                try convertDynamic($0, definedNames: definedNames, defs: &defs, typeDefs: &typeDefs)
+            }
             let node = Node.anyOf(nodes)
             if let name = name {
                 defs[name] = node
@@ -729,7 +756,7 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
             return node
 
         case .array(let item, let min, let max):
-            let itemNode = try convertDynamic(item, definedNames: definedNames, defs: &defs)
+            let itemNode = try convertDynamic(item, definedNames: definedNames, defs: &defs, typeDefs: &typeDefs)
             return .array(
                 ArrayNode(description: dynamicProp?.description, items: itemNode, minItems: min, maxItems: max)
             )
@@ -738,7 +765,11 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
             // Checked first, because the schema of a recursive type can't be made.
             if let name, definedNames.contains(name) { return .ref(name) }
             let (node, definitions) = makeSchema(dynamicProp?.description)
-            defs.merge(definitions) { defined, _ in defined }
+            // The full name of a type has the name of its module and a dot.
+            // A name without one is not a type's, so a schema with that name doesn't replace it.
+            for (name, node) in definitions where !(definedNames.contains(name) && name.contains(".")) {
+                try define(name, as: node, in: &typeDefs)
+            }
             return node
 
         case .null:

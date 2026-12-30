@@ -42,6 +42,47 @@ private struct Wrapper: Generable {
     var generatedContent: GeneratedContent { pet.generatedContent }
 }
 
+/// Types that each define "Address", with different properties.
+private struct Home: Generable {
+    static var generationSchema: GenerationSchema { addressSchema(property: "street") }
+
+    init(_ content: GeneratedContent) throws {}
+
+    var generatedContent: GeneratedContent { GeneratedContent(properties: [:]) }
+}
+
+private struct Website: Generable {
+    static var generationSchema: GenerationSchema { addressSchema(property: "url") }
+
+    init(_ content: GeneratedContent) throws {}
+
+    var generatedContent: GeneratedContent { GeneratedContent(properties: [:]) }
+}
+
+private struct Animal: Generable {
+    static var generationSchema: GenerationSchema {
+        let animal = DynamicGenerationSchema(
+            name: "Animal",
+            properties: [
+                .init(name: "age", schema: .init(type: Int.self)), .init(name: "kind", schema: .init(type: Kind.self)),
+            ]
+        )
+        return try! GenerationSchema(root: animal, dependencies: [])
+    }
+
+    init(_ content: GeneratedContent) throws {}
+
+    var generatedContent: GeneratedContent { GeneratedContent(properties: [:]) }
+}
+
+private func address(property: String) -> DynamicGenerationSchema {
+    .init(name: "Address", properties: [.init(name: property, schema: .init(type: String.self))])
+}
+
+private func addressSchema(property: String) -> GenerationSchema {
+    try! GenerationSchema(root: address(property: property), dependencies: [])
+}
+
 /// A type whose own schema can't be made, because it never ends.
 @Generable
 private struct Tree {
@@ -208,6 +249,49 @@ struct DynamicSchemaGuideTests {
         let schema = GenerationSchema(type: Placeholder.self, anyOf: [Wrapper.self, Int.self])
         #expect(schema.root == .anyOf([.ref(String(reflecting: Pet.self)), .ref(String(reflecting: Int.self))]))
         _ = try schema.inlinedJSONSchema()
+    }
+
+    @Test func differentDefinitionsWithOneNameThrow() throws {
+        func expectDuplicate(
+            _ root: DynamicGenerationSchema,
+            _ dependencies: [DynamicGenerationSchema],
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) {
+            #expect(sourceLocation: sourceLocation) {
+                try GenerationSchema(root: root, dependencies: dependencies)
+            } throws: { error in
+                guard case GenerationSchema.SchemaError.duplicateType(_, "Address", _) = error else { return false }
+                return true
+            }
+        }
+        let home = DynamicGenerationSchema(type: Home.self)
+        let website = DynamicGenerationSchema(type: Website.self)
+        expectDuplicate(home, [website])
+        expectDuplicate(website, [home])
+        expectDuplicate(.init(name: "Either", anyOf: [home, website]), [])
+        expectDuplicate(home, [address(property: "url")])
+        expectDuplicate(.init(name: "Either", anyOf: [address(property: "url"), home]), [])
+
+        // The same definition can come from several places.
+        let same = try GenerationSchema(root: .init(arrayOf: home), dependencies: [home, address(property: "street")])
+        #expect(Array(same.defs.keys) == ["Address"])
+
+        // Definitions that differ only in the order of their properties are the same,
+        // and the app's own order applies.
+        let kind = String(reflecting: Kind.self)
+        let pet = DynamicGenerationSchema(
+            name: "Animal",
+            properties: [
+                .init(name: "kind", schema: .init(type: Kind.self)), .init(name: "age", schema: .init(type: Int.self)),
+            ]
+        )
+        let ordered = try GenerationSchema(root: .init(type: Animal.self), dependencies: [pet])
+        guard case .object(let object)? = ordered.defs["Animal"] else {
+            Issue.record("Expected an object")
+            return
+        }
+        #expect(object.propertyOrder == ["kind", "age"])
+        #expect(ordered.defs[kind] != nil)
     }
 
     /// An app that defines a schema with the name of a type means that schema.
