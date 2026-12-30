@@ -294,9 +294,14 @@ import Foundation
             ///
             /// The model continues generating from this text.
             /// Use it to steer the start of the response,
-            /// for example by prefilling an empty `<think></think>` block
-            /// to suppress a model's default reasoning output
-            /// when its chat template offers no switch for it.
+            /// for example with an empty thought, so that a model such as Qwen3 answers without reasoning.
+            /// The text must match the one in the model's chat template,
+            /// which is `"<think>\n\n</think>\n\n"` for Qwen3. With other text, the model can still reason.
+            ///
+            /// If you leave this `nil`, the prompt of a structured response ends with that empty thought
+            /// when the chat template has it and reads `enable_thinking`,
+            /// because the model can't write a thought before the JSON.
+            /// Set an empty string to leave the empty thought out.
             public var assistantPrefill: String?
 
             /// Creates custom generation options for llama.cpp.
@@ -1208,11 +1213,13 @@ import Foundation
                 toolContext = try LlamaToolPromptContext(format: currentToolCallFormat(), tools: [])
                 toolContext?.pendingEntries = pendingEntries
             }
+            // The generator starts with the JSON, so a model such as Qwen3 can't write its thought first.
+            let template = model.flatMap { llama_model_chat_template($0, nil) }.map { String(cString: $0) }
             var promptImages: [Data] = []
             let fullPrompt = try formatPrompt(
                 requestContext: requestContext,
                 schemaPrompt: includeSchemaInPrompt ? schema.schemaPrompt() : nil,
-                assistantPrefill: runtimeOptions.assistantPrefill,
+                assistantPrefill: runtimeOptions.assistantPrefill ?? Self.emptyThought(in: template),
                 imageMarker: imageMarker,
                 images: &promptImages,
                 toolContext: toolContext
@@ -2530,6 +2537,19 @@ import Foundation
                 return rendered + assistantPrefill
             }
             return rendered
+        }
+
+        /// Returns the empty thought that a chat template writes when `enable_thinking` is `false`,
+        /// or `nil` when it doesn't write this one.
+        ///
+        /// `llama_chat_apply_template` recognizes a template and renders its turns, but it doesn't run it.
+        /// So the prompt doesn't have what the template writes for a variable.
+        static func emptyThought(in template: String?) -> String? {
+            // The template has the line breaks as escape sequences.
+            guard let template, template.contains("enable_thinking"),
+                template.contains(#"<think>\n\n</think>\n\n"#)
+            else { return nil }
+            return "<think>\n\n</think>\n\n"
         }
 
         /// Renders the Gemma 4 canonical chat format, which

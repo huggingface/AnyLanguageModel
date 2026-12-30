@@ -273,7 +273,7 @@ import Testing
                 frequencyPenalty: 0.05,
                 presencePenalty: 0.05,
                 mirostat: .v2(tau: 5.0, eta: 0.2),
-                assistantPrefill: "<think></think>"
+                assistantPrefill: "<think>\n\n</think>\n\n"
             )
             options[custom: LlamaLanguageModel.self] = custom
 
@@ -290,7 +290,7 @@ import Testing
             #expect(retrieved?.frequencyPenalty == 0.05)
             #expect(retrieved?.presencePenalty == 0.05)
             #expect(retrieved?.mirostat == .v2(tau: 5.0, eta: 0.2))
-            #expect(retrieved?.assistantPrefill == "<think></think>")
+            #expect(retrieved?.assistantPrefill == "<think>\n\n</think>\n\n")
         }
 
         @Test func customGenerationOptionsDefaults() {
