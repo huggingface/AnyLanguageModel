@@ -26,7 +26,7 @@ private struct SchemaScope: Sendable {
 
     private let task = SchemaScope.currentTask
     private(set) var types: Set<ObjectIdentifier> = []
-    /// The schemas that are ready, or `nil` after the outermost getter returned.
+    /// The schemas of types that contain themselves, or `nil` after the outermost getter returned.
     ///
     /// Without them, types that all contain each other would be visited along every path between them.
     private let schemas = Locked<[ObjectIdentifier: GenerationSchema]?>([:])
@@ -97,8 +97,11 @@ extension GenerationSchema {
             schema.replaceOpenReferences()
             return schema
         }
+        let containsItself = !schema.openReferences.isEmpty
         schema.close(type, in: scope)
-        scope.leave(type, with: schema)
+        // The schema of any other type is made for each use,
+        // because a getter can depend on where it's called.
+        if containsItself { scope.leave(type, with: schema) }
         return schema
     }
 

@@ -468,6 +468,43 @@ struct RecursiveTypeSchemaTests {
         #expect(try json(schema) == expected[2])
     }
 
+    /// The caller decides how long the list can be.
+    fileprivate struct SizedList: SchemaOnly {
+        @TaskLocal static var limit = 1
+        static var generationSchema: GenerationSchema {
+            try! GenerationSchema(
+                root: .init(arrayOf: .init(type: String.self), maximumElements: limit),
+                dependencies: []
+            )
+        }
+    }
+    fileprivate struct Table: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(
+                type: Self.self,
+                properties: [
+                    SizedList.$limit.withValue(3) { .init(name: "columns", type: SizedList.self) },
+                    SizedList.$limit.withValue(9) { .init(name: "rows", type: SizedList.self) },
+                ]
+            )
+        }
+    }
+
+    @Test func aGetterCanDependOnItsCaller() throws {
+        for schema in [Table.generationSchema, [Table].generationSchema] {
+            guard case .object(let table)? = schema.defs[name(Table.self)] else {
+                Issue.record("Expected an object")
+                return
+            }
+            func limit(_ key: String) -> Int? {
+                guard case .array(let array)? = table.properties[key] else { return nil }
+                return array.maxItems
+            }
+            #expect(limit("columns") == 3)
+            #expect(limit("rows") == 9)
+        }
+    }
+
     // MARK: - Dynamic schemas
 
     @Test func aDynamicSchemaTakesThePlaceOfATypeInACycle() throws {
