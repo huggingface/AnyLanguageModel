@@ -1070,24 +1070,16 @@ extension GenerationSchema {
             return false
         }
         guard representsNilExplicitly else { return content }
-        return representingNilExplicitly(in: content, node: root, depth: 0)
+        return representingNilExplicitly(in: content, node: root)
     }
 
-    private func representingNilExplicitly(
-        in content: GeneratedContent,
-        node: Node,
-        depth: Int
-    ) -> GeneratedContent {
-        guard depth < 64 else { return content }
-        switch node {
-        case .ref(let name):
-            guard let resolved = defs[name] else { return content }
-            return representingNilExplicitly(in: content, node: resolved, depth: depth + 1)
-        case .object(let object):
-            guard case .structure(var properties, var orderedKeys) = content.kind else { return content }
+    private func representingNilExplicitly(in content: GeneratedContent, node: Node) -> GeneratedContent {
+        var visitedNames: Set<String> = []
+        switch (container(for: content, in: node, isChoice: false, visitedNames: &visitedNames), content.kind) {
+        case (.object(let object)?, .structure(var properties, var orderedKeys)):
             for (key, value) in properties {
                 if let child = object.properties[key] {
-                    properties[key] = representingNilExplicitly(in: value, node: child, depth: depth + 1)
+                    properties[key] = representingNilExplicitly(in: value, node: child)
                 }
             }
             if object.representsNilExplicitly {
@@ -1106,37 +1098,54 @@ extension GenerationSchema {
                 }
             }
             return GeneratedContent(kind: .structure(properties: properties, orderedKeys: orderedKeys), id: content.id)
-        case .array(let array):
-            guard case .array(let elements) = content.kind else { return content }
-            let items = elements.map { representingNilExplicitly(in: $0, node: array.items, depth: depth + 1) }
+        case (.array(let array)?, .array(let elements)):
+            let items = elements.map { representingNilExplicitly(in: $0, node: array.items) }
             return GeneratedContent(kind: .array(items), id: content.id)
-        case .anyOf(let variants):
-            guard let variant = variant(matching: content, among: variants, depth: depth) else { return content }
-            return representingNilExplicitly(in: content, node: variant, depth: depth + 1)
-        case .string, .number, .boolean, .null:
+        default:
             return content
         }
     }
 
-    /// Returns the first variant whose shape matches the content:
-    /// an object that declares every property in a structure
-    /// and whose required properties the structure has,
-    /// an array for an array,
-    /// or a nested union with a matching variant.
-    private func variant(matching content: GeneratedContent, among variants: [Node], depth: Int) -> Node? {
-        variants.first { variant in
-            switch (resolving(variant, depth: depth), content.kind) {
-            case (.object(let object)?, .structure(let properties, _)):
-                return properties.keys.allSatisfy { object.properties[$0] != nil }
-                    && object.required.allSatisfy { properties[$0] != nil }
-            case (.array?, .array):
-                return true
-            case (.anyOf(let nested)?, _):
-                guard depth < 64 else { return false }
-                return self.variant(matching: content, among: nested, depth: depth + 1) != nil
-            default:
-                return false
+    /// Returns the object or the array that describes the content,
+    /// following references and the choices of unions.
+    ///
+    /// The first choice whose shape matches the content describes it:
+    /// an object that declares every property in a structure,
+    /// whose required properties the structure has, and whose constants, such as the name of a case, it has too,
+    /// or an array for an array.
+    ///
+    /// - Parameter visitedNames: The definitions that this content was already compared with.
+    ///   Definitions can lead back to themselves, and comparing again gives the same result.
+    private func container(
+        for content: GeneratedContent,
+        in node: Node,
+        isChoice: Bool,
+        visitedNames: inout Set<String>
+    ) -> Node? {
+        switch (node, content.kind) {
+        case (.ref(let name), _):
+            guard let definition = defs[name], visitedNames.insert(name).inserted else { return nil }
+            return container(for: content, in: definition, isChoice: isChoice, visitedNames: &visitedNames)
+        case (.anyOf(let choices), _):
+            for choice in choices {
+                if let node = container(for: content, in: choice, isChoice: true, visitedNames: &visitedNames) {
+                    return node
+                }
             }
+            return nil
+        case (.object(let object), .structure(let properties, _)):
+            guard isChoice else { return node }
+            let matches =
+                properties.allSatisfy { key, value in
+                    guard let property = object.properties[key] else { return false }
+                    guard case .string(let string) = property, string.isConstant else { return true }
+                    return value.kind == string.enumChoices?.first.map(GeneratedContent.Kind.string)
+                } && object.required.allSatisfy { properties[$0] != nil }
+            return matches ? node : nil
+        case (.array, .array):
+            return node
+        default:
+            return nil
         }
     }
 
