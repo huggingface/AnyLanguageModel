@@ -129,6 +129,38 @@ struct DynamicSchemaGuideTests {
         #expect(array.maxItems == 4)
     }
 
+    /// As in Foundation Models, guides of the elements combine like guides of a value.
+    @Test func elementGuidesReachTheElements() throws {
+        let integers: [GenerationGuide<[Int]>] = [.count(3), .element(.range(1 ... 9)), .element(.maximum(5))]
+        guard case .array(let array) = try root([Int].self, integers) else {
+            Issue.record("Expected an array")
+            return
+        }
+        #expect(array.items == .number(.integer(description: nil, bounds: .closed(1 ... 5))))
+        #expect(array.minItems == 3)
+        #expect(array.maxItems == 3)
+
+        let strings: [GenerationGuide<[String]>] = [.element(.constant("a")), .element(.anyOf(["b", "c"]))]
+        guard case .array(let array) = try root([String].self, strings) else {
+            Issue.record("Expected an array")
+            return
+        }
+        #expect(array.items == .string(.init(enumChoices: ["a"], isConstant: true)))
+
+        let nested: [GenerationGuide<[[Double]]>] = [.element(.count(2)), .element(.element(.minimum(0.5)))]
+        guard case .array(let outer) = try root([[Double]].self, nested), case .array(let inner) = outer.items else {
+            Issue.record("Expected an array of arrays")
+            return
+        }
+        #expect(outer.minItems == nil)
+        #expect(inner.minItems == 2)
+        #expect(inner.items == .number(.floatingPoint(description: nil, bounds: .from(0.5))))
+
+        try expectSameNode([Int].self, integers)
+        try expectSameNode([String].self, strings)
+        try expectSameNode([[Double]].self, nested)
+    }
+
     @Test func generableTypesMatchGenerableProperties() throws {
         try expectSameNode(Kind.self, [])
         try expectSameNode(Shape.self, [])
@@ -232,6 +264,9 @@ struct DynamicSchemaGuideTests {
         #expect(try await generate(numbers) == "[3,3]")
         let two = try await generate(.init(type: [Int].self, guides: [.count(2)]))
         #expect(try JSONDecoder().decode([Int].self, from: Data(two.utf8)).count == 2)
+        #expect(
+            try await generate(.init(type: [Int].self, guides: [.count(2), .element(.range(1 ... 5))])) == "[3,3]"
+        )
         #expect(try await generate(.init(type: Double.self, guides: [.range(1 ... 5)])).hasPrefix("3"))
     }
 }

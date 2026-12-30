@@ -938,33 +938,17 @@ extension GenerationSchema {
             description: String?,
             guides: [GenerationGuide<Value>]
         ) -> (Node, [String: Node]) {
+            func constrained(_ node: Node) -> Node { guides.reduce(node) { $1.constraining($0) } }
+
             // Check if it's a primitive type
             if type == Bool.self {
                 return (.boolean, [:])
             } else if type == String.self {
-                var node = StringNode(description: description, pattern: nil, enumChoices: nil)
-                if let (choices, isConstant) = GenerationGuide.stringChoices(of: guides) {
-                    node.enumChoices = choices
-                    node.isConstant = isConstant
-                }
-                return (.string(node), [:])
+                return (constrained(.string(StringNode(description: description))), [:])
             } else if type == Int.self {
-                // A later guide's bound replaces an earlier one of the same kind,
-                // and an earlier one of the other kind that it contradicts,
-                // so guides that no value satisfies together still make a schema.
-                var bounds = Bounds<Int>.unbounded
-                for guide in guides {
-                    if case .integer(let min)? = guide.minimum { bounds = bounds.replacing(minimum: min) }
-                    if case .integer(let max)? = guide.maximum { bounds = bounds.replacing(maximum: max) }
-                }
-                return (.number(.integer(description: description, bounds: bounds)), [:])
+                return (constrained(.number(.integer(description: description, bounds: .unbounded))), [:])
             } else if type == Float.self || type == Double.self || type == Decimal.self {
-                var bounds = Bounds<Double>.unbounded
-                for guide in guides {
-                    if case .floatingPoint(let min)? = guide.minimum { bounds = bounds.replacing(minimum: min) }
-                    if case .floatingPoint(let max)? = guide.maximum { bounds = bounds.replacing(maximum: max) }
-                }
-                return (.number(.floatingPoint(description: description, bounds: bounds)), [:])
+                return (constrained(.number(.floatingPoint(description: description, bounds: .unbounded))), [:])
             } else {
                 // Complex type - use its schema
                 let schema = Value.generationSchema
@@ -973,11 +957,7 @@ extension GenerationSchema {
                 if case .array(let arrayNode) = schema.root {
                     var updatedArrayNode = arrayNode
                     updatedArrayNode.description = description
-                    for guide in guides {
-                        if let min = guide.minimumCount { updatedArrayNode.minItems = min }
-                        if let max = guide.maximumCount { updatedArrayNode.maxItems = max }
-                    }
-                    return (.array(updatedArrayNode), schema.defs)
+                    return (constrained(.array(updatedArrayNode)), schema.defs)
                 }
 
                 let typeName = String(reflecting: Value.self)
