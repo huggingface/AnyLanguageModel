@@ -822,6 +822,16 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
     }
 
     public func encode(to encoder: any Encoder) throws {
+        guard completed.openReferences.isEmpty else {
+            throw EncodingError.invalidValue(
+                self,
+                EncodingError.Context(
+                    codingPath: encoder.codingPath,
+                    debugDescription: "The schema refers to a type whose own schema isn't ready. "
+                        + "Encode it after the type's `generationSchema` returns."
+                )
+            )
+        }
         var container = encoder.container(keyedBy: CodingKeys.self)
 
         if !defs.isEmpty {

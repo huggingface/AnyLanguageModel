@@ -505,6 +505,23 @@ struct RecursiveTypeSchemaTests {
         }
     }
 
+    /// Tries to encode its schema before the schema is ready.
+    fileprivate struct SelfEncoding: SchemaOnly {
+        static let errors = Locked<[any Error]>([])
+        static var generationSchema: GenerationSchema {
+            let schema = GenerationSchema(type: Self.self, properties: [.init(name: "next", type: [Self].self)])
+            do { _ = try JSONEncoder().encode(schema) } catch { errors.withLock { $0.append(error) } }
+            return schema
+        }
+    }
+
+    /// The JSON would have a reference to a definition that doesn't exist.
+    @Test func aSchemaThatIsNotReadyCannotBeEncoded() throws {
+        try expectComplete([SelfEncoding].generationSchema)
+        let errors = SelfEncoding.errors.withLock { $0 }
+        #expect(!errors.isEmpty && errors.allSatisfy { $0 is EncodingError })
+    }
+
     // MARK: - Dynamic schemas
 
     @Test func aDynamicSchemaTakesThePlaceOfATypeInACycle() throws {
