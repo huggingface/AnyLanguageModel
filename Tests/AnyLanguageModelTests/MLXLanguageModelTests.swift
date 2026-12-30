@@ -932,6 +932,74 @@ import Testing
             await model.removeFromCache()
         }
 
+        // Some copies of Gemma 3 1B and Phi-3 mini name only the end of a text in their configuration.
+        @Test(arguments: ["<end_of_turn>", "<|end|>"], [false, true])
+        func turnEndThatTheConfigurationLeavesOutEndsAResponse(_ text: String, streaming: Bool) async throws {
+            let (model, _) = makeScriptedMLXModel(outputs: ["Hello."], turnEnd: .init(text: text))
+            let session = LanguageModelSession(model: model)
+            let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 20)
+            let response =
+                if streaming {
+                    try await session.streamResponse(to: "Hi.", options: options).collect()
+                } else {
+                    try await session.respond(to: "Hi.", options: options)
+                }
+            #expect(response.content == "Hello.")
+            #expect(response.usage.output.totalTokenCount < 10)
+            await model.removeFromCache()
+        }
+
+        @Test func turnEndThatTheConfigurationLeavesOutEndsAToolCallAndANumber() async throws {
+            let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 100)
+            let (calling, _) = makeScriptedMLXModel(
+                outputs: [#"<tool_call>{"name": "getWeather", "arguments": {"city": "Paris"}}</tool_call>"#, "Sunny."],
+                turnEnd: .init(text: "<end_of_turn>")
+            )
+            let answer = try await LanguageModelSession(model: calling, tools: [WeatherTool()]).respond(
+                to: "Hi.",
+                options: options
+            )
+            #expect(answer.content == "Sunny.")
+            await calling.removeFromCache()
+
+            let (counting, _) = makeScriptedMLXModel(outputs: ["42"], turnEnd: .init(text: "<end_of_turn>"))
+            let number = try await LanguageModelSession(model: counting).respond(
+                to: "Hi.",
+                generating: Int.self,
+                options: options
+            )
+            #expect(number.content == 42)
+            await counting.removeFromCache()
+        }
+
+        // Some models have a turn end that isn't marked as a control token.
+        @Test func turnEndThatIsNotAControlTokenEndsAResponse() async throws {
+            let (model, _) = makeScriptedMLXModel(
+                outputs: ["Hello."],
+                turnEnd: .init(text: "<end_of_turn>", isControl: false)
+            )
+            let response = try await LanguageModelSession(model: model).respond(
+                to: "Hi.",
+                options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 20)
+            )
+            #expect(response.content == "Hello.")
+            await model.removeFromCache()
+        }
+
+        // An `<|end|>` that isn't a control token can end a part of the turn, before the answer.
+        @Test func textThatLooksLikeATurnEndDoesntEndAResponse() async throws {
+            let (model, _) = makeScriptedMLXModel(
+                outputs: ["Hello."],
+                turnEnd: .init(text: "<|end|>", isControl: false)
+            )
+            let response = try await LanguageModelSession(model: model).respond(
+                to: "Hi.",
+                options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 8)
+            )
+            #expect(response.content == "Hello.<|end|><|end|>")
+            await model.removeFromCache()
+        }
+
         // DeepSeek-R1's template ends the prompt with `<think>`,
         // so the model's thought has no opening delimiter.
         @Test(arguments: [false, true])

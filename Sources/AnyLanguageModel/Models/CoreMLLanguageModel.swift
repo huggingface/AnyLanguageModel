@@ -485,15 +485,9 @@
         /// The tokens that end a response: the tokenizer's end token,
         /// and the tokens that end a turn in common chat templates.
         ///
-        /// A chat model's end token can differ from the token that ends its turns,
-        /// like `<|end|>` in Phi-3.
-        ///
         /// - Parameter tokenID: Returns a token's ID, or `nil` if the vocabulary doesn't have it.
         static func endTokens(eosTokenId: Int?, tokenID: (String) -> Int?) -> Set<Int> {
-            var turnEnds = ["<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<turn|>"]
-            // In gpt-oss, `<|end|>` ends one message of a turn, and `<|return|>` ends the turn.
-            if tokenID("<|return|>") == nil { turnEnds.append("<|end|>") }
-            var tokens = Set(turnEnds.compactMap(tokenID))
+            var tokens = turnEndTokens(tokenID: tokenID)
             if let eosTokenId { tokens.insert(eosTokenId) }
             return tokens
         }
