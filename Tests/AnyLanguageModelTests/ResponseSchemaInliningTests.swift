@@ -148,6 +148,73 @@ struct ResponseSchemaInliningTests {
         #expect(prompt.contains(#""children""#), "\(prompt)")
     }
 
+    /// A model that reads a schema for one value starts a code fence, which structured generation can't write.
+    @Test func oneValueIsAskedForWithoutASchema() {
+        #expect(Int.generationSchema.schemaPrompt() == "Respond with only the integer.")
+        #expect(Double.generationSchema.schemaPrompt() == "Respond with only the number.")
+        #expect(Bool.generationSchema.schemaPrompt() == "Respond with only true or false.")
+
+        let undescribed = GenerationSchema(
+            root: .number(.integer(description: "", bounds: .unbounded)),
+            defs: [:]
+        )
+        #expect(undescribed.schemaPrompt() == "Respond with only the integer.")
+    }
+
+    @Test(arguments: [("integer", "the integer"), ("number", "the number"), ("boolean", "true or false")])
+    func oneValueOrNullIsAskedForWithoutASchema(type: String, value: String) throws {
+        for json in [
+            #"{"anyOf":[{"anyOf":[{"type":"\#(type)"},{"type":"null"}]},{"type":"null"}]}"#,
+            #"{"anyOf":[{"type":"\#(type)"},{"type":"null"}]}"#, #"{"anyOf":[{"type":"null"},{"type":"\#(type)"}]}"#,
+        ] {
+            let prompt = try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8)).schemaPrompt()
+            #expect(prompt == "Respond with only \(value), or null if there is none.")
+        }
+    }
+
+    /// A union can refer to itself, so it has no one value to name.
+    @Test func unionOfItselfAndNullKeepsItsSchema() throws {
+        let json = ##"{"$ref":"#/$defs/A","$defs":{"A":{"anyOf":[{"$ref":"#/$defs/A"},{"type":"null"}]}}}"##
+        let prompt = try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8)).schemaPrompt()
+        #expect(prompt.hasPrefix("Respond with valid JSON matching this"))
+    }
+
+    /// The words name one value or null, so any other union needs its schema.
+    @Test(arguments: [
+        #"{"anyOf":[{"type":"integer","minimum":1},{"type":"null"}]}"#,
+        #"{"anyOf":[{"type":"string"},{"type":"null"}]}"#,
+        #"{"anyOf":[{"type":"integer"},{"type":"boolean"}]}"#,
+        #"{"anyOf":[{"type":"integer"},{"type":"boolean"},{"type":"null"}]}"#,
+    ])
+    func otherUnionsKeepTheirSchema(json: String) throws {
+        let prompt = try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8)).schemaPrompt()
+        #expect(prompt.hasPrefix("Respond with valid JSON matching this"))
+        #expect(prompt.contains("anyOf"))
+    }
+
+    @Test(arguments: [
+        (#"{"type":"integer","minimum":1,"maximum":5}"#, "integer"),
+        (#"{"description":"The price in cents","type":"integer"}"#, "integer"),
+        (#"{"description":"A share","maximum":0.5,"type":"number"}"#, "number"),
+        (#"{"description":"The speed in km/h","type":"number"}"#, "number"),
+    ])
+    func oneValueKeepsItsDescriptionAndRange(json: String, type: String) throws {
+        let prompt = try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8)).schemaPrompt()
+        let (header, schema) = try #require(prompt.firstIndex(of: "\n").map { (prompt[..<$0], prompt[$0...]) })
+        #expect(header == "Respond with only the \(type). It must match this schema:")
+        let said = try JSONDecoder().decode(JSONValue.self, from: Data(schema.utf8))
+        #expect(try said == JSONDecoder().decode(JSONValue.self, from: Data(json.utf8)))
+        #expect(!schema.contains("\\"))
+    }
+
+    /// OpenAI gets the value in an object, so the prompt still asks for the object. Gemini gets the value alone.
+    @Test func aWrappedValueIsAskedForAsAnObject() {
+        let wrapped = ProviderResponseSchema(Int.generationSchema, generating: Int.self, wrapping: .nonObjectRoots)
+        #expect(wrapped.schema.schemaPrompt().hasPrefix("Respond with valid JSON matching this object schema:"))
+        let unwrapped = ProviderResponseSchema(Int.generationSchema, generating: Int.self, wrapping: .unionRoots)
+        #expect(unwrapped.schema.schemaPrompt() == "Respond with only the integer.")
+    }
+
     @Test(arguments: [
         ##"{"$ref":"#/$defs/Missing"}"##,
         ##"{"type":"object","properties":{"item":{"$ref":"#/$defs/Missing"}}}"##,

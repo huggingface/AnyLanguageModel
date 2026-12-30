@@ -164,6 +164,116 @@ struct StructuredGenerationMergedTokenTests {
         #expect(bare[1]?.content == 3)
     }
 
+    @Test(arguments: ["—", "…", "’", "“", "°", "€", "。", "。”", "\u{94D}"])
+    func stringHasPunctuationAndSymbols(text: String) async throws {
+        let samples = text.contains("”") ? ["a", "“", "b", text, "\""] : ["a", text, "b", "\""]
+        let run = try await generate(string, merged: Array(Set(["“", text])), samples: samples)
+        #expect(run.output == "\"" + samples.dropLast().joined() + "\"")
+        #expect(run.decoded == run.output)
+    }
+
+    /// Small models write `”` to end a string that starts with `"`, and the text then runs on.
+    @Test(arguments: [
+        ["a", "”"], ["a", ".”"], ["a", "”\""], ["“", "a", "”", "”"], ["”", "a", "”", "”"], ["1", "a", "”"],
+    ])
+    func quotationEndsOnlyAfterItStarts(samples: [String]) async throws {
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(string, merged: ["“", "”", ".”", "”\""], samples: samples + ["\""])
+        }
+    }
+
+    @Test(arguments: [["“", "a", "”"], ["a", "„", "b", "“"], ["“a", ".”"], ["“", "“", "a", "”", "”"], ["“a”"]])
+    func quotationsAreStringContent(samples: [String]) async throws {
+        let run = try await generate(string, merged: ["“", "”", "„", "“a", ".”", "“a”"], samples: samples + ["\""])
+        #expect(run.output == "\"" + samples.joined() + "\"")
+    }
+
+    /// Swedish and Finnish quotations start with `”` too.
+    @Test(arguments: [
+        ["”", "a", "”"], ["a", " ", "”", "b", "”"], ["a", " ”", "b", ".”"], ["a", "\\n", "”", "b", "”"],
+        ["”", "a", "”", " ", "”", "b", "”"],
+    ])
+    func quotationStartsWithItsClosingMark(samples: [String]) async throws {
+        let run = try await generate(string, merged: ["”", " ", " ”", ".”", "\\n"], samples: samples + ["\""])
+        #expect(run.output == "\"" + samples.joined() + "\"")
+    }
+
+    /// Llama 2 has a token for `▁”`, whose space its decoder drops.
+    @Test func quotationMarkKeepsItsSpace() {
+        let pieces = Self.bare + ["▁”"]
+        var backend = backend(pieces.map { $0.replacingOccurrences(of: "▁", with: "") })
+        backend.decodeTogether = { tokens in
+            let text = tokens.map { pieces[$0] }.joined().replacingOccurrences(of: "▁", with: " ")
+            return text.hasPrefix(" ") ? String(text.dropFirst()) : text
+        }
+        let tokens = StructuredGenerationTokenSets(backend: backend)
+        #expect(tokens.quotationTexts == [12: " ”"])
+        #expect(tokens.misplacedQuotationMarks(in: .other).isEmpty)
+    }
+
+    /// Without that mark, a model would write `’`, which stands for feet.
+    @Test(arguments: [["1", "2", "”"], ["1", "½", "”"], ["2”"], ["a", "2”", " ", "b"], ["1", "”.", "b"]])
+    func inchesFollowADigit(samples: [String]) async throws {
+        let run = try await generate(string, merged: ["”", "½", "2”", "”.", " "], samples: samples + ["\""])
+        #expect(run.output == "\"" + samples.joined() + "\"")
+    }
+
+    /// DeepSeek-R1 models mark the start of a turn with these tokens, which their tokenizers don't list as special.
+    @Test(arguments: ["<｜User｜>", "<｜Assistant｜>"])
+    func roleMarkerIsNotStringContent(marker: String) async throws {
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generate(string, merged: [marker], samples: ["a", marker, "\""])
+        }
+        let run = try await generate(string, merged: [marker, "｜"], samples: ["a", "｜", "b", "\""])
+        #expect(run.output == "\"a｜b\"")
+    }
+
+    /// Llama 2, Mistral, and Phi-3 have a token for a space alone, which their decoders drop at the start of a text.
+    ///
+    /// They write a digit after it, because no token joins the two.
+    @Test(arguments: [
+        (["Room", "▁", "5"], "Room 5"),
+        (["▁Room", "▁", "5", "▁", "5"], " Room 5 5"),
+        (["▁", "5"], " 5"),
+        (["Room", "▁"], "Room "),
+        (["Room", "▁", "▁", "5"], "Room  5"),
+        (["Room", "▁▁", "5"], "Room  5"),
+    ])
+    func stringHasASpaceBeforeADigit(samples: [String], text: String) async throws {
+        let pieces = ["\"", ",", "}", "]", ":", "Room", "▁Room", "▁", "▁▁", "5"]
+        func decode(_ tokens: [Int]) -> String {
+            let text = tokens.map { pieces[$0] }.joined().replacingOccurrences(of: "▁", with: " ")
+            return text.hasPrefix(" ") ? String(text.dropFirst()) : text
+        }
+        var backend = MockTokenBackend(
+            tokenToText: Dictionary(
+                uniqueKeysWithValues: pieces.enumerated().compactMap { token, piece in
+                    MockTokenBackend.tokenText(decoded: decode([token]), piece: piece).map { (token, $0) }
+                }
+            ),
+            eosToken: 1000,
+            endTokens: [],
+            maximumTokens: 100,
+            samplingQueue: try (samples + ["\""]).map { try #require(pieces.firstIndex(of: $0)) }
+        )
+        backend.decodeTogether = decode
+        var generator = try ConstrainedJSONGenerator(
+            backend: backend,
+            schema: GenerationSchema(root: string, defs: [:])
+        )
+        #expect(try await generator.generate() == "\"\(text)\"")
+        // The model saw the same text.
+        #expect(decode(backend.capture.tokens) == "\"\(text)\"")
+    }
+
+    /// Other tokens without text, such as unused ones, still have none.
+    @Test func onlyATokenForASpaceGetsText() {
+        #expect(MockTokenBackend.tokenText(decoded: "", piece: "▁") == " ")
+        #expect(MockTokenBackend.tokenText(decoded: "", piece: "<unused>") == nil)
+        #expect(MockTokenBackend.tokenText(decoded: "", piece: nil) == nil)
+        #expect(MockTokenBackend.tokenText(decoded: "a", piece: "▁a") == "a")
+    }
+
     private func backend(_ texts: [String]) -> MockTokenBackend {
         MockTokenBackend(
             tokenToText: Dictionary(uniqueKeysWithValues: texts.enumerated().map { ($0.offset, $0.element) }),
@@ -303,6 +413,229 @@ struct StructuredGenerationMergedTokenTests {
         #expect(numbers.decoded == numbers.output)
     }
 
+    /// A model that writes a space after the comma joins it to the sign, and others join the comma to it.
+    @Test(arguments: [[",", " -"], [",-"], [", -"], [",", "-"]])
+    func itemKeepsItsSign(samples: [String]) async throws {
+        let run = try await generate(
+            array(of: integer),
+            merged: ["-", " -", ",-", ", -"],
+            samples: ["1", "1"] + samples + ["2", "]"]
+        )
+        #expect(run.output == "[1,-2]")
+        #expect(run.decoded == run.output)
+    }
+
+    /// The end of a number can have the sign of the next one, also when the array needs another item.
+    @Test(arguments: [nil, 2])
+    func endOfANumberShowsTheSignOfTheNextOne(minItems: Int?) async throws {
+        let run = try await generate(
+            array(of: integer, minItems: minItems),
+            merged: ["-", ",-"],
+            samples: (minItems == nil ? ["1"] : []) + ["1", ",-", "2", ",", "1", "]"]
+        )
+        #expect(run.output == "[1,-2,1]")
+        #expect(run.decoded == run.output)
+    }
+
+    @Test func firstItemKeepsItsSign() async throws {
+        let name = ["\"", "a", "\""]
+        let merged = ["-", " -", "[-", "\":", "\":[", ":["]
+
+        let joined = try await generate(
+            object(["a": array(of: integer)]),
+            merged: merged,
+            samples: name + [":", "[-", "1", "]", "}"]
+        )
+        #expect(joined.output == "{\"a\":[-1]}")
+        #expect(joined.decoded == joined.output)
+
+        // The end of the name shows a bracket without a sign, so nothing asks for one.
+        let bare = try await generate(
+            object(["a": array(of: integer)]),
+            merged: merged,
+            samples: name + [":[", "1", "1", "]", "}"]
+        )
+        #expect(bare.output == "{\"a\":[1]}")
+        #expect(bare.decoded == bare.output)
+
+        // The bracket alone leaves the choice between an item and the end of the array.
+        let empty = try await generate(
+            object(["a": array(of: integer)]),
+            merged: merged,
+            samples: name + [":", "[", "]", "}"]
+        )
+        #expect(empty.output == "{\"a\":[]}")
+
+        let nested = try await generate(
+            array(of: array(of: integer)),
+            merged: merged,
+            samples: ["[", "2", "2", "]", ",", "[-", "1", "]", "]"]
+        )
+        #expect(nested.output == "[[2],[-1]]")
+
+        // After the outer bracket, nothing asks for a sign, but the number can have one.
+        let first = try await generate(
+            array(of: array(of: integer)),
+            merged: merged,
+            samples: ["[", "-", "-", "1", "]", "]"]
+        )
+        #expect(first.output == "[[-1]]")
+
+        let root = try await generate(array(of: integer), merged: merged, samples: [" -", " -", "1", "]"])
+        #expect(root.output == "[-1]")
+        #expect(root.decoded == root.output)
+    }
+
+    @Test func numberInAnObjectKeepsItsSign() async throws {
+        let run = try await generate(
+            object(["a": integer]),
+            merged: ["-", " -"],
+            samples: ["\"", "a", "\"", ":", " -", "1", "}"]
+        )
+        #expect(run.output == "{\"a\":-1}")
+        #expect(run.decoded == run.output)
+
+        let joined = try await generate(
+            object(["a": integer]),
+            merged: ["-", ":-"],
+            samples: ["\"", "a", "\"", ":-", "1", "}"]
+        )
+        #expect(joined.output == run.output)
+        #expect(joined.decoded == joined.output)
+    }
+
+    /// A model that writes a space after a comma or a colon writes it alone before a digit.
+    @Test func numberAfterASpaceHasNoSign() async throws {
+        let merged = ["-", " -", " "]
+        let items = try await generate(
+            array(of: integer),
+            merged: merged,
+            samples: ["1", "1", ",", " ", "2", ",", " -", "1", "]"]
+        )
+        #expect(items.output == "[1,2,-1]")
+        #expect(items.decoded == items.output)
+
+        let property = try await generate(
+            object(["a": integer]),
+            merged: merged,
+            samples: ["\"", "a", "\"", ":", " ", "1", "}"]
+        )
+        #expect(property.output == "{\"a\":1}")
+
+        // Other vocabularies join the space to the digit.
+        let joined = try await generate(array(of: integer), merged: ["-", " -", " 1"], samples: ["1", " 1", "1", "]"])
+        #expect(joined.output == "[1]")
+        #expect(joined.decoded == joined.output)
+
+        // The space also shows that a union has a number, because ` null` is one token.
+        let union = try await generate(
+            array(of: .anyOf([.null, integer])),
+            merged: merged + ["null", " null"],
+            samples: ["null", " null", ",", " ", "2", " ", "2", "]"]
+        )
+        #expect(union.output == "[null,2]")
+
+        // A line break or an indent shows nothing about the sign, so the model can't choose one.
+        let sets = StructuredGenerationTokenSets(backend: backend([" ", " 1", "\n", "  ", "\n1", "1"]))
+        #expect(sets.unsignedStarts == [0, 1])
+
+        // The space shows nothing after it, so the sign alone stays possible.
+        let split = try await generate(array(of: integer), merged: merged, samples: ["1", " ", "-", "1", "]"])
+        #expect(split.output == "[-1]")
+    }
+
+    /// The structure before a value can have the sign of a number that a union allows.
+    @Test func numberInAUnionKeepsItsSign() async throws {
+        let union = GenerationSchema.Node.anyOf([.null, integer])
+        let items = try await generate(
+            array(of: union),
+            merged: ["-", ",-", "null"],
+            samples: ["1", "1", "1", ",-", "2", ",", "null", "]"]
+        )
+        #expect(items.output == "[1,-2,null]")
+        #expect(items.decoded == items.output)
+
+        let property = try await generate(
+            object(["a": union]),
+            merged: ["-", ":-", "null"],
+            samples: ["\"", "a", "\"", ":-", "1", "}"]
+        )
+        #expect(property.output == "{\"a\":-1}")
+
+        let first = try await generate(
+            object(["a": array(of: union)]),
+            merged: ["-", "[-", "null"],
+            samples: ["\"", "a", "\"", ":", "[-", "1", "]", "}"]
+        )
+        #expect(first.output == "{\"a\":[-1]}")
+    }
+
+    /// A question about the sign of a value that the model leaves out doesn't need its definition.
+    @Test(arguments: [
+        (
+            ##"{"type":"array","items":{"$ref":"#"}}"##, ##""a","b""##, ["1", ",", ",", "\"", "b", "\"", ":"],
+            "{\"a\":1,\"b\":[]}"
+        ),
+        (##"{"type":"array","items":{"$ref":"#/definitions/B"}}"##, ##""a""##, ["1", "}"], "{\"a\":1}"),
+        (##"{"anyOf":[{"type":"null"},{"$ref":"#/definitions/B"}]}"##, ##""a""##, ["1", "}"], "{\"a\":1}"),
+    ])
+    func referenceWithoutADefinitionHasNoSign(
+        value: String,
+        required: String,
+        samples: [String],
+        output: String
+    ) async throws {
+        let properties = ##"{"a":{"type":"integer","minimum":1,"maximum":2},"b":\##(value)}"##
+        let json = ##"{"type":"object","properties":\##(properties),"required":[\##(required)]}"##
+        let schema = try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8))
+        let run = try await generate(
+            schema.root,
+            merged: ["-", ",-", "[-", ":["],
+            samples: ["\"", "a", "\"", ":"] + samples
+        )
+        #expect(run.output == output)
+    }
+
+    /// The model can't choose a sign, so a sample of one isn't allowed.
+    @Test func numberThatCannotBeNegativeHasNoSign() async throws {
+        let positive = GenerationSchema.Node.number(.integer(description: nil, bounds: .from(0)))
+        let merged = ["-", " -", ",-", "[-", "],[-"]
+        // The mock throws this error for a sample that isn't allowed.
+        func expectNotAllowed(_ root: GenerationSchema.Node, _ samples: [String]) async {
+            do {
+                let run = try await generate(root, merged: merged, samples: samples)
+                Issue.record("Generated \(run.output)")
+            } catch ConstrainedGenerationError.tokenizationFailed {
+            } catch {
+                Issue.record(error)
+            }
+        }
+        await expectNotAllowed(positive, [" -"])
+        await expectNotAllowed(array(of: positive), [" -"])
+        await expectNotAllowed(array(of: positive), ["1", "1", ",", " -"])
+
+        let run = try await generate(array(of: positive), merged: merged, samples: ["1", "1", ",-", "2", "]"])
+        #expect(run.output == "[1,2]")
+    }
+
+    /// A sign says nothing about an array whose items can't have one, so the array can still be empty.
+    @Test func arrayWithoutNegativeNumbersCanBeEmptyAfterASign() async throws {
+        let positive = GenerationSchema.Node.number(.integer(description: nil, bounds: .from(0)))
+        let numbers = try await generate(
+            array(of: array(of: positive)),
+            merged: ["-", "],[-"],
+            samples: ["[", "1", "1", "],[-", "]", "]"]
+        )
+        #expect(numbers.output == "[[1],[]]")
+
+        let strings = try await generate(
+            array(of: array(of: string)),
+            merged: ["],[-"],
+            samples: ["[", "\"", "a", "\"", "],[-", "]", "]"]
+        )
+        #expect(strings.output == "[[\"a\"],[]]")
+    }
+
     @Test func endOfAnItemShowsTheChoiceAfterTheObjectAroundIt() async throws {
         let key = ["\"", "a", "\"", ":"]
         let run = try await generate(
@@ -333,6 +666,40 @@ struct StructuredGenerationMergedTokenTests {
         )
         #expect(run.output == "[\"a\",\"b\"]")
         #expect(run.decoded == run.output)
+    }
+
+    // MARK: - Roots
+
+    private func generateRoot(_ root: GenerationSchema.Node, samples: [String]) async throws -> String {
+        let texts = Self.bare + ["-", "null", "<end>"]
+        var backend = backend(texts)
+        backend.turnEndTokens = [texts.count - 1]
+        backend.specialTokens = backend.turnEndTokens
+        backend.samplingQueue = try samples.map { try #require(texts.firstIndex(of: $0)) }
+        var generator = try ConstrainedJSONGenerator(
+            backend: backend,
+            schema: GenerationSchema(root: root, defs: [:])
+        )
+        return try await generator.generate()
+    }
+
+    /// After the integer, a model wants to end its turn, and without that token it can choose another digit.
+    @Test func integerEndsWithTheTurn() async throws {
+        #expect(try await generateRoot(integer, samples: ["2", "1", "<end>"]) == "21")
+        #expect(try await generateRoot(.anyOf([integer, .null]), samples: ["2", "2", "<end>"]) == "2")
+    }
+
+    /// The end of the turn would cut a number, and a value in an array has more after it.
+    @Test func otherValuesDoNotEndWithTheTurn() async throws {
+        let decimal = GenerationSchema.Node.number(.floatingPoint(description: nil, bounds: .unbounded))
+        for (root, samples) in [
+            (integer, ["<end>"]), (integer, ["-", "<end>"]), (decimal, ["2", "<end>"]),
+            (array(of: integer, minItems: 1), ["2", "<end>"]), (string, ["a", "<end>"]),
+        ] {
+            await #expect(throws: ConstrainedGenerationError.self) {
+                try await generateRoot(root, samples: samples)
+            }
+        }
     }
 
     // MARK: - Objects
