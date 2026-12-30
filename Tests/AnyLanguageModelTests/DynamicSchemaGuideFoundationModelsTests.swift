@@ -77,5 +77,13 @@ import Testing
                 .init(type: [[Int]].self, guides: [.element(.count(2)), .element(.element(.minimum(1)))])
             )
         }
+
+        @available(macOS 26.0, iOS 26.0, watchOS 27.0, tvOS 26.0, visionOS 26.0, *)
+        @Test func boundsThatAreNotFiniteAreConverted() throws {
+            try expectSameEncoding(
+                .init(type: Double.self, guides: [.range(0 ... .infinity)]),
+                .init(type: Double.self, guides: [.minimum(0)])
+            )
+        }
     }
 #endif

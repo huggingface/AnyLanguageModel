@@ -148,6 +148,25 @@ struct DynamicSchemaGuideTests {
         )
     }
 
+    /// JSON has no number for an infinite bound, and nothing compares with NaN.
+    @Test func boundsThatAreNotFiniteAreIgnored() throws {
+        func number(_ bounds: Bounds<Double>) -> GenerationSchema.Node {
+            .number(.floatingPoint(description: nil, bounds: bounds))
+        }
+        #expect(try root(Double.self, [.range(0 ... .infinity)]) == number(.from(0)))
+        #expect(try root(Double.self, [.range(-.infinity ... 5)]) == number(.through(5)))
+        #expect(try root(Float.self, [.range(0 ... .infinity)]) == number(.from(0)))
+        #expect(try root(Double.self, [.minimum(.nan), .maximum(.nan)]) == number(.unbounded))
+        #expect(try root(Float.self, [.minimum(.nan)]) == number(.unbounded))
+        #expect(try root(Decimal.self, [.minimum(.nan)]) == number(.unbounded))
+        #expect(try root(Double.self, [.range(1 ... 5), .maximum(.infinity)]) == number(.closed(1 ... 5)))
+        #expect(try root([Double].self, [.element(.minimum(-.infinity))]) == [Double].generationSchema.root)
+
+        let property = GenerationSchema.Property(name: "value", type: Double.self, guides: [.range(0 ... .infinity)])
+        #expect(property.node == number(.from(0)))
+        _ = try JSONEncoder().encode(GenerationSchema(type: Placeholder.self, properties: [property]))
+    }
+
     @Test func scalarsMatchGenerableProperties() throws {
         try expectSameNode(Bool.self, [])
         try expectSameNode(Int.self, [])

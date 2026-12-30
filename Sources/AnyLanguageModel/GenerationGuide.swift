@@ -35,9 +35,11 @@ public struct GenerationGuide<Value>: Sendable {
         self.maximum = maximum.map(Bound.integer)
     }
 
+    /// Creates a guide without the bounds that aren't finite:
+    /// JSON has no number for infinity, and no number is above or below NaN.
     init(minimum: Double?, maximum: Double?) {
-        self.minimum = minimum.map(Bound.floatingPoint)
-        self.maximum = maximum.map(Bound.floatingPoint)
+        self.minimum = minimum.flatMap { $0.isFinite ? .floatingPoint($0) : nil }
+        self.maximum = maximum.flatMap { $0.isFinite ? .floatingPoint($0) : nil }
     }
 
     init(stringChoices: [String], isConstant: Bool) {
