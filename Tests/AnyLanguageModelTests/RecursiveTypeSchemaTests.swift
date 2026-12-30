@@ -322,6 +322,60 @@ struct RecursiveTypeSchemaTests {
         try expectSameDefinitions([Owner.self, Stored.self])
     }
 
+    /// A union with a type whose stored schema leads back to it.
+    fileprivate struct Shelf: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(type: Self.self, properties: [.init(name: "entries", type: [ShelfEntry].self)])
+        }
+    }
+    fileprivate struct ShelfEntry: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(type: Self.self, anyOf: [Recursive.Tree.self, ShelfLink.self, ShelfRow.self])
+        }
+    }
+    fileprivate struct ShelfRow: SchemaOnly {
+        static var generationSchema: GenerationSchema { [ShelfLink].generationSchema }
+    }
+    fileprivate struct ShelfLink: SchemaOnly {
+        static let generationSchema = GenerationSchema(
+            type: ShelfLink.self,
+            properties: [.init(name: "target", type: [Shelf].self)]
+        )
+    }
+    fileprivate struct ShelfLinkUser: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(type: Self.self, properties: [.init(name: "link", type: ShelfLink.self)])
+        }
+    }
+
+    /// The stored schema has the definitions of the union and the array before their own schemas are made.
+    @Test func aStoredSchemaCanHaveTheDefinitionOfAUnion() throws {
+        let user = ShelfLinkUser.generationSchema
+        try expectComplete(user)
+        let shelf = [Shelf].generationSchema
+        #expect(shelf.defs == user.defs.filter { $0.key != name(ShelfLinkUser.self) })
+        try expectSameDefinitions([
+            ShelfLinkUser.self, Shelf.self, ShelfLink.self, ShelfEntry.self, ShelfRow.self,
+        ])
+    }
+
+    /// Has a schema that was written as JSON, with the same object as the root and as a definition.
+    fileprivate struct Decoded: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            let name = String(reflecting: Self.self)
+            let node = ##""type":"object","properties":{"next":{"$ref":"#/$defs/\##(name)"}},"required":[]"##
+            let json = ##"{\##(node),"$defs":{"\##(name)":{\##(node)}}}"##
+            return try! JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8))
+        }
+    }
+
+    /// Only the schemas that this package makes finite get a reference at the root.
+    @Test func aDecodedSchemaStaysAsItIs() {
+        let schema = Decoded.generationSchema
+        #expect(schema.root == schema.defs[name(Decoded.self)])
+        #expect([Decoded].generationSchema.root == .array(.init(items: schema.root)))
+    }
+
     /// A type that is nothing but itself has a definition that no value satisfies.
     fileprivate struct Itself: SchemaOnly {
         static var generationSchema: GenerationSchema {
