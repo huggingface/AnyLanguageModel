@@ -343,10 +343,10 @@ struct ToolSchemaNormalizationTests {
         let rootProperties = root?["properties"] as? [String: Any]
         let value = rootProperties?["value"] as? [String: Any]
         #expect(value?["type"] as? String == "string")
-        // The recursive edge collapses to a safe scalar instead of inlining
-        // forever.
+        // The recursive edge collapses to the type of its target instead of
+        // inlining forever.
         let child = rootProperties?["child"] as? [String: Any]
-        #expect(child?["type"] as? String == "string")
+        #expect(child?["type"] as? String == "object")
         #expect(child?["properties"] == nil)
     }
 
@@ -1139,7 +1139,7 @@ struct ToolSchemaNormalizationTests {
 
     /// jsonref `test_no_lazy_load_recursive`: mutual recursion between two definitions
     /// must terminate. Divergence: jsonref builds a cyclic object graph, we cannot —
-    /// the back-edge collapses to a safe scalar.
+    /// the back-edge collapses to the type of its target.
     @Test func jsonrefMutuallyRecursiveDefinitionsTerminate() {
         let schema: [String: Any] = [
             "type": "object",
@@ -1158,7 +1158,8 @@ struct ToolSchemaNormalizationTests {
         let a = (b?["properties"] as? [String: Any])?["a"] as? [String: Any]
         #expect(root?["type"] as? String == "object")
         #expect(b?["type"] as? String == "object")
-        #expect(a?["type"] as? String == "string")
+        #expect(a?["type"] as? String == "object")
+        #expect(a?["properties"] == nil)
     }
 
     /// jsonref `test_actual_references_not_copies`: jsonref aliases one object at every
@@ -1589,9 +1590,35 @@ struct ToolSchemaNormalizationTests {
         #expect(resolved["type"] as? String == "object")
         let child = (resolved["properties"] as? [String: Any])?["child"] as? [String: Any]
         let members = child?["anyOf"] as? [Any]
-        #expect((members?.first as? [String: Any])?["type"] as? String == "string")
+        #expect((members?.first as? [String: Any])?["type"] as? String == "object")
         #expect((members?.last as? [String: Any])?["type"] as? String == "null")
         #expect(!containsRef(resolved))
+    }
+
+    /// The model still learns what kind of value goes where the definition isn't repeated.
+    @Test func recursiveReferenceKeepsTheTypeAndDescriptionOfItsTarget() throws {
+        func resolved(_ definitions: [String: Any]) throws -> [String: Any] {
+            let schema: [String: Any] = [
+                "type": "object", "properties": ["value": ["$ref": "#/$defs/A"]], "$defs": definitions,
+            ]
+            let properties = try #require(resolveToolSchemaRefs(schema)["properties"] as? [String: Any])
+            return try #require(properties["value"] as? [String: Any])
+        }
+        let list = try resolved([
+            "A": ["type": "array", "description": "A list of lists", "items": ["$ref": "#/$defs/A"]]
+        ])
+        #expect(list["items"] as? [String: String] == ["type": "array", "description": "A list of lists"])
+
+        let union = try resolved([
+            "A": ["description": "A choice", "anyOf": [["type": "null"], ["$ref": "#/$defs/B"]]],
+            "B": ["type": "object", "description": "B", "properties": ["a": ["$ref": "#/$defs/A"]]],
+        ])
+        let object = try #require((union["anyOf"] as? [[String: Any]])?.last)
+        let property = (object["properties"] as? [String: Any])?["a"]
+        #expect(property as? [String: String] == ["type": "object", "description": "A choice"])
+
+        let itself = try resolved(["A": ["$ref": "#/$defs/A"]])
+        #expect(itself as? [String: String] == ["type": "string"])
     }
 
     /// `animal: Union[Cat, Dog]` plus `pets: List[Address]` — refs under `anyOf` and
