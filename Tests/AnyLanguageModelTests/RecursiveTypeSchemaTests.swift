@@ -349,6 +349,9 @@ struct RecursiveTypeSchemaTests {
     }
 
     /// The stored schema has the definitions of the union and the array before their own schemas are made.
+    ///
+    /// `ShelfLink.generationSchema` must not be the first schema that is read,
+    /// because Swift can't initialize a stored property inside its own initialization.
     @Test func aStoredSchemaCanHaveTheDefinitionOfAUnion() throws {
         let user = ShelfLinkUser.generationSchema
         try expectComplete(user)
@@ -395,11 +398,18 @@ struct RecursiveTypeSchemaTests {
     /// Starts work while its schema is being made.
     fileprivate struct Category: SchemaOnly {
         @TaskLocal static var work: (@Sendable () -> Void)?
-        static var generationSchema: GenerationSchema {
+        static var names: [String] {
             work?()
-            return GenerationSchema(type: Self.self, anyOf: ["a", "b"])
+            return ["a", "b"]
         }
+        static var generationSchema: GenerationSchema { GenerationSchema(type: Self.self, anyOf: names) }
     }
+    /// The macro's getter evaluates the guide.
+    @Generable fileprivate struct Note {
+        var title: String
+        @Guide(description: "One of the names", .anyOf(RecursiveTypeSchemaTests.Category.names)) var category: String
+    }
+    @Generable fileprivate struct Notebook { var notes: [Note] }
     fileprivate struct Item: SchemaOnly {
         static var generationSchema: GenerationSchema {
             GenerationSchema(
@@ -413,13 +423,14 @@ struct RecursiveTypeSchemaTests {
         [
             Category.generationSchema, Item.generationSchema, [Item].generationSchema,
             try GenerationSchema(root: .init(type: Item.self), dependencies: []),
+            Note.generationSchema, [Note].generationSchema, Notebook.generationSchema,
         ]
     }
 
     private func jsonOfItemSchemas() throws -> [String] { try Self.itemSchemas().map(json) }
 
     /// The task inherits the task-local values of the getter, and goes on after the getter returns.
-    @Test func aTaskThatAGetterStartsMakesCompleteSchemas() async throws {
+    @Test(arguments: [2, 6]) func aTaskThatAGetterStartsMakesCompleteSchemas(_ index: Int) async throws {
         let expected = try jsonOfItemSchemas()
         let (gate, opening) = AsyncStream<Void>.makeStream()
         let started = Locked<Task<[String], any Error>?>(nil)
@@ -433,12 +444,12 @@ struct RecursiveTypeSchemaTests {
                     }
                 }
             },
-            operation: { [Item].generationSchema }
+            operation: { index == 2 ? [Item].generationSchema : Notebook.generationSchema }
         )
         opening.finish()
         let task = try #require(started.withLock { $0 })
         #expect(try await task.value == expected)
-        #expect(try json(schema) == expected[2])
+        #expect(try json(schema) == expected[index])
     }
 
     /// The getter waits, so the types are still in progress while the other task and thread make their schemas.
