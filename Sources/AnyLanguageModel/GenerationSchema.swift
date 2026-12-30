@@ -341,8 +341,30 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
         }
     }
 
-    let root: Node
-    var defs: [String: Node]
+    /// The root, and the definitions that it refers to.
+    var root: Node { completed.storedRoot }
+    var defs: [String: Node] { completed.storedDefs }
+
+    var storedRoot: Node
+    var storedDefs: [String: Node]
+    /// The types that contain this schema and whose own schemas weren't ready, by the names that stand for them.
+    ///
+    /// Only the schema of a type that contains itself has them, while it's being made inside another schema.
+    var openReferences: [String: any Generable.Type] = [:]
+    /// The names, without a suffix, of the cases that have a temporary name, by the enumeration's name.
+    var unnamedCases: [String: [String]] = [:]
+
+    private var completed: GenerationSchema {
+        guard !openReferences.isEmpty else { return self }
+        var schema = self
+        schema.replaceOpenReferences()
+        return schema
+    }
+
+    public static func == (lhs: GenerationSchema, rhs: GenerationSchema) -> Bool {
+        let (lhs, rhs) = (lhs.completed, rhs.completed)
+        return lhs.storedRoot == rhs.storedRoot && lhs.storedDefs == rhs.storedDefs
+    }
 
     /// A string representation of the debug description.
     ///
@@ -430,19 +452,14 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
         let typeName = String(reflecting: type)
         var props: [String: Node] = [:]
         var required: Set<String> = []
-        var allDefs: [String: Node] = [:]
+        self.init(root: .ref(typeName), defs: [:])
 
         for property in properties {
             props[property.name] = property.node
             if !property.isOptional {
                 required.insert(property.name)
             }
-            for (defName, defNode) in property.deps {
-                if let existing = allDefs[defName], existing != defNode {
-                    fatalError("Duplicate type '\(defName)' with different structure")
-                }
-                allDefs[defName] = defNode
-            }
+            include(property.schema)
         }
 
         let objectNode = ObjectNode(
@@ -452,10 +469,7 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
             representsNilExplicitly: explicitNil,
             propertyOrder: properties.map(\.name)
         )
-        allDefs[typeName] = .object(objectNode)
-
-        self.root = .ref(typeName)
-        self.defs = allDefs
+        storedDefs[typeName] = .object(objectNode)
     }
 
     /// Creates a schema for a string enumeration.
@@ -473,8 +487,7 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
             fatalError("Empty choices for enum schema")
         }
         let node = StringNode(description: description, pattern: nil, enumChoices: choices)
-        self.root = .string(node)
-        self.defs = [:]
+        self.init(root: .string(node), defs: [:])
     }
 
     /// The property that names the case in the object of an enumeration case,
@@ -495,23 +508,29 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
         cases: [(name: String, properties: [GenerationSchema.Property])]
     ) {
         let typeName = String(reflecting: type)
-        var members: [Node] = []
-        var allDefs: [String: Node] = [:]
+        self.init(root: .ref(typeName), defs: [:])
 
         // Collect the values' types first,
         // so that no case's definition takes the name of one of them.
-        for (_, properties) in cases {
-            for property in properties {
-                for (defName, defNode) in property.deps {
-                    if let existing = allDefs[defName], existing != defNode {
-                        fatalError("Duplicate type '\(defName)' with different structure")
-                    }
-                    allDefs[defName] = defNode
-                }
-            }
+        for property in cases.flatMap(\.properties) {
+            include(property.schema)
         }
 
-        for (name, properties) in cases {
+        // Name each case as Foundation Models does, after the enumeration.
+        let baseNames = cases.map { "\(typeName).Discriminated\($0.name.prefix(1).uppercased() + $0.name.dropFirst())" }
+        let caseNames: [String]
+        if let names = Self.caseNames(baseNames, in: storedDefs[typeName]) {
+            // A value contains the enumeration, so its cases already have names.
+            caseNames = names
+        } else if !openReferences.isEmpty {
+            // Not all of the names to avoid are known yet.
+            caseNames = baseNames.indices.map { Self.temporaryCaseName(baseNames[$0], at: $0) }
+            unnamedCases[typeName] = baseNames
+        } else {
+            caseNames = Self.caseNames(baseNames, in: typeName, avoiding: Set(storedDefs.keys))
+        }
+
+        for ((name, properties), caseName) in zip(cases, caseNames) {
             // Like Foundation Models, `type` is a constant.
             // Providers whose schemas don't support `const` get a one-choice `enum`.
             let typeProperty = Self.caseTypeProperty
@@ -523,18 +542,7 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
                     required.insert(property.name)
                 }
             }
-            // Name the case as Foundation Models does, after the enumeration.
-            // Cases whose names differ only in their first letter, like `foo` and `Foo`,
-            // or a value's type with the same name,
-            // get the first free numeric suffix, starting at 2.
-            let baseName = "\(typeName).Discriminated\(name.prefix(1).uppercased() + name.dropFirst())"
-            var caseName = baseName
-            var suffix = 2
-            while caseName == typeName || allDefs[caseName] != nil {
-                caseName = "\(baseName)\(suffix)"
-                suffix += 1
-            }
-            allDefs[caseName] = .object(
+            storedDefs[caseName] = .object(
                 ObjectNode(
                     description: description,
                     properties: props,
@@ -542,12 +550,8 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
                     propertyOrder: [typeProperty] + properties.map(\.name)
                 )
             )
-            members.append(.ref(caseName))
         }
-
-        allDefs[typeName] = .anyOf(members)
-        self.root = .ref(typeName)
-        self.defs = allDefs
+        storedDefs[typeName] = .anyOf(caseNames.map(Node.ref))
     }
 
     /// Creates a schema as the union of several other types.
@@ -565,30 +569,18 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
             fatalError("Empty types for anyOf schema")
         }
 
-        var members: [Node] = []
-        var allDefs: [String: Node] = [:]
-
-        for t in types {
-            let tSchema = t.generationSchema
-            for (defName, defNode) in tSchema.defs {
-                if let existing = allDefs[defName], existing != defNode {
-                    fatalError("Duplicate type '\(defName)' with different structure")
-                }
-                allDefs[defName] = defNode
+        self.init(root: .null, defs: [:])
+        storedRoot = .anyOf(
+            types.map { type in
+                let choice = Self.schema(of: type)
+                include(choice)
+                // The definition can have another name than the type, as in a property.
+                if case .ref = choice.storedRoot { return choice.storedRoot }
+                let name = String(reflecting: type)
+                storedDefs[name] = choice.storedRoot
+                return .ref(name)
             }
-
-            // The definition can have another name than the type, as in a property.
-            if case .ref = tSchema.root {
-                members.append(tSchema.root)
-            } else {
-                let tName = String(reflecting: t)
-                allDefs[tName] = tSchema.root
-                members.append(.ref(tName))
-            }
-        }
-
-        self.root = .anyOf(members)
-        self.defs = allDefs
+        )
     }
 
     /// Creates a schema by providing an array of dynamic schemas.
@@ -623,25 +615,25 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
         }
 
         let definedNames = dependencies.reduce(into: root.definedNames) { $0.formUnion($1.definedNames) }
-        var typeDefs: [String: Node] = [:]
+        var types = GenerationSchema(root: .null, defs: [:])
 
         // Convert root
-        let rootNode = try Self.convertDynamic(root, definedNames: definedNames, defs: &allDefs, typeDefs: &typeDefs)
+        let rootNode = try Self.convertDynamic(root, definedNames: definedNames, defs: &allDefs, types: &types)
 
         // Convert all dependencies
         for dep in dependencies {
-            _ = try Self.convertDynamic(dep, definedNames: definedNames, defs: &allDefs, typeDefs: &typeDefs)
+            _ = try Self.convertDynamic(dep, definedNames: definedNames, defs: &allDefs, types: &types)
         }
-        for (name, node) in typeDefs {
-            try Self.define(name, as: node, in: &allDefs)
-        }
+        self.init(root: rootNode, defs: allDefs)
+        try include(types, where: { _ in true })
 
         // Validate all references
         var undefinedRefs: [String] = []
-        try Self.validateRefs(rootNode, defs: allDefs, undefinedRefs: &undefinedRefs)
-        for (_, defNode) in allDefs {
-            try Self.validateRefs(defNode, defs: allDefs, undefinedRefs: &undefinedRefs)
+        try Self.validateRefs(rootNode, defs: storedDefs, undefinedRefs: &undefinedRefs)
+        for (_, defNode) in storedDefs {
+            try Self.validateRefs(defNode, defs: storedDefs, undefinedRefs: &undefinedRefs)
         }
+        undefinedRefs.removeAll { openReferences[$0] != nil }
 
         if !undefinedRefs.isEmpty {
             throw SchemaError.undefinedReferences(
@@ -650,14 +642,11 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
                 context: SchemaError.Context(debugDescription: "Undefined references")
             )
         }
-
-        self.root = rootNode
-        self.defs = allDefs
     }
 
     init(root: Node, defs: [String: Node]) {
-        self.root = root
-        self.defs = defs
+        self.storedRoot = root
+        self.storedDefs = defs
     }
 
     static func primitive<T: Generable>(_: T.Type, node: Node) -> GenerationSchema {
@@ -673,30 +662,15 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
         return nil
     }
 
-    /// Adds a definition, or keeps an equal one that is there, with its order of properties.
-    private static func define(_ name: String, as node: Node, in defs: inout [String: Node]) throws {
-        guard let existing = defs[name] else {
-            defs[name] = node
-            return
-        }
-        if existing != node {
-            throw SchemaError.duplicateType(
-                schema: nil,
-                type: name,
-                context: SchemaError.Context(debugDescription: "Different definitions with one name")
-            )
-        }
-    }
-
     /// Returns the node of a dynamic schema.
     ///
     /// The schemas that the app defines go to `defs`,
-    /// and those that generable types bring go to `typeDefs`.
+    /// and those that generable types bring go to `types`.
     private static func convertDynamic(
         _ dynamic: DynamicGenerationSchema,
         definedNames: Set<String>,
         defs: inout [String: Node],
-        typeDefs: inout [String: Node],
+        types: inout GenerationSchema,
         dynamicProp: DynamicGenerationSchema.Property? = nil
     ) throws -> Node {
         switch dynamic.body {
@@ -708,7 +682,7 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
                     prop.schema,
                     definedNames: definedNames,
                     defs: &defs,
-                    typeDefs: &typeDefs,
+                    types: &types,
                     dynamicProp: prop
                 )
                 if !prop.isOptional {
@@ -732,7 +706,7 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
 
         case .anyOf(let name, _, let choices):
             let nodes = try choices.map {
-                try convertDynamic($0, definedNames: definedNames, defs: &defs, typeDefs: &typeDefs)
+                try convertDynamic($0, definedNames: definedNames, defs: &defs, types: &types)
             }
             let node = Node.anyOf(nodes)
             if let name = name {
@@ -756,21 +730,18 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
             return node
 
         case .array(let item, let min, let max):
-            let itemNode = try convertDynamic(item, definedNames: definedNames, defs: &defs, typeDefs: &typeDefs)
+            let itemNode = try convertDynamic(item, definedNames: definedNames, defs: &defs, types: &types)
             return .array(
                 ArrayNode(description: dynamicProp?.description, items: itemNode, minItems: min, maxItems: max)
             )
 
         case .type(let name, let makeSchema):
-            // Checked first, because the schema of a recursive type can't be made.
             if let name, definedNames.contains(name) { return .ref(name) }
-            let (node, definitions) = makeSchema(dynamicProp?.description)
+            let schema = makeSchema(dynamicProp?.description)
             // The full name of a type has the name of its module and a dot.
             // A name without one is not a type's, so a schema with that name doesn't replace it.
-            for (name, node) in definitions where !(definedNames.contains(name) && name.contains(".")) {
-                try define(name, as: node, in: &typeDefs)
-            }
-            return node
+            try types.include(schema, where: { !(definedNames.contains($0) && $0.contains(".")) })
+            return schema.storedRoot
 
         case .null:
             return .null
@@ -832,19 +803,19 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
             for key in defsContainer.allKeys {
                 defs[key.stringValue] = try defsContainer.decode(Node.self, forKey: key)
             }
-            self.defs = defs
+            self.storedDefs = defs
         } else {
-            self.defs = [:]
+            self.storedDefs = [:]
         }
 
         // Decode the root - could be inline or a ref
         if container.contains(.ref) {
             let refString = try container.decode(String.self, forKey: .ref)
             let name = refString.replacingOccurrences(of: "#/$defs/", with: "")
-            self.root = .ref(name)
+            self.storedRoot = .ref(name)
         } else {
             // Inline root - decode as a node
-            self.root = try Node(from: decoder)
+            self.storedRoot = try Node(from: decoder)
         }
     }
 
@@ -876,9 +847,10 @@ extension GenerationSchema {
     /// typed and have optional descriptions and guides.
     public struct Property: Sendable {
         let name: String
-        let node: Node
         let isOptional: Bool
-        var deps: [String: Node]
+        /// The property's node as the root, and the definitions that it refers to.
+        let schema: GenerationSchema
+        var node: Node { schema.storedRoot }
 
         /// Create a property that contains a generable type.
         ///
@@ -896,10 +868,7 @@ extension GenerationSchema {
         ) where Value: Generable {
             self.name = name
             self.isOptional = false
-
-            let (node, deps) = Self.buildNode(for: Value.self, description: description, guides: guides)
-            self.node = node
-            self.deps = deps
+            self.schema = Self.schema(for: Value.self, description: description, guides: guides)
         }
 
         /// Create an optional property that contains a generable type.
@@ -918,10 +887,7 @@ extension GenerationSchema {
         ) where Value: Generable {
             self.name = name
             self.isOptional = true
-
-            let (node, deps) = Self.buildNode(for: Value.self, description: description, guides: guides)
-            self.node = node
-            self.deps = deps
+            self.schema = Self.schema(for: Value.self, description: description, guides: guides)
         }
 
         /// Create a property that contains a string type.
@@ -940,8 +906,7 @@ extension GenerationSchema {
         ) {
             self.name = name
             self.isOptional = false
-            self.node = .string(StringNode(description: description, pattern: nil, enumChoices: nil))
-            self.deps = [:]
+            self.schema = GenerationSchema(root: .string(StringNode(description: description)), defs: [:])
         }
 
         /// Create an optional property that contains a generable type.
@@ -960,48 +925,40 @@ extension GenerationSchema {
         ) {
             self.name = name
             self.isOptional = true
-            self.node = .string(StringNode(description: description, pattern: nil, enumChoices: nil))
-            self.deps = [:]
+            self.schema = GenerationSchema(root: .string(StringNode(description: description)), defs: [:])
         }
 
-        static func buildNode<Value: Generable>(
+        static func schema<Value: Generable>(
             for type: Value.Type,
             description: String?,
             guides: [GenerationGuide<Value>]
-        ) -> (Node, [String: Node]) {
+        ) -> GenerationSchema {
             func constrained(_ node: Node) -> Node { guides.reduce(node) { $1.constraining($0) } }
 
             // Check if it's a primitive type
             if type == Bool.self {
-                return (.boolean, [:])
+                return GenerationSchema(root: .boolean, defs: [:])
             } else if type == String.self {
-                return (constrained(.string(StringNode(description: description))), [:])
+                return GenerationSchema(root: constrained(.string(StringNode(description: description))), defs: [:])
             } else if type == Int.self {
-                return (constrained(.number(.integer(description: description, bounds: .unbounded))), [:])
+                let node = Node.number(.integer(description: description, bounds: .unbounded))
+                return GenerationSchema(root: constrained(node), defs: [:])
             } else if type == Float.self || type == Double.self || type == Decimal.self {
-                return (constrained(.number(.floatingPoint(description: description, bounds: .unbounded))), [:])
-            } else {
-                // Complex type - use its schema
-                let schema = Value.generationSchema
-
-                // Arrays should be inlined, not referenced
-                if case .array(let arrayNode) = schema.root {
-                    var updatedArrayNode = arrayNode
-                    updatedArrayNode.description = description
-                    return (constrained(.array(updatedArrayNode)), schema.defs)
-                }
-
-                // The definition can have another name than the type,
-                // when the type's schema is the schema of another type or a dynamic one.
-                if case .ref = schema.root {
-                    return (schema.root, schema.defs)
-                }
-
-                let typeName = String(reflecting: Value.self)
-                var deps = schema.defs
-                deps[typeName] = schema.root
-                return (.ref(typeName), deps)
+                let node = Node.number(.floatingPoint(description: description, bounds: .unbounded))
+                return GenerationSchema(root: constrained(node), defs: [:])
             }
+
+            // Complex type - use its schema
+            var schema = GenerationSchema.schema(of: type)
+
+            // Arrays should be inlined, not referenced
+            if case .array(var arrayNode) = schema.storedRoot {
+                arrayNode.description = description
+                schema.storedRoot = constrained(.array(arrayNode))
+            } else {
+                schema.nameRoot(String(reflecting: type))
+            }
+            return schema
         }
     }
 }

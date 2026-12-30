@@ -1,0 +1,461 @@
+import Foundation
+import Testing
+
+@testable import AnyLanguageModel
+
+/// A type whose schema is written by hand.
+fileprivate protocol SchemaOnly: Generable {}
+
+extension SchemaOnly {
+    init(_ content: GeneratedContent) throws { throw GeneratedContentError.typeMismatch }
+    var generatedContent: GeneratedContent { GeneratedContent("") }
+}
+
+/// How many times a schema of `RecursiveTypeSchemaTests.Part` was made.
+private let partSchemaCount = Locked(0)
+
+@Suite("Schemas of types that contain themselves")
+struct RecursiveTypeSchemaTests {
+    private func name(_ type: any Generable.Type) -> String { String(reflecting: type) }
+
+    private func json(_ schema: GenerationSchema) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: try encoder.encode(schema), as: UTF8.self)
+    }
+
+    /// Every name that the encoded schema refers to has a definition, and no name is a temporary one.
+    private func expectComplete(
+        _ schema: GenerationSchema,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) throws {
+        let json = try json(schema)
+        let names = json.matches(of: /"\$ref":"#\/\$defs\/([^"]*)"/).map { String($0.output.1) }
+        #expect(Set(names).isSubset(of: schema.defs.keys), "\(json)", sourceLocation: sourceLocation)
+        #expect(!json.contains("\\u0000"), "\(json)", sourceLocation: sourceLocation)
+        #expect(try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8)) == schema)
+    }
+
+    /// Uses each type directly, in an array, a property, a union, and a dynamic schema, and all of them in one schema.
+    ///
+    /// Creating a schema with two definitions of one type would crash.
+    private func expectSameDefinitions(
+        _ types: [any Generable.Type],
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) throws {
+        func property<T: Generable>(_ type: T.Type, _ name: String) -> GenerationSchema.Property {
+            .init(name: name, type: type)
+        }
+        func items<T: Generable>(_ type: T.Type) -> any Generable.Type { [T].self }
+        func dynamic<T: Generable>(_ type: T.Type) throws -> GenerationSchema {
+            try GenerationSchema(root: .init(arrayOf: .init(type: type)), dependencies: [])
+        }
+        struct Holder: SchemaOnly {
+            static var generationSchema: GenerationSchema { fatalError("Not used") }
+        }
+        func holder(_ types: [any Generable.Type]) -> GenerationSchema {
+            GenerationSchema(
+                type: Holder.self,
+                properties: types.enumerated().map { property($1, "p\($0)") }
+            )
+        }
+        for type in types {
+            let own = type.generationSchema
+            for schema in try [
+                own, items(type).generationSchema, holder([type]), GenerationSchema(type: Holder.self, anyOf: [type]),
+                dynamic(type),
+            ] {
+                try expectComplete(schema, sourceLocation: sourceLocation)
+                for (name, node) in own.defs {
+                    #expect(schema.defs[name] == node, "\(type): \(name)", sourceLocation: sourceLocation)
+                }
+            }
+        }
+        let all = holder(types)
+        #expect(all == holder(types), sourceLocation: sourceLocation)
+        // The names of the holder's properties depend on the order.
+        let definitions = all.defs.filter { $0.key != name(Holder.self) }
+        #expect(holder(types.reversed()).defs.filter { $0.key != name(Holder.self) } == definitions)
+        for start in types.indices {
+            let rotated = types[start...] + types[..<start]
+            #expect(GenerationSchema(type: Holder.self, anyOf: Array(rotated)).defs == definitions)
+        }
+    }
+
+    // MARK: - Generable types
+
+    @Test func aTypeRefersToItself() throws {
+        let tree = name(Recursive.Tree.self)
+        let expected =
+            ##"{"$defs":{"\##(tree)":{"additionalProperties":false,"description":"A part of a tree","properties":"##
+            + ##"{"children":{"description":"The parts below this one","items":{"$ref":"#/$defs/\##(tree)"},"##
+            + ##""maxItems":3,"type":"array"},"name":{"description":"One word","type":"string"}},"##
+            + ##""required":["children","name"],"type":"object"}},"$ref":"#/$defs/\##(tree)"}"##
+        #expect(try json(Recursive.Tree.generationSchema) == expected)
+        guard case .object(let object)? = Recursive.Tree.generationSchema.defs[tree] else {
+            Issue.record("Expected an object")
+            return
+        }
+        #expect(object.propertyOrder == ["name", "children"])
+    }
+
+    @Test func anArrayOfTheTypeRefersToIt() {
+        let schema = [Recursive.Tree].generationSchema
+        #expect(schema.root == .array(.init(items: .ref(name(Recursive.Tree.self)))))
+        #expect(schema.defs == Recursive.Tree.generationSchema.defs)
+    }
+
+    @Test func typesThatContainEachOtherHaveOneDefinitionEach() throws {
+        let person = Recursive.Person.generationSchema
+        let team = Recursive.Team.generationSchema
+        #expect(Set(person.defs.keys) == [name(Recursive.Person.self), name(Recursive.Team.self)])
+        #expect(person.defs == team.defs)
+        #expect(person.root == .ref(name(Recursive.Person.self)))
+        #expect(team.root == .ref(name(Recursive.Team.self)))
+    }
+
+    @Test func casesThatCarryTheEnumerationKeepTheirNames() throws {
+        let expression = name(Recursive.Expression.self)
+        let schema = Recursive.Expression.generationSchema
+        let cases = ["Number", "Negative", "Sum"].map { "\(expression).Discriminated\($0)" }
+        #expect(Set(schema.defs.keys) == Set(cases + [expression]))
+        #expect(schema.defs[expression] == .anyOf(cases.map(GenerationSchema.Node.ref)))
+    }
+
+    @Test func theDefinitionsDoNotDependOnWhereATypeIsUsed() throws {
+        try expectSameDefinitions([
+            Recursive.Tree.self, Recursive.Person.self, Recursive.Team.self, Recursive.Expression.self,
+            Recursive.Folder.self, Recursive.Entry.self,
+        ])
+    }
+
+    struct PlantTool: Tool {
+        @Generable struct Arguments { var tree: Recursive.Tree }
+        let name = "plant"
+        let description = "Plants a tree"
+        func call(arguments: Arguments) async throws -> String { arguments.tree.name }
+    }
+
+    @Test func toolArgumentsCanContainTheType() throws {
+        let schema = PlantTool().parameters
+        try expectComplete(schema)
+        #expect(schema.defs[name(Recursive.Tree.self)] == Recursive.Tree.generationSchema.defs.values.first)
+    }
+
+    // MARK: - Names of cases
+
+    /// A value's type has the name that the case would have, so the case gets another one.
+    @Generable enum Statement {
+        case block(DiscriminatedBlock)
+        case text(String)
+
+        @Generable struct DiscriminatedBlock { var statements: [Statement] }
+    }
+
+    /// Here only the value of a value has such a name.
+    @Generable enum Command {
+        case run(Script)
+        case stop
+
+        @Generable struct Script { var steps: [DiscriminatedRun] }
+        @Generable struct DiscriminatedRun { var commands: [Command] }
+    }
+
+    @Generable enum Letter {
+        case a([Letter])
+        case A([Letter])
+    }
+
+    @Test func caseNamesAvoidTheOtherDefinitions() throws {
+        let statement = name(Statement.self)
+        let block = name(Statement.DiscriminatedBlock.self)
+        for schema in [Statement.generationSchema, Statement.DiscriminatedBlock.generationSchema] {
+            #expect(
+                schema.defs[statement]
+                    == .anyOf([.ref("\(block)2"), .ref("\(statement).DiscriminatedText")])
+            )
+        }
+        let command = name(Command.self)
+        for schema in [
+            Command.generationSchema, Command.Script.generationSchema, Command.DiscriminatedRun.generationSchema,
+        ] {
+            #expect(
+                schema.defs[command]
+                    == .anyOf([.ref("\(command).DiscriminatedRun2"), .ref("\(command).DiscriminatedStop")])
+            )
+        }
+        #expect(
+            Letter.generationSchema.defs[name(Letter.self)]
+                == .anyOf(["", "2"].map { .ref("\(name(Letter.self)).DiscriminatedA\($0)") })
+        )
+        try expectSameDefinitions([
+            Statement.self, Statement.DiscriminatedBlock.self, Command.self, Command.Script.self,
+            Command.DiscriminatedRun.self, Letter.self,
+        ])
+    }
+
+    // MARK: - Schemas written by hand
+
+    /// Has the schema of a type that contains it.
+    fileprivate struct Alias: SchemaOnly {
+        static var generationSchema: GenerationSchema { Original.generationSchema }
+    }
+    fileprivate struct Original: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(
+                type: Self.self,
+                properties: [
+                    .init(name: "alias", type: Alias?.self), .init(name: "all", type: [Alias].self),
+                    .init(name: "own", type: [Original].self),
+                ]
+            )
+        }
+    }
+
+    /// Has a dynamic schema with another name.
+    fileprivate struct Renamed: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            try! GenerationSchema(
+                root: .init(
+                    name: "Short",
+                    properties: [
+                        .init(name: "list", description: "More", schema: .init(type: [Renamed].self)),
+                        .init(name: "user", schema: .init(type: UserOfRenamed.self), isOptional: true),
+                    ]
+                ),
+                dependencies: []
+            )
+        }
+    }
+    fileprivate struct UserOfRenamed: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(type: Self.self, properties: [.init(name: "renamed", type: Renamed.self)])
+        }
+    }
+
+    /// A union that is written in place, like any JSON value.
+    fileprivate struct AnyValue: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(type: Self.self, anyOf: [String.self, [AnyValue].self, Pair.self])
+        }
+    }
+    fileprivate struct Pair: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(
+                type: Self.self,
+                properties: [
+                    .init(name: "value", description: "One", type: AnyValue.self),
+                    .init(name: "values", type: [AnyValue].self),
+                ]
+            )
+        }
+    }
+
+    /// An array of itself, and an array of a type that contains it.
+    fileprivate struct Nested: SchemaOnly {
+        static var generationSchema: GenerationSchema { [Nested].generationSchema }
+    }
+    fileprivate struct Row: SchemaOnly {
+        static var generationSchema: GenerationSchema { [Cell].generationSchema }
+    }
+    fileprivate struct Cell: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(type: Self.self, properties: [.init(name: "row", description: "Inner", type: Row.self)])
+        }
+    }
+
+    /// Reaches a union that is ready while a type in that union isn't.
+    fileprivate struct Hub: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(
+                type: Self.self,
+                properties: [.init(name: "choice", type: Choice.self), .init(name: "alias", type: ChoiceAlias.self)]
+            )
+        }
+    }
+    @Generable fileprivate enum Choice { case hub([Hub]), hubs([[Hub]]), end }
+    fileprivate struct ChoiceAlias: SchemaOnly {
+        static var generationSchema: GenerationSchema { Choice.generationSchema }
+    }
+
+    @Test func referencesNameTheDefinitionThatATypeHas() throws {
+        #expect(Alias.generationSchema == Original.generationSchema)
+        #expect(Array(Original.generationSchema.defs.keys) == [name(Original.self)])
+        #expect(Set(Renamed.generationSchema.defs.keys) == ["Short", name(UserOfRenamed.self)])
+        #expect(UserOfRenamed.generationSchema.defs == Renamed.generationSchema.defs)
+        try expectSameDefinitions([Alias.self, Original.self])
+        try expectSameDefinitions([Renamed.self, UserOfRenamed.self])
+    }
+
+    @Test func schemasWrittenInPlaceGetADefinition() throws {
+        #expect(AnyValue.generationSchema.defs[name(AnyValue.self)] == AnyValue.generationSchema.root)
+        #expect(Nested.generationSchema.root == .array(.init(items: .ref(name(Nested.self)))))
+        try expectSameDefinitions([AnyValue.self, Pair.self])
+        try expectSameDefinitions([Nested.self])
+        try expectSameDefinitions([Row.self, Cell.self])
+    }
+
+    @Test func aUnionCanBeReadyBeforeATypeInIt() throws {
+        try expectSameDefinitions([Hub.self, Choice.self, ChoiceAlias.self])
+        try expectSameDefinitions([Choice.self, ChoiceAlias.self, Hub.self])
+    }
+
+    /// The stored schema is made while the schema of `Owner` isn't ready.
+    fileprivate struct Owner: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(type: Self.self, properties: [.init(name: "stored", type: [Stored].self)])
+        }
+    }
+    fileprivate struct Stored: SchemaOnly {
+        static let generationSchema = GenerationSchema(
+            type: Stored.self,
+            properties: [.init(name: "owner", type: [Owner].self)]
+        )
+    }
+
+    @Test func aStoredSchemaIsCompletedWhenItIsUsed() throws {
+        let owner = [Owner].generationSchema
+        try expectComplete(owner)
+        try expectComplete(Stored.generationSchema)
+        #expect(Stored.generationSchema.defs == owner.defs)
+        #expect(Owner.generationSchema.defs == owner.defs)
+        try expectSameDefinitions([Owner.self, Stored.self])
+    }
+
+    /// A type that is nothing but itself has a definition that no value satisfies.
+    fileprivate struct Itself: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            try! GenerationSchema(root: .init(type: Itself.self), dependencies: [])
+        }
+    }
+
+    @Test func aTypeThatIsOnlyItselfHasADefinition() throws {
+        let schema = Itself.generationSchema
+        #expect(schema.defs == [name(Itself.self): .ref(name(Itself.self))])
+        #expect(throws: GenerationSchema.InliningError.self) { try schema.inlinedJSONSchema() }
+        #expect(schema.schemaPrompt().contains("$defs"))
+    }
+
+    // MARK: - Dynamic schemas
+
+    @Test func aDynamicSchemaTakesThePlaceOfATypeInACycle() throws {
+        let team = name(Recursive.Team.self)
+        let schema = try GenerationSchema(
+            root: .init(type: Recursive.Person.self),
+            dependencies: [.init(name: team, properties: [.init(name: "title", schema: .init(type: String.self))])]
+        )
+        try expectComplete(schema)
+        guard case .object(let object)? = schema.defs[team] else {
+            Issue.record("Expected an object")
+            return
+        }
+        #expect(object.propertyOrder == ["title"])
+    }
+
+    // MARK: - Reading a schema
+
+    @Test func aSchemaWithoutReferencesIsNotPossible() {
+        let tree = name(Recursive.Tree.self)
+        for schema in [Recursive.Tree.generationSchema, [Recursive.Tree].generationSchema] {
+            #expect(throws: GenerationSchema.InliningError.recursiveReference(tree)) {
+                try schema.inlinedJSONSchema()
+            }
+        }
+    }
+
+    // MARK: - Values
+
+    private let tree = Recursive.Tree(
+        name: "root",
+        children: [
+            .init(name: "left", children: [.init(name: "leaf", children: [])]),
+            .init(name: "right", children: []),
+        ]
+    )
+
+    @Test func contentConvertsToTheTypeAndBack() throws {
+        #expect(try Recursive.Tree(tree.generatedContent) == tree)
+        #expect(try Recursive.Tree(GeneratedContent(json: tree.generatedContent.jsonString)) == tree)
+        let expression = Recursive.Expression.sum(.negative(.number(1)), .number(2))
+        #expect(try Recursive.Expression(expression.generatedContent) == expression)
+
+        // The JSON of a reply that isn't complete yet
+        let partial = try Recursive.Tree.PartiallyGenerated(
+            GeneratedContent(json: #"{"name":"root","children":[{"name":"left","children":[{"name":"le"#)
+        )
+        #expect(partial.name == "root")
+        #expect(partial.children?.first?.children?.first?.name == "le")
+        #expect(partial.children?.first?.children?.first?.children == nil)
+    }
+
+    @Test func sessionsAnswerWithTheType() async throws {
+        let json = tree.generatedContent.jsonString
+        let model = MockLanguageModel { _, _ in json }
+        let session = LanguageModelSession(model: model)
+        let response = try await session.respond(to: "Make a tree", generating: Recursive.Tree.self)
+        #expect(response.content == tree)
+        let list = try await LanguageModelSession(model: MockLanguageModel { _, _ in "[\(json)]" })
+            .respond(to: "Make trees", generating: [Recursive.Tree].self)
+        #expect(list.content == [tree])
+
+        let stream = try await LanguageModelSession(model: model)
+            .streamResponse(to: "Make a tree", generating: Recursive.Tree.self).collect()
+        #expect(stream.content == tree)
+    }
+
+    @Test func aTranscriptKeepsTheSchema() throws {
+        let transcript = Transcript(entries: [
+            .instructions(
+                .init(segments: [], toolDefinitions: [Transcript.ToolDefinition(tool: PlantTool())])
+            ),
+            .prompt(
+                .init(
+                    segments: [.text(.init(content: "Make a tree"))],
+                    responseFormat: .init(type: Recursive.Tree.self)
+                )
+            ),
+        ])
+        let decoded = try JSONDecoder().decode(Transcript.self, from: JSONEncoder().encode(transcript))
+        #expect(decoded == transcript)
+    }
+
+    // MARK: - Many types
+
+    /// Six types that each contain all six. There are about two thousand paths through them.
+    fileprivate struct Part<Key>: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            partSchemaCount.withLock { $0 += 1 }
+            return GenerationSchema(
+                type: Self.self,
+                properties: [
+                    .init(name: "a", type: [Part<Int>].self), .init(name: "b", type: [Part<Int8>].self),
+                    .init(name: "c", type: [Part<Int16>].self), .init(name: "d", type: [Part<Int32>].self),
+                    .init(name: "e", type: [Part<Int64>].self), .init(name: "f", type: [Part<UInt>].self),
+                ]
+            )
+        }
+    }
+
+    @Test func typesThatAllContainEachOtherAreNotVisitedAlongEachPath() throws {
+        let schema = Part<Int>.generationSchema
+        #expect(schema.defs.count == 6)
+        // Each of the six properties visits the six types once.
+        #expect(partSchemaCount.withLock { $0 } <= 40)
+        #expect(Part<UInt>.generationSchema.defs == schema.defs)
+    }
+
+    @Test func schemasCanBeMadeConcurrently() async throws {
+        let expected = Recursive.Person.generationSchema
+        await withTaskGroup(of: Bool.self) { group in
+            for index in 0 ..< 200 {
+                group.addTask {
+                    let schema =
+                        index.isMultiple(of: 2)
+                        ? Recursive.Person.generationSchema : Recursive.Team.generationSchema
+                    return schema.defs == expected.defs
+                }
+            }
+            for await isEqual in group { #expect(isEqual) }
+        }
+    }
+}

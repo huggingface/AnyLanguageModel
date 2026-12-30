@@ -29,6 +29,10 @@ public protocol Generable: ConvertibleFromGeneratedContent, ConvertibleToGenerat
     associatedtype PartiallyGenerated: ConvertibleFromGeneratedContent = Self
 
     /// An instance of the generation schema.
+    ///
+    /// If you implement this for a type that contains itself, directly or through other types,
+    /// use a computed property.
+    /// A stored one would need its own value while it's initialized.
     static var generationSchema: GenerationSchema { get }
 }
 
@@ -326,19 +330,9 @@ extension Array: Generable where Element: Generable {
 
     /// An instance of the generation schema.
     public static var generationSchema: GenerationSchema {
-        let elementSchema = Element.generationSchema
-        let arrayNode = GenerationSchema.ArrayNode(
-            description: nil,
-            items: elementSchema.root,
-            minItems: nil,
-            maxItems: nil
-        )
-        var schema = GenerationSchema.primitive(
-            [Element].self,
-            node: .array(arrayNode)
-        )
         // Array items can reference the element type and its nested dependencies.
-        schema.defs = elementSchema.defs
+        var schema = GenerationSchema.schema(of: Element.self)
+        schema.storedRoot = .array(GenerationSchema.ArrayNode(items: schema.storedRoot))
         return schema
     }
 }

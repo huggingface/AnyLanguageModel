@@ -9,7 +9,9 @@ import Testing
         enum Provider: CaseIterable {
             case chat, responses, openResponses, anthropic, gemini, ollama
 
-            func session() -> LanguageModelSession {
+            func session() -> LanguageModelSession { LanguageModelSession(model: model()) }
+
+            func model() -> any LanguageModel {
                 let http = SchemaURLProtocol.makeSession()
                 let model: any LanguageModel
                 switch self {
@@ -34,7 +36,7 @@ import Testing
                 case .ollama:
                     model = OllamaLanguageModel(model: "test", session: http)
                 }
-                return LanguageModelSession(model: model)
+                return model
             }
 
             func response(text: String) -> [String: Any] {
@@ -414,6 +416,56 @@ import Testing
             #expect(note["additionalProperties"] as? Bool == false)
             let value = (note["properties"] as? [String: [String: Any]])?["value"]
             #expect(value?["type"] as? [String] == ["string", "null"])
+        }
+    }
+
+    extension ProviderSchemaResponseTests {
+        struct PlantTool: Tool {
+            @Generable struct Arguments { var tree: Recursive.Tree }
+            let name = "plant"
+            let description = "Plants a tree"
+            func call(arguments: Arguments) async throws -> String { arguments.tree.name }
+        }
+
+        /// The schema for a response has no references, so the request isn't sent.
+        @Test(arguments: Provider.allCases, [false, true])
+        func recursiveResponseTypeThrows(_ provider: Provider, _ streaming: Bool) async throws {
+            SchemaURLProtocol.reset()
+            defer { SchemaURLProtocol.reset() }
+            let session = provider.session()
+            await #expect(
+                throws: GenerationSchema.InliningError.recursiveReference(String(reflecting: Recursive.Tree.self))
+            ) {
+                if streaming {
+                    _ = try await session.streamResponse(to: "Tree", generating: Recursive.Tree.self).collect()
+                } else {
+                    _ = try await session.respond(to: "Tree", generating: Recursive.Tree.self)
+                }
+            }
+            #expect(SchemaURLProtocol.recordedBodies.isEmpty)
+        }
+
+        /// OpenAI, Open Responses, and Ollama get the definitions of a tool's arguments.
+        /// Anthropic and Gemini get a schema without references.
+        @Test(arguments: Provider.allCases)
+        func recursiveToolArgumentsAreSentWithDefinitionsOrThrow(_ provider: Provider) async throws {
+            SchemaURLProtocol.reset()
+            defer { SchemaURLProtocol.reset() }
+            SchemaURLProtocol.enqueue(json: try json(provider.response(text: "Done")))
+            let session = LanguageModelSession(model: provider.model(), tools: [PlantTool()])
+            let tree = String(reflecting: Recursive.Tree.self)
+            if provider == .anthropic || provider == .gemini {
+                await #expect(throws: GenerationSchema.InliningError.recursiveReference(tree)) {
+                    try await session.respond(to: "Plant a tree")
+                }
+                #expect(SchemaURLProtocol.recordedBodies.isEmpty)
+            } else {
+                #expect(try await session.respond(to: "Plant a tree").content == "Done")
+                let body = String(decoding: try #require(SchemaURLProtocol.recordedBodies.first), as: UTF8.self)
+                    .replacingOccurrences(of: "\\/", with: "/")
+                #expect(body.contains(##""$ref":"#/$defs/\##(tree)""##))
+                #expect(body.contains(##""$defs":{"##))
+            }
         }
     }
 
