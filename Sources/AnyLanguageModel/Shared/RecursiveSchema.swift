@@ -77,7 +77,8 @@ extension Array: InlineArraySchema where Element: Generable {}
 extension GenerationSchema {
     /// Returns the schema of a type that another schema contains.
     ///
-    /// Use this and not `type.generationSchema`, which doesn't end for a type that contains itself.
+    /// Use this and not `type.generationSchema` where the schema of one type asks for the schema of another one.
+    /// When types contain each other, such calls of `generationSchema` would go on without an end.
     static func schema(of type: any Generable.Type) -> GenerationSchema {
         if type is any InlineArraySchema.Type { return type.generationSchema }
 

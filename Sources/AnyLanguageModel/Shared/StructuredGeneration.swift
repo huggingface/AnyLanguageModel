@@ -854,9 +854,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             return try await generateObject(objectNode)
         case .array(let arrayNode):
             nesting += 1
-            let output = try await generateArray(arrayNode)
-            nesting -= 1
-            return output
+            defer { nesting -= 1 }
+            return try await generateArray(arrayNode)
         case .string(let stringNode):
             return try await generateString(stringNode)
         case .number(let numberNode):
