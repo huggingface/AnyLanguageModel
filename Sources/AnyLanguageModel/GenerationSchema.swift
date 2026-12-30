@@ -599,40 +599,37 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
     /// - Throws: Throws there are schemas with naming conflicts or
     ///   references to undefined types.
     public init(root: DynamicGenerationSchema, dependencies: [DynamicGenerationSchema]) throws {
-        var nameMap: [String: DynamicGenerationSchema] = [:]
+        var names: Set<String> = []
         var allDefs: [String: Node] = [:]
 
-        // Build name map
         for dep in dependencies {
             if let name = dep.name {
-                if nameMap[name] != nil {
+                if !names.insert(name).inserted {
                     throw SchemaError.duplicateType(
                         schema: nil,
                         type: name,
                         context: SchemaError.Context(debugDescription: "Duplicate dependency name")
                     )
                 }
-                nameMap[name] = dep
             }
         }
 
-        if let rootName = root.name {
-            if nameMap[rootName] != nil {
-                throw SchemaError.duplicateType(
-                    schema: nil,
-                    type: rootName,
-                    context: SchemaError.Context(debugDescription: "Root name conflicts with dependency")
-                )
-            }
-            nameMap[rootName] = root
+        if let rootName = root.name, names.contains(rootName) {
+            throw SchemaError.duplicateType(
+                schema: nil,
+                type: rootName,
+                context: SchemaError.Context(debugDescription: "Root name conflicts with dependency")
+            )
         }
+
+        let definedNames = dependencies.reduce(into: root.definedNames) { $0.formUnion($1.definedNames) }
 
         // Convert root
-        let rootNode = try Self.convertDynamic(root, nameMap: nameMap, defs: &allDefs)
+        let rootNode = try Self.convertDynamic(root, definedNames: definedNames, defs: &allDefs)
 
         // Convert all dependencies
         for dep in dependencies {
-            _ = try Self.convertDynamic(dep, nameMap: nameMap, defs: &allDefs)
+            _ = try Self.convertDynamic(dep, definedNames: definedNames, defs: &allDefs)
         }
 
         // Validate all references
@@ -674,7 +671,7 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
 
     private static func convertDynamic(
         _ dynamic: DynamicGenerationSchema,
-        nameMap: [String: DynamicGenerationSchema],
+        definedNames: Set<String>,
         defs: inout [String: Node],
         dynamicProp: DynamicGenerationSchema.Property? = nil
     ) throws -> Node {
@@ -683,7 +680,12 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
             var props: [String: Node] = [:]
             var required: Set<String> = []
             for prop in properties {
-                props[prop.name] = try convertDynamic(prop.schema, nameMap: nameMap, defs: &defs, dynamicProp: prop)
+                props[prop.name] = try convertDynamic(
+                    prop.schema,
+                    definedNames: definedNames,
+                    defs: &defs,
+                    dynamicProp: prop
+                )
                 if !prop.isOptional {
                     required.insert(prop.name)
                 }
@@ -704,7 +706,7 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
             return node
 
         case .anyOf(let name, _, let choices):
-            let nodes = try choices.map { try convertDynamic($0, nameMap: nameMap, defs: &defs) }
+            let nodes = try choices.map { try convertDynamic($0, definedNames: definedNames, defs: &defs) }
             let node = Node.anyOf(nodes)
             if let name = name {
                 defs[name] = node
@@ -727,13 +729,17 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
             return node
 
         case .array(let item, let min, let max):
-            let itemNode = try convertDynamic(item, nameMap: nameMap, defs: &defs)
+            let itemNode = try convertDynamic(item, definedNames: definedNames, defs: &defs)
             return .array(
                 ArrayNode(description: dynamicProp?.description, items: itemNode, minItems: min, maxItems: max)
             )
 
-        case .scalar(let makeNode):
-            return makeNode(dynamicProp?.description)
+        case .type(let name, let makeSchema):
+            // Checked first, because the schema of a recursive type can't be made.
+            if let name, definedNames.contains(name) { return .ref(name) }
+            let (node, definitions) = makeSchema(dynamicProp?.description)
+            defs.merge(definitions) { defined, _ in defined }
+            return node
 
         case .null:
             return .null

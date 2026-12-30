@@ -12,12 +12,18 @@ public struct DynamicGenerationSchema: Sendable {
         case anyOf(name: String?, description: String?, choices: [DynamicGenerationSchema])
         case stringEnum(name: String?, description: String?, choices: [String])
         case array(item: DynamicGenerationSchema, min: Int?, max: Int?)
-        /// A Boolean, string, or number,
-        /// from a function that makes its node with a description.
-        case scalar(@Sendable (_ description: String?) -> GenerationSchema.Node)
+        /// A generable type, whose schema `makeSchema` returns.
+        ///
+        /// Another schema with the type's name, such as a dependency, replaces the type's own.
+        /// Booleans, strings, and numbers have no name.
+        case type(name: String?, makeSchema: TypeSchema)
         case null
         case reference(String)
     }
+
+    /// A function that returns the node of a type with a description, and the definitions it refers to.
+    internal typealias TypeSchema =
+        @Sendable (_ description: String?) -> (GenerationSchema.Node, [String: GenerationSchema.Node])
 
     internal let body: Body
     internal private(set) var representsNilExplicitly = false
@@ -25,9 +31,25 @@ public struct DynamicGenerationSchema: Sendable {
         switch body {
         case .object(let name, _, _), .anyOf(let name, _, _), .stringEnum(let name, _, _):
             return name
-        case .array, .scalar, .null, .reference:
+        case .array, .type, .null, .reference:
             return nil
         }
+    }
+
+    /// The names that this schema and the schemas in it define.
+    internal var definedNames: Set<String> {
+        let schemas: [DynamicGenerationSchema]
+        switch body {
+        case .object(_, _, let properties):
+            schemas = properties.map(\.schema)
+        case .anyOf(_, _, let choices):
+            schemas = choices
+        case .array(let item, _, _):
+            schemas = [item]
+        case .stringEnum, .type, .null, .reference:
+            schemas = []
+        }
+        return schemas.reduce(into: Set([name].compactMap { $0 })) { $0.formUnion($1.definedNames) }
     }
 
     /// Creates an object schema.
@@ -106,6 +128,13 @@ public struct DynamicGenerationSchema: Sendable {
 
     /// Creates a schema from a generable type and guides.
     ///
+    /// The schema includes the types that `type` refers to,
+    /// so you don't need to pass them as dependencies.
+    /// If another schema in the same ``GenerationSchema`` has the full name of `type`,
+    /// such as `MyApp.Pet`, that schema takes the place of the type's own.
+    /// This doesn't apply to an enumeration without associated values in an array type, such as `[Kind]`,
+    /// because the schema of the array contains the choices themselves.
+    ///
     /// - Parameters:
     ///   - type: A `Generable` type
     ///   - guides: Generation guides to apply to this `DynamicGenerationSchema`.
@@ -116,16 +145,11 @@ public struct DynamicGenerationSchema: Sendable {
         type: Value.Type,
         guides: [GenerationGuide<Value>] = []
     ) where Value: Generable {
-        if type == Bool.self || type == String.self || type == Int.self
+        let isScalar =
+            type == Bool.self || type == String.self || type == Int.self
             || type == Float.self || type == Double.self || type == Decimal.self
-        {
-            self.body = .scalar { description in
-                GenerationSchema.Property.buildNode(for: type, description: description, guides: guides).0
-            }
-        } else {
-            // Complex type - create a reference
-            let typeName = String(reflecting: Value.self)
-            self.body = .reference(typeName)
+        self.body = .type(name: isScalar ? nil : String(reflecting: type)) { description in
+            GenerationSchema.Property.buildNode(for: type, description: description, guides: guides)
         }
     }
 

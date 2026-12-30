@@ -8,6 +8,36 @@ private struct Placeholder {
     var value: Int
 }
 
+@Generable
+private enum Kind {
+    case cat, dog
+}
+
+@Generable
+private enum Shape {
+    case circle(radius: Int)
+    case named(String)
+}
+
+@Generable(description: "A pet")
+private struct Pet {
+    @Guide(.range(1 ... 5)) var age: Int
+    var kind: Kind
+}
+
+@Generable
+private struct Owner {
+    var pet: Pet
+    @Guide(.count(2)) var others: [Pet]
+}
+
+/// A type whose own schema can't be made, because it never ends.
+@Generable
+private struct Tree {
+    var value: Int
+    var children: [Tree]
+}
+
 @Suite("Guides in dynamic schemas")
 struct DynamicSchemaGuideTests {
     /// Checks that a dynamic schema has the node that `@Generable` gives a property with the same guides.
@@ -80,6 +110,99 @@ struct DynamicSchemaGuideTests {
         try expectSameNode(String.self, [.pattern(#/a+/#)])
     }
 
+    @Test func arraysMatchGenerableProperties() throws {
+        try expectSameNode([Int].self, [])
+        try expectSameNode([Int].self, [.count(3)])
+        try expectSameNode([Int].self, [.minimumCount(2)])
+        try expectSameNode([Int].self, [.maximumCount(4)])
+        try expectSameNode([Int].self, [.count(2 ... 4), .minimumCount(3)])
+        try expectSameNode([[String]].self, [.count(2)])
+        try expectSameNode([Kind].self, [.count(2)])
+        try expectSameNode([Pet].self, [.count(2)])
+
+        guard case .array(let array) = try root([Int].self, [.count(2 ... 4), .minimumCount(3)]) else {
+            Issue.record("Expected an array")
+            return
+        }
+        #expect(array.items == Int.generationSchema.root)
+        #expect(array.minItems == 3)
+        #expect(array.maxItems == 4)
+    }
+
+    @Test func generableTypesMatchGenerableProperties() throws {
+        try expectSameNode(Kind.self, [])
+        try expectSameNode(Shape.self, [])
+        try expectSameNode(Pet.self, [])
+        try expectSameNode(Owner.self, [])
+    }
+
+    @Test func generableTypeNeedsNoDependencies() throws {
+        let owner = String(reflecting: Owner.self)
+        let pet = String(reflecting: Pet.self)
+
+        let schema = try GenerationSchema(root: .init(type: Owner.self), dependencies: [])
+        #expect(schema == Owner.generationSchema)
+        #expect(schema.defs == Owner.generationSchema.defs)
+
+        let choice = try GenerationSchema(
+            root: .init(name: "Choice", anyOf: [.init(type: Owner.self), .init(arrayOf: .init(type: Pet.self))]),
+            dependencies: []
+        )
+        #expect(Set(choice.defs.keys) == ["Choice", owner, pet, String(reflecting: Kind.self)])
+
+        // As in Foundation Models, a type that is a dependency can be referred to by its name.
+        let reference = try GenerationSchema(root: .init(referenceTo: pet), dependencies: [.init(type: Owner.self)])
+        #expect(reference.defs == Owner.generationSchema.defs)
+    }
+
+    /// An app that defines a schema with the name of a type means that schema.
+    @Test func schemaWithTheNameOfATypeReplacesItsOwn() throws {
+        let pet = String(reflecting: Pet.self)
+        let replacement = DynamicGenerationSchema(
+            name: pet,
+            properties: [.init(name: "nickname", schema: .init(type: String.self))]
+        )
+        let dependent = try GenerationSchema(
+            root: .init(name: "Root", properties: [.init(name: "owner", schema: .init(type: Owner.self))]),
+            dependencies: [replacement]
+        )
+        let inline = try GenerationSchema(
+            root: .init(
+                name: "Root",
+                properties: [
+                    .init(name: "first", schema: replacement),
+                    .init(name: "second", schema: .init(type: Pet.self)),
+                ]
+            ),
+            dependencies: []
+        )
+        for schema in [dependent, inline] {
+            guard case .object(let object)? = schema.defs[pet] else {
+                Issue.record("Expected an object")
+                continue
+            }
+            #expect(object.propertyOrder == ["nickname"])
+        }
+    }
+
+    @Test func recursiveTypeCanHaveADynamicSchema() throws {
+        let name = String(reflecting: Tree.self)
+        let tree = DynamicGenerationSchema(
+            name: name,
+            properties: [
+                .init(name: "value", schema: .init(type: Int.self)),
+                .init(name: "children", schema: .init(arrayOf: .init(type: Tree.self))),
+            ]
+        )
+        let asRoot = try GenerationSchema(root: tree, dependencies: [])
+        let asDependency = try GenerationSchema(root: .init(type: Tree.self), dependencies: [tree])
+        let inArray = try GenerationSchema(root: .init(arrayOf: tree), dependencies: [])
+        for schema in [asRoot, asDependency, inArray] {
+            #expect(Array(schema.defs.keys) == [name])
+        }
+        #expect(asDependency.root == .ref(name))
+    }
+
     /// The model prefers 9, then 7, then 3.
     @Test func generatedNumbersAreInRange() async throws {
         func generate(_ schema: DynamicGenerationSchema) async throws -> String {
@@ -90,7 +213,7 @@ struct DynamicSchemaGuideTests {
                 specialTokens: [6],
                 eosToken: 6,
                 endTokens: [6],
-                maximumTokens: 16
+                maximumTokens: 64
             )
             var generator = try ConstrainedJSONGenerator(
                 backend: backend,
@@ -107,6 +230,8 @@ struct DynamicSchemaGuideTests {
             maximumElements: 2
         )
         #expect(try await generate(numbers) == "[3,3]")
+        let two = try await generate(.init(type: [Int].self, guides: [.count(2)]))
+        #expect(try JSONDecoder().decode([Int].self, from: Data(two.utf8)).count == 2)
         #expect(try await generate(.init(type: Double.self, guides: [.range(1 ... 5)])).hasPrefix("3"))
     }
 }

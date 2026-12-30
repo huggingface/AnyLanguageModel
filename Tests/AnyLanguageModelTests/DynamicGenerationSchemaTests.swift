@@ -60,14 +60,14 @@ struct DynamicGenerationSchemaTests {
         #expect(arrayNode.maxItems == 3)
     }
 
-    @Test func typeInitializerMapsScalarAndReferenceBodies() {
+    @Test func typeInitializerKeepsTheSchemaOfTheType() {
         let boolSchema = DynamicGenerationSchema(type: Bool.self)
         let stringSchema = DynamicGenerationSchema(type: String.self)
         let intSchema = DynamicGenerationSchema(type: Int.self)
         let floatSchema = DynamicGenerationSchema(type: Float.self)
         let doubleSchema = DynamicGenerationSchema(type: Double.self)
         let decimalSchema = DynamicGenerationSchema(type: Decimal.self)
-        let referenceSchema = DynamicGenerationSchema(type: GeneratedContent.self)
+        let contentSchema = DynamicGenerationSchema(type: GeneratedContent.self)
 
         for (schema, expected) in [
             (boolSchema, Bool.generationSchema),
@@ -77,17 +77,17 @@ struct DynamicGenerationSchemaTests {
             (doubleSchema, Double.generationSchema),
             (decimalSchema, Decimal.generationSchema),
         ] {
-            guard case .scalar(let makeNode) = schema.body else {
-                Issue.record("Expected a scalar for \(expected)")
+            guard case .type(nil, let makeSchema) = schema.body else {
+                Issue.record("Expected a type without a name for \(expected)")
                 continue
             }
-            #expect(makeNode(nil) == expected.root)
+            #expect(makeSchema(nil).0 == expected.root)
         }
 
-        if case .reference(let name) = referenceSchema.body {
+        if case .type(let name?, _) = contentSchema.body {
             #expect(name.contains("GeneratedContent"))
         } else {
-            Issue.record("Expected reference mapping for non-scalar Generable type")
+            Issue.record("Expected a type with a name")
         }
     }
 
