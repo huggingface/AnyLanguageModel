@@ -90,8 +90,12 @@ struct ResponsesStreamText: Sendable {
         var messages = outputTextMessages(in: output)
         if messages.allSatisfy({ $0.allSatisfy(\.isEmpty) }) { messages = self.messages }
         let answer = structuredResponseText(outputText: outputText, messages: messages)
-        if let answer, completeJSON(answer) != nil { return answer }
-        return Self.answerSoFar(in: messages.flatMap { $0 }) ?? answer
+        let value = answer.flatMap(completeJSON)
+        if case .object? = value { return answer }
+        let part = Self.answerSoFar(in: messages.flatMap { $0 })
+        // Another complete value can be commentary before an answer that was cut off.
+        if value != nil, part.map(isCutOffJSON) != true { return answer }
+        return part ?? answer
     }
 
     /// The text blocks of each message.

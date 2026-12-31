@@ -575,6 +575,38 @@ struct ResponsesOutputTextTests {
         #expect(error?.localizedDescription.contains("the JSON ends early") == true)
     }
 
+    /// Commentary that is itself a JSON value doesn't take the place of the answer that the limit cut off.
+    @Test(arguments: Provider.allCases, ["[1]", #""Checking""#, "null"])
+    func streamThrowsForACutOffAnswerAfterAJSONValue(provider: Provider, commentary: String) async throws {
+        func session(_ answer: String, hasOutput: Bool) throws -> LanguageModelSession {
+            let texts = [commentary, answer]
+            let end: [String: Any] = [
+                "type": "response.incomplete",
+                "response": [
+                    "id": "resp_1", "status": "incomplete",
+                    "incomplete_details": ["reason": "max_output_tokens"],
+                    "output": hasOutput ? texts.map { Self.message($0) } : [],
+                ] as [String: Any],
+            ]
+            let reply = try Self.streamReply(Self.events(texts, completion: .missing) + [end])
+            return LanguageModelSession(model: Self.model(provider, transport: FakeTransport(replies: [reply])))
+        }
+
+        for hasOutput in [true, false] {
+            let list = try session(#"{"response":["a","b"#, hasOutput: hasOutput)
+            let listError = await #expect(throws: LanguageModelSession.GenerationError.self) {
+                try await list.streamResponse(to: "Hello", generating: [String].self).collect()
+            }
+            #expect(listError?.localizedDescription.contains("(max_output_tokens)") == true)
+
+            let object = try session(#"{"value":"Hi"#, hasOutput: hasOutput)
+            let objectError = await #expect(throws: LanguageModelSession.GenerationError.self) {
+                try await object.streamResponse(to: "Hello", generating: Answer.self).collect()
+            }
+            #expect(objectError?.localizedDescription.contains("(max_output_tokens)") == true)
+        }
+    }
+
     /// The final round has no answer, so the draft in the tool round's snapshots must not become the response.
     @Test(arguments: Provider.allCases)
     func streamDoesNotReturnTheDraftOfAToolRound(provider: Provider) async throws {
