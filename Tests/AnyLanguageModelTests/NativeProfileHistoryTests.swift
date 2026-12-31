@@ -86,6 +86,34 @@ import Testing
             #expect(promptTexts(session.transcript) == ["Earlier", "Current"])
         }
 
+        /// A history edit keeps the prompt's ID, and applies to the continuation after a tool round too.
+        @Test(arguments: [false, true])
+        func editedPromptReplacesTheCurrentPromptThroughAToolRound(streaming: Bool) async throws {
+            guard #available(macOS 27.0, iOS 27.0, visionOS 27.0, *) else { return }
+            let recording = RecordingModel(callsTool: true)
+            let session = AnyLanguageModel.LanguageModelSession(
+                profile: AnyLanguageModel.LanguageModelSession.Profile {
+                    WeatherInstructions()
+                }
+                .model(AnyLanguageModel.FoundationLanguageModel(recording))
+                .onPrompt { _ in
+                    guard let properties = SessionPropertyBinding.values else { return }
+                    properties.history = AnyLanguageModel.Transcript.HistoryView(
+                        properties.history.map { entry in
+                            guard case .prompt(var prompt) = entry else { return entry }
+                            prompt.segments = [.text(.init(content: "Edited"))]
+                            return .prompt(prompt)
+                        }
+                    )
+                }
+            )
+
+            try await run(session, streaming: streaming)
+
+            #expect(recording.requestTexts == [["Edited"], ["Edited"]])
+            #expect(promptTexts(session.transcript) == ["Edited"])
+        }
+
         @Test(arguments: [false, true])
         func rewrittenPromptReplacesARemoteImagePrompt(streaming: Bool) async throws {
             guard #available(macOS 27.0, iOS 27.0, visionOS 27.0, *) else { return }

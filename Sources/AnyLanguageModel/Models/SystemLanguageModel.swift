@@ -514,6 +514,7 @@
                 let projection = try fmProjection(
                     of: context,
                     prompt: prompt,
+                    recordedPrompt: session.recordedProfilePrompt,
                     toolRoundEntries: entries,
                     hasPlaceholderPrompt: hasPlaceholderPrompt
                 )
@@ -561,16 +562,22 @@
         /// If the projection leaves out that prompt,
         /// its last prompt that isn't in the canonical history rewrites the current prompt,
         /// and keeps the options and response format of the native prompt entry.
-        /// If a profile's history edit changed the current prompt in the canonical history,
-        /// the native prompt entry follows the projection.
+        /// If a profile's history edit changed the segments of the current prompt in the canonical history,
+        /// the request sends the changed segments, not the native prompt's,
+        /// so that text or an image that the profile replaced doesn't reach the model.
+        /// If a history edit removed the current prompt, the native prompt entry follows the projection.
         ///
-        /// - Parameter hasPlaceholderPrompt: Whether the native prompt entry has placeholder segments,
-        ///   so that keeping the current prompt also needs its segments.
+        /// - Parameters:
+        ///   - recordedPrompt: The prompt entry that the session recorded for the request, before the profile's edits.
+        ///     It's the current prompt unless a model that wraps this one sends an unrelated prompt.
+        ///   - hasPlaceholderPrompt: Whether the native prompt entry has placeholder segments,
+        ///     so that keeping the current prompt also needs its segments.
         /// - Throws: ``PromptBridgeError`` for a prompt's image Foundation Models can't take.
         @available(macOS 27.0, iOS 27.0, visionOS 27.0, watchOS 27.0, *)
         private func fmProjection(
             of context: LanguageModelSession.RequestContext,
             prompt: Prompt,
+            recordedPrompt: Transcript.Prompt?,
             toolRoundEntries: [Transcript.Entry],
             hasPlaceholderPrompt: Bool
         ) throws -> FoundationModelsProjection {
@@ -590,10 +597,16 @@
                 if case .instructions = entry { return false }
                 return true
             }
+            let recorded = recordedPrompt.flatMap {
+                prompt.matchesTranscriptOccurrence($0.segments, occurrenceID: $0.id) ? $0 : nil
+            }
             let current = canonical.last { entry in
                 guard case .prompt(let candidate) = entry else { return false }
+                if let recorded { return candidate.id == recorded.id }
                 return prompt.matchesTranscriptOccurrence(candidate.segments, occurrenceID: candidate.id)
             }
+            var isEdited = false
+            if let recorded, case .prompt(let entry)? = current { isEdited = entry.segments != recorded.segments }
             let keptIndex = current.flatMap { projected.firstIndex(of: $0) }
             let rewrittenIndex =
                 current == nil || keptIndex != nil
@@ -607,7 +620,8 @@
             var items: [FoundationModelsProjection.Item] = []
             for (index, entry) in projected.enumerated() {
                 if index == keptIndex {
-                    items.append(.currentPrompt(segments: hasPlaceholderPrompt ? try checkedSegments(of: entry) : nil))
+                    let sendsEntry = hasPlaceholderPrompt || isEdited
+                    items.append(.currentPrompt(segments: sendsEntry ? try checkedSegments(of: entry) : nil))
                 } else if index == rewrittenIndex {
                     items.append(.currentPrompt(segments: try checkedSegments(of: entry)))
                 } else if let toolRoundRange, toolRoundRange.contains(index) {
@@ -642,6 +656,7 @@
                 let projection = try fmProjection(
                     of: context,
                     prompt: prompt,
+                    recordedPrompt: session.recordedProfilePrompt,
                     toolRoundEntries: [],
                     hasPlaceholderPrompt: false
                 )
