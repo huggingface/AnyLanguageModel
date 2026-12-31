@@ -493,40 +493,38 @@ struct ContextSizeErrorTests {
 // The code of "Long Conversations" in the README.
 
 extension Transcript {
-    /// The transcript without the older half of its turns, or `nil` if there are none.
+    /// The transcript without the older half of its turns, or `nil` if only instructions are left.
     fileprivate func droppingOlderTurns() -> Transcript? {
+        let instructions = prefix { entry in
+            if case .instructions = entry { true } else { false }
+        }
+        guard count > instructions.count else { return nil }
         // Each turn ends with a response.
         let ends = indices.filter { index in
             if case .response = self[index] { true } else { false }
         }
-        guard !ends.isEmpty else { return nil }
-        let instructions = prefix { entry in
-            if case .instructions = entry { true } else { false }
-        }
-        let start = ends[(ends.count - 1) / 2] + 1
+        let start = ends.isEmpty ? endIndex : ends[(ends.count - 1) / 2] + 1
         return Transcript(entries: Array(instructions) + self[start...])
     }
 }
 
 private func respond(
     to prompt: String,
-    in session: inout LanguageModelSession,
+    in session: LanguageModelSession,
     model: any LanguageModel,
-    tools: [any Tool] = []
-) async throws -> String {
+    options: GenerationOptions = GenerationOptions()
+) async throws -> (answer: String, session: LanguageModelSession) {
     var attempt = session
     while true {
         // Without this policy, the history keeps the prompt that failed.
         attempt.transcriptErrorHandlingPolicy = .revertTranscript
         do {
-            let answer = try await attempt.respond(to: prompt).content
-            session = attempt
-            return answer
+            return (try await attempt.respond(to: prompt, options: options).content, attempt)
         } catch let error as LanguageModelSession.GenerationError {
             guard case .exceededContextWindowSize = error,
                 let history = attempt.transcript.droppingOlderTurns()
             else { throw error }
-            let shorter = LanguageModelSession(model: model, tools: tools, transcript: history)
+            let shorter = LanguageModelSession(model: model, tools: attempt.tools, transcript: history)
             shorter.toolExecutionDelegate = attempt.toolExecutionDelegate
             attempt = shorter
         }
@@ -539,6 +537,9 @@ struct LongConversationsRecipeTests {
         status: .badRequest,
         chunks: [ContextSizeErrorTests.Provider.chatCompletions.tooLong]
     )
+
+    private static let done =
+        #"{"id":"1","choices":[{"message":{"role":"assistant","content":"Done"},"finish_reason":"stop"}]}"#
 
     private static func session(_ model: any LanguageModel) -> LanguageModelSession {
         var entries: [Transcript.Entry] = [
@@ -563,12 +564,13 @@ struct LongConversationsRecipeTests {
     }
 
     @Test func triesAgainWithAShorterHistory() async throws {
-        let answer = #"{"id":"1","choices":[{"message":{"role":"assistant","content":"Done"},"finish_reason":"stop"}]}"#
-        let transport = FakeTransport(replies: [Self.tooLong, Self.tooLong, .init(chunks: [answer])])
+        let transport = FakeTransport(replies: [Self.tooLong, Self.tooLong, .init(chunks: [Self.done])])
         let model = ContextSizeErrorTests.Provider.chatCompletions.model(transport)
-        var session = Self.session(model)
+        let session = Self.session(model)
 
-        #expect(try await respond(to: "Now", in: &session, model: model) == "Done")
+        let reply = try await respond(to: "Now", in: session, model: model)
+        #expect(reply.answer == "Done")
+        #expect(reply.session.transcript.count == 3)
         #expect(
             try Self.messages(in: transport) == [
                 ["Be brief.", "Question 1", "Answer 1", "Question 2", "Answer 2", "Question 3", "Answer 3", "Now"],
@@ -581,17 +583,58 @@ struct LongConversationsRecipeTests {
     @Test func throwsWhenThePromptDoesNotFitByItself() async throws {
         let transport = FakeTransport(replies: [Self.tooLong, Self.tooLong, Self.tooLong])
         let model = ContextSizeErrorTests.Provider.chatCompletions.model(transport)
-        var session = Self.session(model)
+        let session = Self.session(model)
 
         await #expect(throws: LanguageModelSession.GenerationError.self) {
-            _ = try await respond(to: "Now", in: &session, model: model)
+            _ = try await respond(to: "Now", in: session, model: model)
         }
         #expect(transport.requests.count == 3)
         // The caller's session keeps its history, without the prompt that failed.
         #expect(session.transcript.count == 7)
     }
 
-    @Test func keepsWholeTurnsAndTheDelegate() async throws {
+    @Test func dropsAPromptWithoutAResponse() async throws {
+        let transport = FakeTransport(replies: [Self.tooLong, .init(chunks: [Self.done])])
+        let model = ContextSizeErrorTests.Provider.chatCompletions.model(transport)
+        let history: [Transcript.Entry] = [
+            .instructions(.init(segments: [.text(.init(content: "Be brief."))], toolDefinitions: [])),
+            .prompt(.init(segments: [.text(.init(content: "A long prompt that failed"))])),
+        ]
+        let session = LanguageModelSession(model: model, transcript: Transcript(entries: history))
+
+        _ = try await respond(to: "Now", in: session, model: model)
+        #expect(try Self.messages(in: transport).last == ["Be brief.", "Now"])
+    }
+
+    @Test func worksWithASessionOfAMainActorClass() async throws {
+        @MainActor final class Chat {
+            var session: LanguageModelSession
+            let model: any LanguageModel
+
+            init(session: LanguageModelSession, model: any LanguageModel) {
+                self.session = session
+                self.model = model
+            }
+
+            func send(_ prompt: String) async throws -> String {
+                let reply = try await respond(to: prompt, in: session, model: model)
+                session = reply.session
+                return reply.answer
+            }
+        }
+
+        let transport = FakeTransport(replies: [Self.tooLong, .init(chunks: [Self.done]), .init(chunks: [Self.done])])
+        let model = ContextSizeErrorTests.Provider.chatCompletions.model(transport)
+        let chat = await Chat(session: Self.session(model), model: model)
+
+        #expect(try await chat.send("Now") == "Done")
+        #expect(try await chat.send("Next") == "Done")
+        #expect(
+            try Self.messages(in: transport).last == ["Be brief.", "Question 3", "Answer 3", "Now", "Done", "Next"]
+        )
+    }
+
+    @Test func keepsWholeTurnsTheToolsAndTheDelegate() async throws {
         final class Delegate: ToolExecutionDelegate {}
 
         func text(_ text: String) -> [Transcript.Segment] { [.text(.init(content: text))] }
@@ -606,15 +649,26 @@ struct LongConversationsRecipeTests {
             .prompt(.init(segments: text("Question 2"))),
             .response(.init(assetIDs: [], segments: text("Answer 2"))),
         ]
-        let answer = #"{"id":"1","choices":[{"message":{"role":"assistant","content":"Done"},"finish_reason":"stop"}]}"#
-        let transport = FakeTransport(replies: [Self.tooLong, .init(chunks: [answer])])
+        let transport = FakeTransport(replies: [Self.tooLong, .init(chunks: [Self.done])])
         let model = ContextSizeErrorTests.Provider.chatCompletions.model(transport)
-        var session = LanguageModelSession(model: model, transcript: Transcript(entries: history))
+        let session = LanguageModelSession(
+            model: model,
+            tools: [ContextSizeErrorTests.Ping()],
+            transcript: Transcript(entries: history)
+        )
         let delegate = Delegate()
         session.toolExecutionDelegate = delegate
 
-        _ = try await respond(to: "Now", in: &session, model: model)
+        let options = GenerationOptions(temperature: 0.5)
+        let reply = try await respond(to: "Now", in: session, model: model, options: options)
         #expect(try Self.messages(in: transport).last == ["Question 2", "Answer 2", "Now"])
-        #expect(session.toolExecutionDelegate as? Delegate === delegate)
+        #expect(
+            try transport.bodies.allSatisfy { body in
+                let json = try JSONDecoder().decode(JSONValue.self, from: body).objectValue
+                return json?["tools"]?.arrayValue?.count == 1 && json?["temperature"] == .double(0.5)
+            }
+        )
+        #expect(reply.session !== session)
+        #expect(reply.session.toolExecutionDelegate as? Delegate === delegate)
     }
 }

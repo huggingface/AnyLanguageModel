@@ -1014,40 +1014,38 @@ Catch the error and try again with a shorter history:
 
 ```swift
 extension Transcript {
-    /// The transcript without the older half of its turns, or `nil` if there are none.
+    /// The transcript without the older half of its turns, or `nil` if only instructions are left.
     func droppingOlderTurns() -> Transcript? {
+        let instructions = prefix { entry in
+            if case .instructions = entry { true } else { false }
+        }
+        guard count > instructions.count else { return nil }
         // Each turn ends with a response.
         let ends = indices.filter { index in
             if case .response = self[index] { true } else { false }
         }
-        guard !ends.isEmpty else { return nil }
-        let instructions = prefix { entry in
-            if case .instructions = entry { true } else { false }
-        }
-        let start = ends[(ends.count - 1) / 2] + 1
+        let start = ends.isEmpty ? endIndex : ends[(ends.count - 1) / 2] + 1
         return Transcript(entries: Array(instructions) + self[start...])
     }
 }
 
 func respond(
     to prompt: String,
-    in session: inout LanguageModelSession,
+    in session: LanguageModelSession,
     model: any LanguageModel,
-    tools: [any Tool] = []
-) async throws -> String {
+    options: GenerationOptions = GenerationOptions()
+) async throws -> (answer: String, session: LanguageModelSession) {
     var attempt = session
     while true {
         // Without this policy, the history keeps the prompt that failed.
         attempt.transcriptErrorHandlingPolicy = .revertTranscript
         do {
-            let answer = try await attempt.respond(to: prompt).content
-            session = attempt
-            return answer
+            return (try await attempt.respond(to: prompt, options: options).content, attempt)
         } catch let error as LanguageModelSession.GenerationError {
             guard case .exceededContextWindowSize = error,
                 let history = attempt.transcript.droppingOlderTurns()
             else { throw error }
-            let shorter = LanguageModelSession(model: model, tools: tools, transcript: history)
+            let shorter = LanguageModelSession(model: model, tools: attempt.tools, transcript: history)
             shorter.toolExecutionDelegate = attempt.toolExecutionDelegate
             attempt = shorter
         }
@@ -1055,12 +1053,16 @@ func respond(
 }
 ```
 
+Use the returned session for the next prompt.
 The instructions stay, and each turn goes as a whole,
 so no tool output loses its call.
-The shorter history is in a new session,
+A shorter history is in a new session,
 whose usage and session properties start again.
 If the prompt doesn't fit by itself, the last attempt throws the error,
 and your session keeps its whole history.
+The recipe also sets the `.revertTranscript` policy on your session.
+If your session has [dynamic instructions](#dynamic-instructions) or a [profile](#dynamic-profiles),
+make the shorter one with the same initializer and pass the history as `history:`.
 The request after a tool call can also be too long.
 Another attempt then runs the tools again,
 so don't use this recipe with a tool that must run only once.
