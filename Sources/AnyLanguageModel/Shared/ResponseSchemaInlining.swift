@@ -47,13 +47,14 @@ extension GenerationSchema {
         var errorDescription: String? {
             switch self {
             case .undefinedReference(let name):
-                return "The response schema references an undefined type '\(name)'."
+                return "The schema references an undefined type '\(name)'."
             case .recursiveReference(let name):
-                return "The response schema contains a recursive reference to '\(name)'."
+                return "The schema contains a recursive reference to '\(name)'. "
+                    + "This model gets a schema without references, which can't describe a type that contains itself."
             case .depthLimitExceeded:
-                return "Response schema inlining exceeds the depth limit of \(maxInlinedSchemaDepth)."
+                return "Schema inlining exceeds the depth limit of \(maxInlinedSchemaDepth)."
             case .nodeLimitExceeded:
-                return "Response schema inlining exceeds the node limit of \(maxInlinedSchemaNodes)."
+                return "Schema inlining exceeds the node limit of \(maxInlinedSchemaNodes)."
             }
         }
     }
@@ -79,9 +80,10 @@ extension GenerationSchema {
                 remainingNodes: &remainingNodes
             )
         case .object(var object):
-            object.properties = try object.properties.mapValues {
-                try inlineReferences(
-                    in: $0,
+            // In a fixed order, so that a schema gives the same error each time.
+            for (key, property) in object.properties.sorted(by: { $0.key < $1.key }) {
+                object.properties[key] = try inlineReferences(
+                    in: property,
                     activeReferences: activeReferences,
                     depth: depth + 1,
                     remainingNodes: &remainingNodes

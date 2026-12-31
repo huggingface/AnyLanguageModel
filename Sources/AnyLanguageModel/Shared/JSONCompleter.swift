@@ -32,7 +32,7 @@ struct JSONCompleter: Sendable {
     /// The maximum number of nested arrays and objects the completer accepts before it throws.
     ///
     /// This bounds recursion on adversarial or malformed input.
-    var maximumDepth: Int = 64
+    var maximumDepth: Int = 128
 
     /// Creates a completer with the default depth limit.
     init() {}

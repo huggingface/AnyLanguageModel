@@ -18,16 +18,18 @@ extension GenerationSchema {
     }
 
     /// The schema in words. One number or Boolean without a description or range needs no more,
-    /// also when it can be null. Any other schema comes with its JSON Schema: inlined,
-    /// as a model reads it best, or, when it can't be, as a recursive schema can't,
-    /// as it's encoded, with its definitions.
+    /// also when it can be null. Any other schema comes with its JSON Schema.
+    ///
+    /// A model reads a JSON Schema best without references, so each one is replaced with its definition.
+    /// That isn't possible for a type that contains itself.
+    /// Its prompt has the references and their definitions, and only a reference at the root is replaced.
     func schemaPrompt() -> String {
         if let valuePrompt = valuePrompt() { return valuePrompt }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let inlined = try? inlinedJSONSchema(constantsAsEnums: false)
         let data: Data? =
-            if let inlined { try? encoder.encode(inlined) } else { try? encoder.encode(self) }
+            if let inlined { try? encoder.encode(inlined) } else { try? encoder.encode(withResolvedRoot() ?? self) }
         guard let data, let schemaJSON = String(data: data, encoding: .utf8) else {
             return "Respond with valid JSON only."
         }

@@ -6,12 +6,13 @@ import Foundation
 /// and `withResolvedRoot()` resolves only the top-level root reference. Chat
 /// templates that do not dereference `$ref` need the nested shape inlined first.
 /// Keys declared beside a `$ref` are merged onto the resolved target, and inlined
-/// definition tables are dropped. Expansion is bounded: a reference cycle, a pointer
-/// this resolver cannot follow, or a schema exceeding the depth or node budget
-/// collapses to `{"type": "string"}`. No `$ref` outlives the tables it was resolved
-/// against: every subschema slot is walked, and a reference anywhere else collapses
-/// too. A resolved `anyOf`/`oneOf` still carries no scalar `"type"`, so follow this
-/// with ``normalizeToolSchemaTypes(_:)``.
+/// definition tables are dropped. Expansion is bounded: a reference cycle collapses to
+/// the type and description of its target, and a pointer this resolver cannot follow,
+/// or a schema exceeding the depth or node budget, to `{"type": "string"}`.
+/// No `$ref` outlives the tables it was resolved against:
+/// every subschema slot is walked, and a reference anywhere else collapses too.
+/// A resolved `anyOf`/`oneOf` still carries no scalar `"type"`,
+/// so follow this with ``normalizeToolSchemaTypes(_:)``.
 func resolveToolSchemaRefs(_ schema: [String: Any]) -> [String: Any] {
     resolveSchemaReferences(schema, defs: [:], activePath: [], depth: 0, budget: ExpansionBudget())
 }
@@ -45,6 +46,33 @@ private let maxSchemaDepth = 64
 private let maxExpandedNodes = 5_000
 
 private var safeScalarSchema: [String: Any] { ["type": "string"] }
+
+/// What a reference to a definition that contains it collapses to. The model has seen the
+/// definition further up, and it could not write a nested value for a string.
+private func collapsedDefinition(_ definition: [String: Any], defs: [String: Any]) -> [String: Any] {
+    var definition = definition
+    var collapsed: [String: Any] = [:]
+    // A union has the type of its first member that is not null, as in `normalizeToolSchemaTypes(_:)`.
+    for _ in 0 ..< maxSchemaDepth {
+        if collapsed["description"] == nil { collapsed["description"] = definition["description"] as? String }
+        if let type = definition["type"] as? String {
+            collapsed["type"] = type
+            return collapsed
+        }
+        if let ref = definition["$ref"] as? String {
+            guard let key = definitionKey(for: ref), let target = defs[key] as? [String: Any] else { break }
+            definition = target
+        } else if let members = (definition["anyOf"] ?? definition["oneOf"]) as? [Any],
+            let member = members.lazy.compactMap({ $0 as? [String: Any] })
+                .first(where: { $0["type"] as? String != "null" })
+        {
+            definition = member
+        } else {
+            break
+        }
+    }
+    return safeScalarSchema
+}
 
 private final class ExpansionBudget {
     private var remaining = maxExpandedNodes
@@ -81,16 +109,19 @@ private func resolveSchemaReferences(
 
     if let ref = node["$ref"] as? String {
         var target = safeScalarSchema
-        if let key = definitionKey(for: ref), !activePath.contains(key),
-            let definition = defs[key] as? [String: Any]
-        {
-            target = resolveSchemaReferences(
-                definition,
-                defs: defs,
-                activePath: activePath.union([key]),
-                depth: depth + 1,
-                budget: budget
-            )
+        if let key = definitionKey(for: ref), let definition = defs[key] as? [String: Any] {
+            target =
+                if activePath.contains(key) {
+                    collapsedDefinition(definition, defs: defs)
+                } else {
+                    resolveSchemaReferences(
+                        definition,
+                        defs: defs,
+                        activePath: activePath.union([key]),
+                        depth: depth + 1,
+                        budget: budget
+                    )
+                }
         }
 
         var siblings = node

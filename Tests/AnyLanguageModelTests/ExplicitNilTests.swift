@@ -24,6 +24,20 @@ private struct ExplicitNilPlace {
     var alias: String?
 }
 
+@Generable(description: "A tree", representNilExplicitlyInGeneratedContent: true)
+private struct ExplicitNilTree {
+    var name: String
+    var note: String?
+    var children: [ExplicitNilTree]
+}
+
+/// Both cases have the property `value`.
+@Generable(description: "A node")
+private enum ExplicitNilNode {
+    case group([ExplicitNilNode])
+    case leaf(ExplicitNilPlace)
+}
+
 @Generable(description: "A greeting", representNilExplicitlyInGeneratedContent: true)
 private struct ExplicitNilGreeting {
     var salutation: String?
@@ -195,6 +209,39 @@ struct ExplicitNilTests {
             return
         }
         #expect(properties["nickname"]?.kind == .null)
+    }
+
+    /// Every level gets its null, also those below the first few.
+    @Test func typeThatContainsItselfFillsInNullAtEachLevel() throws {
+        let levels = 40
+        let json =
+            String(repeating: #"{"name":"a","children":["#, count: levels) + String(repeating: "]}", count: levels)
+        let filled = ExplicitNilTree.generationSchema.representingNilExplicitly(in: try GeneratedContent(json: json))
+        #expect(filled.jsonString.components(separatedBy: "null").count == levels + 1)
+        #expect(filled == (try ExplicitNilTree(filled)).generatedContent)
+    }
+
+    @Test func enumerationThatContainsItselfFillsInNullForItsCase() throws {
+        let json = #"{"type":"group","value":[{"type":"leaf","value":{"name":"a"}},{"type":"group","value":[]}]}"#
+        let filled = ExplicitNilNode.generationSchema.representingNilExplicitly(in: try GeneratedContent(json: json))
+        func value(_ content: GeneratedContent) throws -> JSONValue {
+            try JSONDecoder().decode(JSONValue.self, from: Data(content.jsonString.utf8))
+        }
+        let node = ExplicitNilNode.group([.leaf(.init(name: "a", zone: nil, alias: nil)), .group([])])
+        // Content from JSON doesn't keep the order of the properties.
+        #expect(try value(filled) == value(node.generatedContent))
+    }
+
+    /// The references lead from the union back to it, without a value between them.
+    @Test func unionThatRefersToItselfEnds() throws {
+        let json = ##"""
+            {"$ref":"#/$defs/A","$defs":{
+              "A":{"anyOf":[{"$ref":"#/$defs/B"},{"type":"null"}]},
+              "B":{"anyOf":[{"$ref":"#/$defs/A"},{"type":"array","items":{"$ref":"#/$defs/A"}}]}}}
+            """##
+        let schema = try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8))
+        let content = try GeneratedContent(json: #"[[], [{"name": "a"}]]"#)
+        #expect(schema.representingNilExplicitly(in: content) == content)
     }
 
     @Test func filledInPropertiesFollowDeclarationOrder() throws {

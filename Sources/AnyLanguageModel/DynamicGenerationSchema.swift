@@ -21,9 +21,8 @@ public struct DynamicGenerationSchema: Sendable {
         case reference(String)
     }
 
-    /// A function that returns the node of a type with a description, and the definitions it refers to.
-    internal typealias TypeSchema =
-        @Sendable (_ description: String?) -> (GenerationSchema.Node, [String: GenerationSchema.Node])
+    /// A function that returns the schema of a type with a description.
+    internal typealias TypeSchema = @Sendable (_ description: String?) -> GenerationSchema
 
     internal let body: Body
     internal private(set) var representsNilExplicitly = false
@@ -149,7 +148,7 @@ public struct DynamicGenerationSchema: Sendable {
             type == Bool.self || type == String.self || type == Int.self
             || type == Float.self || type == Double.self || type == Decimal.self
         self.body = .type(name: isScalar ? nil : String(reflecting: type)) { description in
-            GenerationSchema.Property.buildNode(for: type, description: description, guides: guides)
+            GenerationSchema.Property.schema(for: type, description: description, guides: guides)
         }
     }
 

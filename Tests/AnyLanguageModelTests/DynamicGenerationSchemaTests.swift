@@ -81,7 +81,7 @@ struct DynamicGenerationSchemaTests {
                 Issue.record("Expected a type without a name for \(expected)")
                 continue
             }
-            #expect(makeSchema(nil).0 == expected.root)
+            #expect(makeSchema(nil).root == expected.root)
         }
 
         if case .type(let name?, _) = contentSchema.body {

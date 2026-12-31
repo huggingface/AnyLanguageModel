@@ -66,6 +66,126 @@ struct StructuredGenerationBudgetTests {
         return try await (generator.generate(), generator.generatedTokenCount)
     }
 
+    // MARK: - Schemas that contain themselves
+
+    /// The largest number of arrays and objects that are open at one place.
+    private func nesting(of json: String) -> Int {
+        var open = 0
+        return json.reduce(into: 0) { largest, character in
+            if "[{".contains(character) { open += 1 }
+            if "]}".contains(character) { open -= 1 }
+            largest = max(largest, open)
+        }
+    }
+
+    /// The model opens another level whenever it may, and there are tokens for a thousand.
+    ///
+    /// What reads so many levels would overflow the stack.
+    @Test func modelThatAlwaysOpensAnotherLevelEndsWithATree() async throws {
+        let keys = ["\"children\":", ",\"children\":", "\"name\":", ",\"name\":"]
+        let texts = ["a", "\"", ",", "[", "{"] + keys + ["}", "]", ":"]
+        for budget in [60, 300, 6_000] {
+            let backend = TextBackend(texts: texts, budget: budget) { allowed, decoded in
+                decoded.hasSuffix("a") && allowed.contains(1) ? 1 : allowed.min()
+            }
+            var generator = try ConstrainedJSONGenerator(backend: backend, schema: Recursive.Tree.generationSchema)
+            let json = try await generator.generate()
+            #expect(generator.generatedTokenCount <= budget)
+            #expect(nesting(of: json) <= 102)
+            #expect(budget < 6_000 || nesting(of: json) >= 100)
+            try parse(json)
+            let content = try GeneratedContent(json: json)
+            let tree = try Recursive.Tree(content)
+            #expect(try Recursive.Tree(tree.generatedContent) == tree)
+        }
+    }
+
+    /// The model prefers each choice that has another one of itself in it.
+    @Test func unionThatContainsItselfEnds() async throws {
+        let union = GenerationSchema.Node.anyOf([array(of: .ref("A")), object(["x": .ref("A")]), .null])
+        let result = try await generateWithLowestTokens(.ref("A"), defs: ["A": union], budget: 3_000)
+        #expect((100 ... 102).contains(nesting(of: result.json)))
+        try parse(result.json)
+    }
+
+    /// Required values go on below the limit for optional ones.
+    @Test func requiredLevelsAreNotCut() async throws {
+        var node = object(["x": constant(1)])
+        for _ in 0 ..< 119 { node = object(["x": node]) }
+        let result = try await generateWithLowestTokens(node, budget: 1_000)
+        #expect(nesting(of: result.json) == 120)
+        try parse(result.json)
+    }
+
+    @Generable struct Endless {
+        var name: String
+        @Guide(.count(1)) var next: [Endless]
+    }
+
+    /// No value of such a type ends, so the error names the type and doesn't ask for more tokens.
+    @Test func typeThatAlwaysNeedsAnotherValueThrows() async throws {
+        func expectEndless(
+            _ name: String,
+            _ root: GenerationSchema.Node,
+            _ defs: [String: GenerationSchema.Node]
+        ) async throws {
+            var generator = try ConstrainedJSONGenerator(
+                backend: TextBackend(writing: "", budget: 2_000),
+                schema: GenerationSchema(root: root, defs: defs)
+            )
+            let error = await #expect(throws: ConstrainedGenerationError.self) { try await generator.generate() }
+            guard case .endlessValue(name)? = error else {
+                Issue.record("Unexpected error: \(String(describing: error))")
+                return
+            }
+            #expect(generator.generatedTokenCount == 0)
+            #expect(error?.errorDescription?.contains("maximumResponseTokens") == false)
+        }
+        let endless = Endless.generationSchema
+        let name = String(reflecting: Endless.self)
+        try await expectEndless(name, endless.root, endless.defs)
+        try await expectEndless(name, .array(.init(items: endless.root, minItems: 1)), endless.defs)
+        let union = GenerationSchema.Node.anyOf([object(["x": .ref("A")])])
+        try await expectEndless("A", object(["x": .boolean, "y": .ref("A")]), ["A": union])
+    }
+
+    /// These schemas have no value either, but not because one contains another.
+    @Test func otherSchemasWithoutAValueKeepTheirErrors() async throws {
+        let missing = await #expect(throws: ConstrainedGenerationError.self) {
+            try await generateWithLowestTokens(.ref("A"), defs: ["A": object(["x": .ref("B")])], budget: 100)
+        }
+        if case .missingReference("B")? = missing {} else { Issue.record("\(String(describing: missing))") }
+        let empty = await #expect(throws: ConstrainedGenerationError.self) {
+            try await generateWithLowestTokens(.ref("A"), defs: ["A": object(["x": .anyOf([])])], budget: 100)
+        }
+        if case .emptyAnyOf? = empty {} else { Issue.record("\(String(describing: empty))") }
+    }
+
+    /// The references lead back to the definition before any value does.
+    @Test func definitionThatIsAReferenceToItself() async throws {
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generateWithLowestTokens(.ref("A"), defs: ["A": .ref("A")], budget: 100)
+        }
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generateWithLowestTokens(.ref("A"), defs: ["A": .ref("B"), "B": .ref("A")], budget: 100)
+        }
+
+        let defs: [String: GenerationSchema.Node] = ["A": .anyOf([.ref("A"), .boolean, .ref("B")]), "B": .ref("A")]
+        for root in [GenerationSchema.Node.ref("A"), .ref("B")] {
+            #expect(try await generateWithLowestTokens(root, defs: defs, budget: 100).json == "false")
+        }
+        let items = try await generateWithLowestTokens(array(of: .ref("A")), defs: defs, budget: 12)
+        #expect(items.json == "[false,false]")
+    }
+
+    /// Each definition has the next one twice, so there are a billion paths to the last one.
+    @Test func definitionsThatShareADefinition() async throws {
+        var defs: [String: GenerationSchema.Node] = ["A30": .boolean]
+        for index in 0 ..< 30 { defs["A\(index)"] = .anyOf([.ref("A\(index + 1)"), .ref("A\(index + 1)")]) }
+        let result = try await generateWithLowestTokens(array(of: .ref("A0")), defs: defs, budget: 12)
+        #expect(result.json == "[false,false]")
+    }
+
     // MARK: - Strings
 
     /// The string can use half of the budget, which leaves tokens for the values after one that never ends.
@@ -405,12 +525,12 @@ struct StructuredGenerationBudgetTests {
         }
     }
 
-    @Test func schemaWithoutFiniteValuesRunsOutOfTokens() async throws {
+    @Test func schemaWithoutFiniteValuesThrows() async throws {
         let defs = ["Node": object(["x": .anyOf([.ref("Node")])])]
         let error = await #expect(throws: ConstrainedGenerationError.self) {
             _ = try await generateWithLowestTokens(.ref("Node"), defs: defs, budget: 50)
         }
-        guard case .tokenBudgetExceeded = error else {
+        guard case .endlessValue("Node")? = error else {
             Issue.record("Unexpected error: \(String(describing: error))")
             return
         }
