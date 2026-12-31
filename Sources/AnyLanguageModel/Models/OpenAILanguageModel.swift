@@ -789,7 +789,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             let toolCalls = extractToolCallsFromOutput(resp.output)
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
             if resp.status == "failed" {
-                throw resp.error?.asContextSizeError
+                throw resp.error?.asContextSizeError(errorType: resp.errorType?.stringValue)
                     ?? OpenAILanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
             }
             if type != String.self {
@@ -1067,7 +1067,7 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     break responseEvents
                                 case .failed(let response):
                                     state.usage.merge(response?.usage?.reportedUsage)
-                                    throw response?.error?.asContextSizeError
+                                    throw response?.error?.asContextSizeError(errorType: response?.errorType)
                                         ?? OpenAILanguageModelError.streamFailed(
                                             code: response?.error?.code,
                                             message: response?.error?.message
@@ -1644,6 +1644,8 @@ private enum Responses {
         let output: [JSONValue]?
         let usage: ResponsesUsage?
         let error: ResponseStreamFailure?
+        /// OpenRouter's own code for the error.
+        let errorType: JSONValue?
         let outputText: String?
         let finishReason: String?
         let status: String?
@@ -1658,6 +1660,7 @@ private enum Responses {
             case outputText = "output_text"
             case finishReason = "finish_reason"
             case error = "error"
+            case errorType = "error_type"
             case status
             case incompleteDetails = "incomplete_details"
         }

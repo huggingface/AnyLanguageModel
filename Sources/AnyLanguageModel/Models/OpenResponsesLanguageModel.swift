@@ -659,7 +659,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 break responseEvents
                             case .failed(let response):
                                 state.usage.merge(response?.usage?.reportedUsage)
-                                throw response?.error?.asContextSizeError
+                                throw response?.error?.asContextSizeError(errorType: response?.errorType)
                                     ?? OpenResponsesLanguageModelError.streamFailed(
                                         code: response?.error?.code,
                                         message: response?.error?.message
@@ -815,7 +815,7 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
             let toolCalls = extractToolCallsFromOutput(resp.output)
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
             if resp.status == "failed" {
-                throw resp.error?.asContextSizeError
+                throw resp.error?.asContextSizeError(errorType: resp.errorType?.stringValue)
                     ?? OpenResponsesLanguageModelError.streamFailed(
                         code: resp.error?.code,
                         message: resp.error?.message
@@ -1068,6 +1068,8 @@ private enum OpenResponsesAPI {
         let usage: ResponsesUsage?
         let outputText: String?
         let error: ResponseStreamFailure?
+        /// OpenRouter's own code for the error.
+        let errorType: JSONValue?
         let status: String?
         let incompleteDetails: ResponsesIncompleteDetails?
 
@@ -1079,6 +1081,7 @@ private enum OpenResponsesAPI {
             case usage
             case outputText = "output_text"
             case error
+            case errorType = "error_type"
             case status
             case incompleteDetails = "incomplete_details"
         }

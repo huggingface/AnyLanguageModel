@@ -222,16 +222,20 @@ struct ContextSizeErrorTests {
         }
     }
 
-    @Test(arguments: [Provider.responses, .openResponses])
-    func readsOpenRoutersCodeOfAFailedResponse(provider: Provider) async throws {
-        let event = #"""
-            {"type":"response.failed","response":{"status":"failed","error_type":"context_length_exceeded","error":{"code":"invalid_prompt","message":"any text"}}}
+    @Test(arguments: [Provider.responses, .openResponses], [false, true])
+    func readsOpenRoutersCodeOfAFailedResponse(provider: Provider, streaming: Bool) async throws {
+        let response = #"""
+            {"id":"r1","status":"failed","error_type":"context_length_exceeded","error":{"code":"invalid_prompt","message":"any text"},"output":[]}
             """#
-        let transport = FakeTransport(replies: [.init(chunks: ["data: \(event)\n\n"])])
-        let session = LanguageModelSession(model: provider.model(transport))
+        let reply = streaming ? "data: {\"type\":\"response.failed\",\"response\":\(response)}\n\n" : response
+        for status in [HTTPResponse.Status.ok, .badRequest] {
+            let chunk = status == .ok ? reply : response
+            let transport = FakeTransport(replies: [.init(status: status, chunks: [chunk])])
+            let session = LanguageModelSession(model: provider.model(transport))
 
-        let description = try await Self.contextSizeError(from: session, streaming: true)
-        #expect(description.contains("(invalid_prompt): any text"))
+            let description = try await Self.contextSizeError(from: session, streaming: streaming)
+            #expect(description.contains("any text"))
+        }
     }
 
     @Test(arguments: [Provider.responses, .openResponses], [false, true])

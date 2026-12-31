@@ -42,7 +42,7 @@ extension HTTPTransportError {
             // An error event comes in a successful response, and Claude on Vertex AI also uses 413.
             status.kind == .successful || status.code == 400 || status.code == 413,
             let json = try? JSONDecoder().decode(JSONValue.self, from: body),
-            saysRequestIsTooLong(json)
+            let error = providerError(in: json), error.saysRequestIsTooLong
         else { return nil }
         return contextSizeError(details: description)
     }
@@ -51,38 +51,56 @@ extension HTTPTransportError {
 extension ResponseStreamFailure {
     /// A context-size error with this failure's code and message,
     /// or `nil` if the failure doesn't say that the request is too long for the model.
-    var asContextSizeError: (any Error)? {
-        guard isContextSizeCode(code) || isContextSizeCode(errorType) || isContextSizeMessage(message) else {
-            return nil
-        }
+    ///
+    /// - Parameter errorType: OpenRouter's own code, which it sends next to the failure.
+    func asContextSizeError(errorType: String?) -> (any Error)? {
+        let error = ProviderError(codes: [code, errorType].compactMap { $0 }, message: message)
+        guard error.saysRequestIsTooLong else { return nil }
         return contextSizeError(details: streamFailureDescription(code: code, message: message))
     }
 }
 
-/// Whether the body of a provider's error says that the request is too long for the model.
-private func saysRequestIsTooLong(_ json: JSONValue) -> Bool {
-    // Gemini puts the error in an array when a stream doesn't use server-sent events.
-    if let first = json.arrayValue?.first { return saysRequestIsTooLong(first) }
-    guard let object = json.objectValue else { return false }
-    if let text = object["error"]?.stringValue {
-        // Ollama 0.30 to 0.40.3 sends llama-server's body as a string.
-        if text.hasPrefix("{"), let nested = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) {
-            return saysRequestIsTooLong(nested)
-        }
-        return isContextSizeMessage(text)
+/// What a provider reports about a request that failed.
+private struct ProviderError {
+    /// The error's codes, in each field that a provider uses for one.
+    var codes: [String] = []
+    var message: String?
+
+    var saysRequestIsTooLong: Bool {
+        codes.contains(where: isContextSizeCode) || isContextSizeMessage(message)
     }
+}
+
+/// The error in the body of a provider's reply, or `nil` if the body isn't an object.
+private func providerError(in json: JSONValue) -> ProviderError? {
+    // Gemini puts the error in an array when a stream doesn't use server-sent events.
+    if let first = json.arrayValue?.first { return providerError(in: first) }
+    guard let object = json.objectValue else { return nil }
+    if let text = object["error"]?.stringValue { return providerError(in: text) }
     // vLLM before 0.11, SGLang, and Mistral send the error's fields at the top level.
     let error = object["error"]?.objectValue ?? object
-    // OpenRouter gives its own code as `error_type`.
-    return isContextSizeCode(error["code"]?.stringValue)
-        || isContextSizeCode(error["type"]?.stringValue)
-        || isContextSizeCode(error["error_type"]?.stringValue)
-        || isContextSizeCode(error["metadata"]?.objectValue?["error_type"]?.stringValue)
-        || isContextSizeMessage(error["message"]?.stringValue)
+    // OpenRouter gives its own code as `error_type`, in the error or next to it.
+    let codes = [
+        error["code"], error["type"], error["error_type"], error["metadata"]?.objectValue?["error_type"],
+        object["error_type"],
+    ]
+    return ProviderError(codes: codes.compactMap { $0?.stringValue }, message: error["message"]?.stringValue)
+}
+
+/// The error in the text that Ollama sends as its error.
+private func providerError(in text: String) -> ProviderError {
+    // Ollama 0.30 to 0.40.3 sends llama-server's body as a string.
+    if text.hasPrefix("{"),
+        let json = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)),
+        let error = providerError(in: json)
+    {
+        return error
+    }
+    return ProviderError(message: text)
 }
 
 /// Whether a code says that a request is too long for the model: OpenAI's, or llama-server's.
-private func isContextSizeCode(_ code: String?) -> Bool {
+private func isContextSizeCode(_ code: String) -> Bool {
     code == "context_length_exceeded" || code == "exceed_context_size_error"
 }
 
