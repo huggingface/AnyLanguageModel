@@ -1012,12 +1012,18 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     timeout: responseStartTimeout
                                 )
                             var refusal = ResponsesStreamRefusal()
+                            var streamedText = ResponsesStreamText()
                             responseEvents: for try await event in events {
                                 switch event {
                                 case .outputTextDelta(let delta):
-                                    state.text += delta
+                                    state.text += delta.text
+                                    if type != String.self {
+                                        streamedText.append(delta)
+                                        state.answer = streamedText.answerSoFar
+                                    }
                                     let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                     if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                        state.hasRoundSnapshot = true
                                         continuation.yield(snapshot)
                                     }
                                 case .refusalDelta(let delta):
@@ -1059,8 +1065,15 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     {
                                         state.text = completedText
                                     }
+                                    if type != String.self {
+                                        state.answer = streamedText.answer(
+                                            outputText: response?.outputText,
+                                            output: response?.output
+                                        )
+                                    }
                                     let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                     if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                        state.hasRoundSnapshot = true
                                         continuation.yield(snapshot)
                                     }
                                     break responseEvents
@@ -1124,12 +1137,13 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             generating: type,
                             provider: "OpenAI",
                             cutOffReason: roundCutOffReason,
-                            text: state.text,
+                            text: state.answer ?? state.text,
                             hasToolCalls: !toolCalls.isEmpty
                         )
 
                         let reasoning = roundReasoning.entry
                         guard !toolCalls.isEmpty else {
+                            if apiVariant == .responses { try state.requireContent() }
                             // The final round's reasoning, for the response that follows it.
                             if let reasoning {
                                 state.entries.append(.reasoning(reasoning))
@@ -1160,6 +1174,9 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         switch resolution {
                         case .stop:
                             state.entries.append(.toolCalls(callsEntry))
+                            // The text of a tool round goes back whole with its calls,
+                            // so the response takes its text only if all of it is the answer.
+                            state.answer = nil
                             continuation.yield(
                                 try state.stoppedSnapshot(
                                     provider: "OpenAI",
@@ -2155,7 +2172,7 @@ private struct OpenAIToolFunction: Codable, Sendable {
 }
 
 private enum OpenAIResponsesServerEvent: Decodable, Sendable {
-    case outputTextDelta(String)
+    case outputTextDelta(ResponsesTextDelta)
     case refusalDelta(String)
     case refusalDone(String)
     case completed(Responses.Response?, isIncomplete: Bool)
@@ -2167,7 +2184,7 @@ private enum OpenAIResponsesServerEvent: Decodable, Sendable {
         let type = try container.decodeIfPresent(String.self, forKey: .type)
         switch type {
         case "response.output_text.delta":
-            self = .outputTextDelta(try container.decode(String.self, forKey: .delta))
+            self = .outputTextDelta(try ResponsesTextDelta(from: decoder))
         case "response.refusal.delta":
             if let delta = try container.decodeIfPresent(String.self, forKey: .delta) {
                 self = .refusalDelta(delta)

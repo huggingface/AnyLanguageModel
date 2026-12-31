@@ -369,6 +369,353 @@ struct ResponsesOutputTextTests {
         #expect(try Self.assistantTexts(in: transport.bodies[2]) == ["Checking.", "Sunny."])
     }
 
+    // MARK: - Commentary in a stream
+
+    /// The messages of a reply, and which of them is the answer. The other messages are commentary.
+    struct Reply: Sendable, CustomTestStringConvertible {
+        let texts: [String]
+        var answer = #"{"value":"Hi"}"#
+
+        var testDescription: String { texts.joined(separator: " | ") }
+    }
+
+    private static let repliesWithCommentary = [
+        Reply(texts: ["Here is the answer.", #"{"value":"Hi"}"#]),
+        Reply(texts: [#"{"value":"Hi"}"#, "I kept it short."]),
+        Reply(texts: ["Here is the answer.", #"{"value":"Hi"}"#, "I kept it short."]),
+        // Two complete answers.
+        Reply(texts: [#"{"value":"Hi"}"#, #"{"value":"Bye"}"#]),
+        // Commentary that is itself a JSON value.
+        Reply(texts: ["42", #"{"value":"Hi"}"#]),
+        Reply(texts: ["[1]", #"{"value":"Hi"}"#]),
+        // Commentary that starts as JSON does.
+        Reply(texts: ["[Searching the web]", #"{"value":"Hi"}"#]),
+        Reply(texts: ["{Thinking}", #"{"value":"Hi"}"#]),
+        // An answer split so that one part is a JSON value.
+        Reply(texts: [#"{"value":"#, #""Hi""#, "}"]),
+    ]
+
+    private static var weatherCall: [String: Any] {
+        [
+            "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "getWeather",
+            "arguments": #"{"city":"Paris"}"#,
+        ]
+    }
+
+    /// How the event that ends a stream repeats the messages.
+    enum Completion: CaseIterable, Sendable {
+        case output, emptyOutput, outputWithoutText, outputTextOnly, missing
+    }
+
+    /// The events of a reply that streams each message in two deltas.
+    ///
+    /// - Parameter indexed: Whether the deltas say which message they belong to.
+    private static func events(
+        _ texts: [String],
+        completion: Completion,
+        indexed: Bool = true,
+        calls: [[String: Any]] = []
+    ) -> [[String: Any]] {
+        var events: [[String: Any]] = texts.enumerated().flatMap { index, text in
+            let half = text.index(text.startIndex, offsetBy: text.count / 2)
+            return [text[..<half], text[half...]].map { part in
+                var event: [String: Any] = ["type": "response.output_text.delta", "delta": String(part)]
+                if indexed {
+                    // The reply's first item is its reasoning.
+                    event["output_index"] = index + 1
+                    event["content_index"] = 0
+                }
+                return event
+            }
+        }
+        let reasoning: [String: Any] = ["type": "reasoning", "id": "rs_1", "summary": []]
+        var response: [String: Any] = ["id": "resp_1", "output": [[String: Any]]()]
+        switch completion {
+        case .output: response["output"] = [reasoning] + texts.map { message($0) } + calls
+        case .emptyOutput: break
+        case .outputWithoutText: response["output"] = [reasoning] + texts.map { _ in message("") }
+        case .outputTextOnly:
+            response["output"] = nil
+            response["output_text"] = texts.joined()
+        case .missing: return events
+        }
+        events.append(["type": "response.completed", "response": response])
+        return events
+    }
+
+    @Test(arguments: Provider.allCases, repliesWithCommentary)
+    func streamSelectsAnswerAmongMessages(provider: Provider, reply: Reply) async throws {
+        for completion in Completion.allCases {
+            let transport = FakeTransport(replies: [
+                try Self.streamReply(Self.events(reply.texts, completion: completion)),
+                try Self.streamReply([
+                    ["type": "response.completed", "response": ["id": "resp_2", "output_text": "Bye."]]
+                ]),
+            ])
+            let session = LanguageModelSession(model: Self.model(provider, transport: transport))
+
+            let response = try await session.streamResponse(to: "Hello", generating: Answer.self).collect()
+            _ = try await session.streamResponse(to: "Thanks").collect()
+
+            #expect(response.content == Answer(value: "Hi"), "\(completion)")
+            #expect(response.rawContent.jsonString == reply.answer, "\(completion)")
+            // As without streaming, the response replays only the answer.
+            #expect(try Self.assistantTexts(in: transport.bodies[1]) == [reply.answer], "\(completion)")
+        }
+    }
+
+    /// A compatible server may leave out `output_index`, but the completed output still has the messages.
+    @Test(arguments: Provider.allCases, repliesWithCommentary)
+    func streamWithoutIndexesSelectsAnswerInCompletedOutput(provider: Provider, reply: Reply) async throws {
+        let events = Self.events(reply.texts, completion: .output, indexed: false)
+        let transport = FakeTransport(replies: [try Self.streamReply(events)])
+        let session = LanguageModelSession(model: Self.model(provider, transport: transport))
+
+        let response = try await session.streamResponse(to: "Hello", generating: Answer.self).collect()
+
+        #expect(response.content == Answer(value: "Hi"))
+    }
+
+    @Test(arguments: Provider.allCases, [Completion.output, .emptyOutput])
+    func streamSelectsAnswerBeforeCommentaryInOneMessage(
+        provider: Provider,
+        completion: Completion
+    ) async throws {
+        let texts = [#"{"value":"Hi"}"#, "I kept it short."]
+        let deltas: [[String: Any]] = texts.enumerated().map { index, text in
+            ["type": "response.output_text.delta", "output_index": 0, "content_index": index, "delta": text]
+        }
+        let output = completion == .output ? [Self.message(texts[0], texts[1])] : []
+        let end: [String: Any] = ["type": "response.completed", "response": ["id": "resp_1", "output": output]]
+        let transport = FakeTransport(replies: [try Self.streamReply(deltas + [end])])
+        let session = LanguageModelSession(model: Self.model(provider, transport: transport))
+
+        let response = try await session.streamResponse(to: "Hello", generating: Answer.self).collect()
+
+        #expect(response.content == Answer(value: "Hi"))
+    }
+
+    /// The answer keeps growing in the snapshots, and commentary after it changes nothing.
+    @Test(arguments: Provider.allCases)
+    func snapshotsHaveTheAnswerWithoutCommentary(provider: Provider) async throws {
+        let texts = ["Here is the answer.", #"{"value":"Hi there"}"#, "I kept it short."]
+        let transport = FakeTransport(replies: [
+            try Self.streamReply(Self.events(texts, completion: .output))
+        ])
+        let session = LanguageModelSession(model: Self.model(provider, transport: transport))
+
+        var snapshots: [String] = []
+        for try await snapshot in session.streamResponse(to: "Hello", schema: Answer.generationSchema) {
+            let json = snapshot.rawContent.jsonString
+            if snapshots.last != json { snapshots.append(json) }
+        }
+
+        // Before the answer starts, content without a type of its own has the text itself.
+        #expect(
+            snapshots == [
+                #""Here is t""#, #""Here is the answer.""#, #"{"value":""}"#, #"{"value":"Hi there"}"#,
+            ]
+        )
+    }
+
+    /// A server that doesn't apply the schema can send an array without the object around it.
+    @Test(arguments: Provider.allCases)
+    func snapshotsHaveAnArrayWithoutCommentary(provider: Provider) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.streamReply(Self.events([#"["a","b"]"#, "I kept it short."], completion: .output))
+        ])
+        let session = LanguageModelSession(model: Self.model(provider, transport: transport))
+
+        var snapshots: [String] = []
+        for try await snapshot in session.streamResponse(to: "Hello", schema: [String].generationSchema) {
+            let json = snapshot.rawContent.jsonString
+            if snapshots.last != json { snapshots.append(json) }
+        }
+
+        #expect(snapshots.last == #"["a","b"]"#)
+        #expect(!snapshots.contains { $0.contains("short") }, "\(snapshots)")
+    }
+
+    /// The snapshots of a tool round keep its draft, also after the tool ran.
+    @Test(arguments: Provider.allCases)
+    func snapshotsOfAToolRoundHaveTheDraftWithoutCommentary(provider: Provider) async throws {
+        let draft = [#"{"value":"Draft"}"#, "Checking."]
+        let transport = FakeTransport(replies: [
+            try Self.streamReply(Self.events(draft, completion: .output, calls: [Self.weatherCall])),
+            try Self.streamReply(Self.events([#"{"value":"Sunny"}"#], completion: .output)),
+        ])
+        let session = LanguageModelSession(
+            model: Self.model(provider, transport: transport),
+            tools: [WeatherTool()]
+        )
+
+        var snapshots: [String] = []
+        var afterTool: String?
+        for try await snapshot in session.streamResponse(to: "Weather?", schema: Answer.generationSchema) {
+            let json = snapshot.rawContent.jsonString
+            snapshots.append(json)
+            if afterTool == nil, !snapshot.transcriptEntries.isEmpty { afterTool = json }
+        }
+
+        #expect(afterTool == draft[0])
+        #expect(snapshots.last == #"{"value":"Sunny"}"#)
+        #expect(!snapshots.contains { $0.contains("Checking") }, "\(snapshots)")
+    }
+
+    /// The server doesn't say that it cut the reply off.
+    @Test(arguments: Provider.allCases, [Completion.output, .emptyOutput, .missing])
+    func streamThrowsForACutOffAnswerAfterCommentary(provider: Provider, completion: Completion) async throws {
+        let texts = ["Here is the list.", #"{"response":["a","b"#]
+        let transport = FakeTransport(replies: [try Self.streamReply(Self.events(texts, completion: completion))])
+        let session = LanguageModelSession(model: Self.model(provider, transport: transport))
+
+        let error = await #expect(throws: LanguageModelSession.GenerationError.self) {
+            try await session.streamResponse(to: "Hello", generating: [String].self).collect()
+        }
+        #expect(error?.localizedDescription.contains("the JSON ends early") == true)
+    }
+
+    /// Commentary that is itself a JSON value doesn't take the place of the answer that the limit cut off.
+    @Test(arguments: Provider.allCases, ["[1]", #""Checking""#, "null"])
+    func streamThrowsForACutOffAnswerAfterAJSONValue(provider: Provider, commentary: String) async throws {
+        func session(_ answer: String, hasOutput: Bool) throws -> LanguageModelSession {
+            let texts = [commentary, answer]
+            let end: [String: Any] = [
+                "type": "response.incomplete",
+                "response": [
+                    "id": "resp_1", "status": "incomplete",
+                    "incomplete_details": ["reason": "max_output_tokens"],
+                    "output": hasOutput ? texts.map { Self.message($0) } : [],
+                ] as [String: Any],
+            ]
+            let reply = try Self.streamReply(Self.events(texts, completion: .missing) + [end])
+            return LanguageModelSession(model: Self.model(provider, transport: FakeTransport(replies: [reply])))
+        }
+
+        for hasOutput in [true, false] {
+            let list = try session(#"{"response":["a","b"#, hasOutput: hasOutput)
+            let listError = await #expect(throws: LanguageModelSession.GenerationError.self) {
+                try await list.streamResponse(to: "Hello", generating: [String].self).collect()
+            }
+            #expect(listError?.localizedDescription.contains("(max_output_tokens)") == true)
+
+            let object = try session(#"{"value":"Hi"#, hasOutput: hasOutput)
+            let objectError = await #expect(throws: LanguageModelSession.GenerationError.self) {
+                try await object.streamResponse(to: "Hello", generating: Answer.self).collect()
+            }
+            #expect(objectError?.localizedDescription.contains("(max_output_tokens)") == true)
+        }
+    }
+
+    /// The final round has no answer, so the draft in the tool round's snapshots must not become the response.
+    @Test(arguments: Provider.allCases)
+    func streamDoesNotReturnTheDraftOfAToolRound(provider: Provider) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.streamReply(
+                Self.events(
+                    ["Here is a draft.", #"{"response":["draft"]}"#],
+                    completion: .output,
+                    calls: [Self.weatherCall]
+                )
+            ),
+            try Self.streamReply(Self.events(["Done."], completion: .output)),
+        ])
+        let session = LanguageModelSession(
+            model: Self.model(provider, transport: transport),
+            tools: [WeatherTool()]
+        )
+
+        await #expect(throws: (any Error).self) {
+            try await session.streamResponse(to: "Weather?", generating: [String].self).collect()
+        }
+        #expect(transport.bodies.count == 2)
+    }
+
+    /// Without indexes and without a completed output, nothing separates the commentary from the answer.
+    /// The response is then the last snapshot from before the commentary.
+    @Test(arguments: Provider.allCases)
+    func streamKeepsTheAnswerBeforeCommentaryThatNothingSeparates(provider: Provider) async throws {
+        let texts = [#"{"response":["a"]}"#, "I kept it short."]
+        let events = Self.events(texts, completion: .emptyOutput, indexed: false)
+        let transport = FakeTransport(replies: [try Self.streamReply(events)])
+        let session = LanguageModelSession(model: Self.model(provider, transport: transport))
+
+        let response = try await session.streamResponse(to: "Hello", generating: [String].self).collect()
+
+        #expect(response.content == ["a"])
+    }
+
+    /// The text of a tool round goes back whole, with the commentary.
+    @Test(arguments: Provider.allCases)
+    func streamReplaysAllTextOfAToolRound(provider: Provider) async throws {
+        let draft = [#"{"value":"Draft"}"#, "Checking."]
+        let transport = FakeTransport(replies: [
+            try Self.streamReply(Self.events(draft, completion: .output, calls: [Self.weatherCall])),
+            try Self.streamReply(Self.events([#"{"value":"Sunny"}"#, "Done."], completion: .output)),
+            try Self.streamReply([
+                ["type": "response.completed", "response": ["id": "resp_3", "output_text": "Bye."]]
+            ]),
+        ])
+        let session = LanguageModelSession(
+            model: Self.model(provider, transport: transport),
+            tools: [WeatherTool()]
+        )
+
+        let response = try await session.streamResponse(to: "Weather?", generating: Answer.self).collect()
+        _ = try await session.streamResponse(to: "Thanks").collect()
+
+        #expect(response.content == Answer(value: "Sunny"))
+        #expect(try Self.assistantTexts(in: transport.bodies[2]) == [draft.joined(), #"{"value":"Sunny"}"#])
+    }
+
+    /// The text also goes back whole when a delegate stops the round, which ends the response.
+    @Test(arguments: Provider.allCases)
+    func streamReplaysAllTextOfAStoppedToolRound(provider: Provider) async throws {
+        let draft = [#"{"response":["draft"]}"#, "Checking."]
+        let transport = FakeTransport(replies: [
+            try Self.streamReply(Self.events(draft, completion: .output, calls: [Self.weatherCall])),
+            try Self.streamReply([
+                ["type": "response.completed", "response": ["id": "resp_2", "output_text": "Bye."]]
+            ]),
+        ])
+        let session = LanguageModelSession(
+            model: Self.model(provider, transport: transport),
+            tools: [WeatherTool()]
+        )
+        let delegate = StoppingDelegate()
+        session.toolExecutionDelegate = delegate
+
+        _ = try await session.streamResponse(to: "Weather?", generating: [String].self).collect()
+        session.toolExecutionDelegate = nil
+        _ = try await session.streamResponse(to: "Thanks").collect()
+
+        #expect(try Self.assistantTexts(in: transport.bodies[1]).first == draft.joined())
+    }
+
+    /// Text responses still have every message.
+    @Test(arguments: Provider.allCases)
+    func textStreamKeepsEveryMessage(provider: Provider) async throws {
+        let texts = ["Let me see. ", #"{"value":"Hi"}"#, " Done."]
+        let transport = FakeTransport(replies: [
+            try Self.streamReply(Self.events(texts, completion: .output)),
+            try Self.streamReply([["type": "response.completed", "response": ["id": "resp_2", "output_text": "Bye."]]]),
+        ])
+        let session = LanguageModelSession(model: Self.model(provider, transport: transport))
+
+        let response = try await session.streamResponse(to: "Hello").collect()
+        _ = try await session.streamResponse(to: "Thanks").collect()
+
+        #expect(response.content == texts.joined())
+        #expect(try Self.assistantTexts(in: transport.bodies[1]) == [texts.joined()])
+    }
+
+    private final class StoppingDelegate: ToolExecutionDelegate {
+        func toolCallDecision(
+            for toolCall: Transcript.ToolCall,
+            in session: LanguageModelSession
+        ) async -> ToolExecutionDecision { .stop }
+    }
+
     // MARK: - Fixtures
 
     private static func model(_ provider: Provider, transport: FakeTransport) -> any LanguageModel {
