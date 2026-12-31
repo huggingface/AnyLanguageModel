@@ -724,8 +724,8 @@
                 case .text(let text):
                     return FoundationModels.Prompt(text.content)
                 case .image(_, let image):
-                    #if compiler(>=6.4) && !os(tvOS) && !os(watchOS)
-                        if #available(macOS 27, iOS 27, visionOS 27, *) {
+                    #if compiler(>=6.4) && !os(tvOS)
+                        if #available(macOS 27, iOS 27, visionOS 27, watchOS 27, *) {
                             switch image.source {
                             case .url(let url, let orientation):
                                 guard url.isFileURL else {
@@ -772,8 +772,8 @@
                 case .structure(let structure):
                     return FoundationModels.Prompt(structure.content.jsonString)
                 case .image(let image):
-                    #if compiler(>=6.4) && !os(tvOS) && !os(watchOS)
-                        if #available(macOS 27, iOS 27, visionOS 27, *) {
+                    #if compiler(>=6.4) && !os(tvOS)
+                        if #available(macOS 27, iOS 27, visionOS 27, watchOS 27, *) {
                             return FoundationModels.Prompt(
                                 try FoundationModels.Attachment<FoundationModels.ImageAttachmentContent>(image)
                             )
@@ -899,7 +899,7 @@
             switch self {
             case .attachmentsUnavailable:
                 return
-                    "Prompt attachments require an app built with Swift 6.4 or later that runs Foundation Models on OS 27 or later, and aren't available on tvOS or watchOS."
+                    "Prompt attachments require an app built with Swift 6.4 or later that runs Foundation Models on OS 27 or later, and aren't available on tvOS."
             case .nonFileImageURL:
                 return
                     "Foundation Models accepts image attachment URLs only for local files. Download the image to a file URL, or attach it as a CGImage."
@@ -1704,25 +1704,23 @@
             }
         }
 
-        #if !os(watchOS)
-            @available(macOS 27.0, iOS 27.0, visionOS 27.0, *)
-            extension FoundationModels.Attachment where Content == FoundationModels.ImageAttachmentContent {
-                /// The image as an attachment, for a tool's output.
-                ///
-                /// - Throws: ``PromptBridgeError/nonFileImageURL`` for an image on the web,
-                ///   and ``PromptBridgeError/unreadableImage`` for data that isn't an image.
-                fileprivate init(_ imageSegment: Transcript.ImageSegment) throws {
-                    switch imageSegment.source {
-                    case .url(let url):
-                        guard url.isFileURL else { throw PromptBridgeError.nonFileImageURL }
-                        self.init(imageURL: url, orientation: nil)
-                    case .data(let data, _):
-                        guard let decoded = DecodedImage(data) else { throw PromptBridgeError.unreadableImage }
-                        self.init(decoded.image, orientation: decoded.orientation)
-                    }
+        @available(macOS 27.0, iOS 27.0, visionOS 27.0, watchOS 27.0, *)
+        extension FoundationModels.Attachment where Content == FoundationModels.ImageAttachmentContent {
+            /// The image as an attachment, for a tool's output.
+            ///
+            /// - Throws: ``PromptBridgeError/nonFileImageURL`` for an image on the web,
+            ///   and ``PromptBridgeError/unreadableImage`` for data that isn't an image.
+            fileprivate init(_ imageSegment: Transcript.ImageSegment) throws {
+                switch imageSegment.source {
+                case .url(let url):
+                    guard url.isFileURL else { throw PromptBridgeError.nonFileImageURL }
+                    self.init(imageURL: url, orientation: nil)
+                case .data(let data, _):
+                    guard let decoded = DecodedImage(data) else { throw PromptBridgeError.unreadableImage }
+                    self.init(decoded.image, orientation: decoded.orientation)
                 }
             }
-        #endif
+        }
 
         /// An image read from its data, with the orientation its data gives.
         private struct DecodedImage {
