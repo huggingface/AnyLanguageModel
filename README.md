@@ -1006,7 +1006,7 @@ the latest value is kept for each metadata key.
 
 ### Long Conversations
 
-A session sends its whole history with each prompt,
+Most models get the session's whole history with each prompt,
 so a long conversation can grow past the model's context.
 The request then throws
 `LanguageModelSession.GenerationError.exceededContextWindowSize`.
@@ -1067,16 +1067,20 @@ The request after a tool call can also be too long.
 Another attempt then runs the tools again,
 so don't use this recipe with a tool that must run only once.
 
-The error's `localizedDescription` has the provider's reply with its HTTP status,
+The error's `localizedDescription` has what the provider reported,
+such as the HTTP status of a rejected request, the code, and the message,
 or the token counts of a local model.
 Providers without a code for this error are recognized by the text of their message.
 A text that isn't known throws the provider's usual error, such as `HTTPTransportError`.
 
 Some models don't report a long history:
 
-- Ollama drops the oldest messages by default.
+- Ollama drops the oldest messages by default,
+  except for the models that it runs with its MLX engine.
   Set the [custom option](#ollama) `"truncate": .bool(false)` to get the error instead.
-- MLX doesn't check the size of the prompt.
+- `MLXLanguageModel` doesn't check the size of the prompt.
+- `CoreMLLanguageModel` doesn't get the earlier turns,
+  so a shorter history can't prevent its error.
 - Apple's models throw Foundation Models' own errors.
 
 ### HTTP Transport
