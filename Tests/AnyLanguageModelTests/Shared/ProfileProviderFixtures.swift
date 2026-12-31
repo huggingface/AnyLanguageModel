@@ -30,6 +30,12 @@ import Testing
                             with: "\"id\":\"call_0\",\"function\":"
                         )
                     }
+                    if provider == .gemini {
+                        response = response.replacingOccurrences(
+                            of: "\"functionCall\":{",
+                            with: "\"functionCall\":{\"id\":\"call_0\","
+                        )
+                    }
                     UsageURLProtocol.enqueue(json: response)
                     expectedOutputs.append("OUTPUT:\(city)")
                 }

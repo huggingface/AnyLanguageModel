@@ -5,6 +5,13 @@ import Testing
 
 #if canImport(Darwin) && !canImport(AsyncHTTPClient)
     extension ProviderUsageTests {
+        @Test(arguments: [false, true])
+        func geminiReusedCallIDs(_ streaming: Bool) async throws {
+            for profile in [false, true] {
+                try await providerReusedCallIDsPreserveEveryOutput(.gemini, streaming: streaming, profile: profile)
+            }
+        }
+
         @Test(arguments: [Provider.gemini], [false, true])
         func geminiProfileReevaluation(_ provider: Provider, _ streaming: Bool) async throws {
             try await providerProfileReevaluatesBeforeEveryToolContinuation(provider, streaming)
