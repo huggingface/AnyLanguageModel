@@ -659,10 +659,11 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 break responseEvents
                             case .failed(let response):
                                 state.usage.merge(response?.usage?.reportedUsage)
-                                throw OpenResponsesLanguageModelError.streamFailed(
-                                    code: response?.error?.code,
-                                    message: response?.error?.message
-                                )
+                                throw response?.error?.asContextSizeError
+                                    ?? OpenResponsesLanguageModelError.streamFailed(
+                                        code: response?.error?.code,
+                                        message: response?.error?.message
+                                    )
                             case .ignored:
                                 break
                             }
@@ -814,7 +815,11 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
             let toolCalls = extractToolCallsFromOutput(resp.output)
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
             if resp.status == "failed" {
-                throw OpenResponsesLanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
+                throw resp.error?.asContextSizeError
+                    ?? OpenResponsesLanguageModelError.streamFailed(
+                        code: resp.error?.code,
+                        message: resp.error?.message
+                    )
             }
             if type != String.self {
                 structuredText = structuredResponseText(outputText: resp.outputText, output: resp.output)

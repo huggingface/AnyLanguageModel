@@ -8,6 +8,8 @@ import Foundation
 struct ResponseStreamFailure: Decodable, Sendable, Equatable {
     var code: String?
     var message: String?
+    /// OpenRouter's own code, which it sends next to the error in a failed response.
+    var errorType: String?
 
     private enum CodingKeys: String, CodingKey { case code, message }
 
@@ -25,11 +27,16 @@ struct FailedResponse: Decodable, Sendable {
     let error: ResponseStreamFailure?
     let usage: ResponsesUsage?
 
-    private enum CodingKeys: String, CodingKey { case error, usage }
+    private enum CodingKeys: String, CodingKey {
+        case error, usage
+        case errorType = "error_type"
+    }
 
     init(from decoder: any Decoder) throws {
         let container = try? decoder.container(keyedBy: CodingKeys.self)
-        self.error = try? container?.decodeIfPresent(ResponseStreamFailure.self, forKey: .error)
+        var error = try? container?.decodeIfPresent(ResponseStreamFailure.self, forKey: .error)
+        error?.errorType = try? container?.decodeIfPresent(String.self, forKey: .errorType)
+        self.error = error
         self.usage = try? container?.decodeIfPresent(ResponsesUsage.self, forKey: .usage)
     }
 }

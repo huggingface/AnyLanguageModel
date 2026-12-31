@@ -564,21 +564,29 @@ struct LlamaServerIntegrationTests {
     func promptLongerThanContext(backend: LlamaServerBackend) async throws {
         let session = LanguageModelSession(model: backend.model(at: baseURL))
         let prompt = String(repeating: "lighthouse ", count: 200_000)
-        let error = try await #require(throws: HTTPTransportError.self) {
+        let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
             try await session.respond(to: prompt)
         }
-        #expect(error.response?.status.code == 400)
-        let body = error.body.map { String(decoding: $0, as: UTF8.self) } ?? ""
-        #expect(body.contains("exceed_context_size_error"))
+        expectContextSizeError(error)
     }
 
     @Test(arguments: LlamaServerBackend.allCases)
     func streamedPromptLongerThanContext(backend: LlamaServerBackend) async throws {
         let session = LanguageModelSession(model: backend.model(at: baseURL))
         let prompt = String(repeating: "lighthouse ", count: 200_000)
-        await #expect(throws: (any Error).self) {
+        let error = try await #require(throws: LanguageModelSession.GenerationError.self) {
             for try await _ in session.streamResponse(to: prompt) {}
         }
+        expectContextSizeError(error)
+    }
+
+    private func expectContextSizeError(_ error: LanguageModelSession.GenerationError) {
+        guard case .exceededContextWindowSize(let context) = error else {
+            Issue.record("Unexpected error: \(error)")
+            return
+        }
+        #expect(context.debugDescription.contains("Status 400"))
+        #expect(context.debugDescription.contains("exceed_context_size_error"))
     }
 }
 

@@ -789,7 +789,8 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             let toolCalls = extractToolCallsFromOutput(resp.output)
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
             if resp.status == "failed" {
-                throw OpenAILanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
+                throw resp.error?.asContextSizeError
+                    ?? OpenAILanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
             }
             if type != String.self {
                 structuredText = structuredResponseText(outputText: resp.outputText, output: resp.output)
@@ -1066,10 +1067,11 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     break responseEvents
                                 case .failed(let response):
                                     state.usage.merge(response?.usage?.reportedUsage)
-                                    throw OpenAILanguageModelError.streamFailed(
-                                        code: response?.error?.code,
-                                        message: response?.error?.message
-                                    )
+                                    throw response?.error?.asContextSizeError
+                                        ?? OpenAILanguageModelError.streamFailed(
+                                            code: response?.error?.code,
+                                            message: response?.error?.message
+                                        )
                                 case .ignored:
                                     break
                                 }
