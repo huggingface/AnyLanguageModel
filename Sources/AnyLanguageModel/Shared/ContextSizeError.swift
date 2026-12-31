@@ -157,6 +157,7 @@ private let contextSizeMessages = [
     "the prompt is longer than the context length currently available to the model",
     "the input length exceeds the context length",
     "input length (# tokens) exceeds the model's maximum context length",
+    "molmo#: input length (# tokens) exceeds the model's maximum context length",
     // Ollama's cloud, and Fireworks for the first one
     "the prompt is too long: #, model maximum context length: #",
     "prompt too long; exceeded max context length by # tokens",

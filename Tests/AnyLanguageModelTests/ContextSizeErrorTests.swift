@@ -289,6 +289,7 @@ struct ContextSizeErrorTests {
         "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length",
         "the input length exceeds the context length",
         "input length (628855 tokens) exceeds the model's maximum context length (262144 tokens)",
+        "molmo3: input length (40000 tokens) exceeds the model's maximum context length (36864 tokens)",
         "The prompt is too long: 219245, model maximum context length: 196608 (ref: fdf245cd)",
         "prompt too long; exceeded max context length by 27323 tokens (ref: e7078ae9)",
         // Anthropic and Gemini
