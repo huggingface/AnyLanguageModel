@@ -541,12 +541,9 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 return partial
             }
             if case .tokenBudgetExceeded = error, let requestedTokens, backend.totalTokenBudget < requestedTokens {
-                throw LanguageModelSession.GenerationError.exceededContextWindowSize(
-                    .init(
-                        debugDescription:
-                            "The response needs more than the \(backend.totalTokenBudget) tokens "
-                            + "that the prompt leaves in the model's context"
-                    )
+                throw contextSizeError(
+                    details:
+                        "The response needs more than the \(backend.totalTokenBudget) tokens that the prompt leaves."
                 )
             }
             throw error
