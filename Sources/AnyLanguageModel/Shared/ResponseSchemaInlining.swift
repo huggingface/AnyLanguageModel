@@ -17,15 +17,29 @@ extension GenerationSchema {
     /// - Throws: An error if a reference is missing or recursive,
     ///   or if inlining exceeds the depth or node limit.
     func inlinedJSONSchema(omitAdditionalProperties: Bool? = nil, constantsAsEnums: Bool = false) throws -> JSONSchema {
-        var remainingNodes = maxInlinedSchemaNodes
-        let inlined = try inlineReferences(in: root, remainingNodes: &remainingNodes)
         let encoder = JSONEncoder()
         if let omitAdditionalProperties {
             encoder.userInfo[GenerationSchema.omitAdditionalPropertiesKey] = omitAdditionalProperties
         }
         encoder.userInfo[GenerationSchema.constantsAsEnumsKey] = constantsAsEnums
-        let data = try encoder.encode(inlined)
-        return try JSONDecoder().decode(JSONSchema.self, from: data)
+        return try JSONDecoder().decode(JSONSchema.self, from: encoder.encode(inliningReferences()))
+    }
+
+    /// Encodes the schema as a JSON value with every `$ref` inlined.
+    ///
+    /// Unlike a `JSONSchema`, the value keeps an object's `properties` and `required` when they're empty.
+    ///
+    /// - Parameter constantsAsEnums: Whether to encode a constant string as a one-choice `enum`,
+    ///   for providers whose schemas don't support `const`.
+    /// - Throws: An error if a reference is missing or recursive,
+    ///   or if inlining exceeds the depth or node limit.
+    func inlinedJSONValue(constantsAsEnums: Bool) throws -> JSONValue {
+        try inliningReferences().jsonValue(constantsAsEnums: constantsAsEnums)
+    }
+
+    private func inliningReferences() throws -> GenerationSchema {
+        var remainingNodes = maxInlinedSchemaNodes
+        return GenerationSchema(root: try inlineReferences(in: root, remainingNodes: &remainingNodes), defs: [:])
     }
 
     /// Encodes the schema, with its `$defs`, as a JSON value.
