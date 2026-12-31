@@ -1070,14 +1070,21 @@ so don't use this recipe with a tool that must run only once.
 The error's `localizedDescription` has what the provider reported,
 such as the HTTP status of a rejected request, the code, and the message,
 or the token counts of a local model.
-Providers without a code for this error are recognized by the text of their message.
-A text that isn't known throws the provider's usual error, such as `HTTPTransportError`.
+If a provider's code and text aren't known, its usual error stays, such as `HTTPTransportError`.
+
+For a request that is too long, this error replaces `HTTPTransportError`,
+`LlamaLanguageModelError.promptExceedsContextWindow`,
+and `streamFailed` of the OpenAI and Open Responses models.
+Swift doesn't warn about an old error in a `catch` or a `case`,
+so search your code for them.
 
 Some models don't report a long history:
 
 - Ollama drops the oldest messages by default,
   except for the models that it runs with its MLX engine.
   Set the [custom option](#ollama) `"truncate": .bool(false)` to get the error instead.
+  A reply that fills the rest of the context throws `decodingFailure` if it has no usable answer;
+  a larger `num_ctx` or a shorter history helps.
 - `MLXLanguageModel` doesn't check the size of the prompt.
 - `CoreMLLanguageModel` doesn't get the earlier turns,
   so a shorter history can't prevent its error.

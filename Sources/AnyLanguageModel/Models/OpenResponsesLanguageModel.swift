@@ -1522,6 +1522,9 @@ public enum OpenResponsesLanguageModelError: LocalizedError, Sendable {
     /// The server sent a `response.failed` event while streaming,
     /// or a response with the status `failed`.
     ///
+    /// A request that is too long for the model throws
+    /// ``LanguageModelSession/GenerationError/exceededContextWindowSize(_:)`` instead.
+    ///
     /// - Parameters:
     ///   - code: The error code from the failed response, if the server sent one.
     ///   - message: The error message from the failed response, if the server sent one.
