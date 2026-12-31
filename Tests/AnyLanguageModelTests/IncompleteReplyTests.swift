@@ -260,7 +260,8 @@ struct IncompleteReplyTests {
     }
 
     /// The arguments are cut before they start, inside a string, and between values.
-    /// Gemini and Ollama send whole calls, so they aren't among these providers.
+    /// Gemini sends whole calls, and Ollama sends arguments that it made whole,
+    /// so they aren't among these providers.
     @Test(
         arguments: [Provider.chatCompletions, .responses, .openResponses, .anthropic],
         ["", #"{"contents":"line one\nline tw"#, #"{"contents":"line one""#]
@@ -278,6 +279,7 @@ struct IncompleteReplyTests {
             let description = try await Self.decodingFailure(from: session, streaming: streaming)
             #expect(description.contains("(\(reason))"))
             #expect(description.contains("maximumResponseTokens"))
+            #expect(!description.contains("num_ctx"))
             #expect(await tool.calls.isEmpty)
             #expect(transport.bodies.count == 1)
             #expect(session.usage.input.totalTokenCount == 9)
@@ -473,21 +475,55 @@ struct IncompleteReplyTests {
         #expect(try await Self.answer(from: session, streaming: streaming) == "Once upon")
     }
 
-    /// Gemini and Ollama send a tool call whole, so the token limit doesn't cut it off.
-    @Test(arguments: [Provider.gemini, .ollama], [false, true])
-    func runsAWholeToolCallAtTheTokenLimit(provider: Provider, streaming: Bool) async throws {
+    /// Gemini sends a function call whole, so the token limit doesn't cut it off.
+    @Test(arguments: [false, true])
+    func runsAWholeFunctionCallAtGeminisTokenLimit(streaming: Bool) async throws {
         let tool = SaveTool()
         let transport = FakeTransport(replies: [
-            try Self.toolCallReply(provider, arguments: "{}", cutOffFor: provider.limitReason, streaming: streaming),
-            try Self.textReply(provider, "Done", streaming: streaming),
+            try Self.toolCallReply(.gemini, arguments: "{}", cutOffFor: "MAX_TOKENS", streaming: streaming),
+            try Self.textReply(.gemini, "Done", streaming: streaming),
         ])
-        let session = LanguageModelSession(model: provider.model(transport), tools: [tool])
+        let session = LanguageModelSession(model: Provider.gemini.model(transport), tools: [tool])
 
         #expect(try await Self.answer(from: session, streaming: streaming) == "Done")
         #expect(tool.callCount.withLock { $0 } == 1)
     }
 
     // MARK: - Ollama
+
+    /// For some models, Ollama closes the string and the object of a call that the limit cut off,
+    /// so the arguments are valid JSON with a value that lost its end.
+    /// A stream has that call in its last line, here after a line with a whole call.
+    @Test(arguments: [false, true])
+    func doesNotRunOllamaToolCallsAtTheLimit(streaming: Bool) async throws {
+        func line(_ contents: [String], done: Bool) -> [String: Any] {
+            let calls = contents.map { ["function": ["name": "save", "arguments": ["contents": $0]]] }
+            var line: [String: Any] = [
+                "model": "test", "created_at": "2026-12-31T00:00:00.000Z", "done": done,
+                "message": ["role": "assistant", "content": "", "tool_calls": calls] as [String: Any],
+            ]
+            if done { line.merge(["done_reason": "length", "prompt_eval_count": 9, "eval_count": 5]) { $1 } }
+            return line
+        }
+        let whole = "line one", cutOff = "line one\nline tw"
+        let lines =
+            streaming
+            ? [line([whole], done: false), line([cutOff], done: true)]
+            : [line([whole, cutOff], done: true)]
+        let transport = FakeTransport(replies: [
+            .init(chunks: try lines.map { try Self.encode($0) + "\n" }),
+            try Self.textReply(.ollama, "Done", streaming: streaming),
+        ])
+        let tool = spy(on: SaveTool())
+        let session = LanguageModelSession(model: Provider.ollama.model(transport), tools: [tool])
+
+        let description = try await Self.decodingFailure(from: session, streaming: streaming)
+        #expect(description.contains("(length)"))
+        #expect(await tool.calls.isEmpty)
+        #expect(transport.bodies.count == 1)
+        #expect(session.usage.input.totalTokenCount == 9)
+        #expect(session.usage.output.totalTokenCount == 5)
+    }
 
     /// Thinking counts toward the token limit but isn't an answer.
     /// A stream that throws without a snapshot still counts its usage.
@@ -506,6 +542,7 @@ struct IncompleteReplyTests {
         let description = try await Self.decodingFailure(from: text, streaming: streaming)
         #expect(description.contains("(length)"))
         #expect(description.contains("maximumResponseTokens"))
+        #expect(description.contains("num_ctx"))
 
         let structured = try session()
         _ = try await Self.decodingFailure { _ = try await Self.note(from: structured, streaming: streaming) }

@@ -181,7 +181,8 @@ public struct GenerationOptions: Sendable, Equatable {
     /// ``LanguageModelSession/GenerationError/decodingFailure(_:)``
     /// if the part that arrived isn't usable:
     /// a structured response that isn't complete, a reply without text, or a tool call.
-    /// Gemini and Ollama send each tool call whole, so their tool calls still run.
+    /// Gemini sends each tool call whole, so its tool calls still run.
+    /// Ollama also cuts off a reply when the model's context, set by its `num_ctx` option, is full.
     /// The MLX, llama.cpp, and Core ML models shorten strings and arrays
     /// to fit a structured response in the limit,
     /// and throw an error if it still isn't complete.

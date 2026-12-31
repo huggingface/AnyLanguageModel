@@ -601,10 +601,11 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
     }
 }
 
-/// Throws an error if a round reached the token limit and the part that arrived isn't usable,
+/// Throws an error if a round reached a token limit and the part that arrived isn't usable,
 /// or if its JSON lost its end.
 ///
-/// Ollama sends each tool call whole, so the limit doesn't cut off the calls that arrived.
+/// None of the tool calls of a round that reached a limit are usable.
+/// For some models, Ollama repairs a call that lost its end, so a cut-off argument looks whole.
 /// A model's thinking isn't an answer, so a round that has only thinking at the limit isn't usable.
 private func requireAnswer<Content>(
     generating type: Content.Type,
@@ -617,9 +618,11 @@ private func requireAnswer<Content>(
     try requireUsableReply(
         generating: type,
         provider: "Ollama",
-        cutOffReason: doneReason == limitReason && !hasToolCalls ? limitReason : nil,
+        cutOffReason: doneReason == limitReason ? limitReason : nil,
         text: text,
-        hasToolCalls: hasToolCalls
+        hasToolCalls: hasToolCalls,
+        limitSuggestion: "Raise maximumResponseTokens in the generation options, "
+            + "or num_ctx in Ollama's custom options if the model's context is full."
     )
 }
 
@@ -1011,7 +1014,7 @@ private struct ChatResponse: Decodable, Sendable {
     let createdAt: Date
     let message: ChatMessageResponse
     let done: Bool
-    /// Why the reply ended: `stop`, or `length` at the token limit.
+    /// Why the reply ended: `stop`, or `length` at the token limit or when the context is full.
     let doneReason: String?
     let promptEvalCount: Int?
     let evalCount: Int?
