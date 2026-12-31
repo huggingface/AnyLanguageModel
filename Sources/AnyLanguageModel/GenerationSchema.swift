@@ -986,6 +986,10 @@ extension GenerationSchema {
 
 extension GenerationSchema {
     /// A error that occurs when there is a problem creating a generation schema.
+    ///
+    /// Add `@unknown default` to a `switch` over this type.
+    /// AnyLanguageModel 2.0 requires it, as Foundation Models does.
+    @nonexhaustive(warn)
     public enum SchemaError: Error, LocalizedError {
 
         /// The context in which the error occurred.

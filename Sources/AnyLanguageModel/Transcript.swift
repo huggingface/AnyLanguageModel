@@ -30,6 +30,10 @@ public struct Transcript: Sendable, Equatable, Codable {
     }
 
     /// An entry in a transcript.
+    ///
+    /// Add `@unknown default` to a `switch` over this type.
+    /// AnyLanguageModel 2.0 requires it, as Foundation Models does.
+    @nonexhaustive(warn)
     public enum Entry: Sendable, Identifiable, Equatable, Codable {
         /// Instructions, typically provided by you, the developer.
         case instructions(Instructions)
@@ -73,6 +77,11 @@ public struct Transcript: Sendable, Equatable, Codable {
     }
 
     /// The types of segments that may be included in a transcript entry.
+    ///
+    /// Add a `default` branch to a `switch` over this type,
+    /// and read ``attachment`` there.
+    /// AnyLanguageModel 2.0 requires it, as Foundation Models does.
+    @nonexhaustive(warn)
     public enum Segment: Sendable, Identifiable, Equatable, Codable {
         /// A segment containing text.
         case text(TextSegment)

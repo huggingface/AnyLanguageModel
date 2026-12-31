@@ -522,6 +522,10 @@ Inside an extension of `Transcript`, the name `Attachment` means `Transcript.Att
 so write `AnyLanguageModel.Attachment` there for an attachment in a prompt.
 Transcripts that you saved with images keep their JSON format in 1.x.
 
+In 2.0, a `switch` over `Transcript.Entry`, `Transcript.Segment`,
+or `GenerationSchema.SchemaError` needs a `default` or `@unknown default` branch.
+Swift already warns about one that has neither.
+
 ### Tool Calling
 
 Tool calling is supported by all providers except Core ML.
