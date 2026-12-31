@@ -273,6 +273,8 @@ struct ContextSizeErrorTests {
         "'max_tokens' or 'max_completion_tokens' is too large: 1000. This model's maximum context length is 4096 tokens and your request has 4000 input tokens (1000 > 4096 - 4000).",
         "The decoder prompt (length 9000) is longer than the maximum model length of 8192. Make sure that `max_model_len` is no smaller than the number of text tokens.",
         "The engine prompt length 9000 exceeds the max_model_len 8192. Please reduce prompt.",
+        "You passed 9000 input tokens and requested 100 output tokens. However, the model's context length is only 8192 tokens, resulting in a maximum input length of 8092 tokens. Please reduce the length of the input prompt.",
+        "You passed 900000 input characters and requested 100 output tokens. However, the model's context length is only 8192 tokens, resulting in a maximum input length of 8092 tokens (at most 647360 characters). Please reduce the length of the input prompt.",
         // SGLang
         "Input length (9000 tokens) exceeds the maximum allowed length (8186 tokens). This model's maximum context length is 8192 tokens on this server.",
         "Requested token count exceeds the model's maximum context length. This model's maximum context length is 8192 tokens on this server.",

@@ -140,6 +140,8 @@ private let contextSizeMessages = [
     "the decoder prompt (length #) is longer than the maximum model length of #",
     "the decoder prompt (length #) plus the number of requested output tokens",
     "the engine prompt length # exceeds the max_model_len #",
+    "you passed # input tokens and requested # output tokens. however, the model's context length is only #",
+    "you passed # input characters and requested # output tokens. however, the model's context length is only #",
     // SGLang
     "input length (# tokens) exceeds the maximum allowed length (# tokens)",
     "requested token count exceeds the model's maximum context length",
