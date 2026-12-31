@@ -15,11 +15,13 @@ struct ResponsesSystemInstructionsTests {
     @Test(arguments: Provider.allCases, [false, true])
     func instructionsEntriesAreJoinedWithoutImages(provider: Provider, streaming: Bool) async throws {
         let transport = FakeTransport(replies: [try Self.reply(text: "Hi", streaming: streaming)])
-        let image = Transcript.ImageSegment(data: Data([0x89, 0x50, 0x4E, 0x47]), mimeType: "image/png")
+        let image = Transcript.AttachmentSegment(
+            content: .image(.init(imageData: Data([0x89, 0x50, 0x4E, 0x47]), mimeType: "image/png"))
+        )
         let transcript = Transcript(entries: [
             .instructions(
                 .init(
-                    segments: [.text(.init(content: "First.")), .image(image), .text(.init(content: "Second."))],
+                    segments: [.text(.init(content: "First.")), .attachment(image), .text(.init(content: "Second."))],
                     toolDefinitions: []
                 )
             ),

@@ -15,7 +15,7 @@ import Testing
 struct PromptAttachmentTests {
     private enum SegmentPayload: Equatable {
         case text(String)
-        case image(AnyLanguageModel.Transcript.ImageSegment.Source)
+        case image(AnyLanguageModel.Transcript.ImageAttachment)
     }
 
     private let imageURL = URL(fileURLWithPath: "/tmp/attachment-fixture.png")
@@ -28,7 +28,7 @@ struct PromptAttachmentTests {
             case .text(let text):
                 .text(text.content)
             case .image(let image):
-                .image(image.source)
+                .image(image.attachment)
             case .structure:
                 nil
             }
@@ -82,9 +82,9 @@ struct PromptAttachmentTests {
         let combined = try composed.makeTranscriptSegments()
         #expect(combined.count == 5)
         #expect(Set(combined.map(\.id)).count == combined.count)
-        let sources: [AnyLanguageModel.Transcript.ImageSegment.Source] = combined.compactMap {
+        let images: [AnyLanguageModel.Transcript.ImageAttachment] = combined.compactMap {
             if case .image(let value) = $0 {
-                return value.source
+                return value.attachment
             }
             return nil
         }
@@ -94,7 +94,7 @@ struct PromptAttachmentTests {
             }
             return nil
         }
-        #expect(sources == [.url(imageURL), .url(imageURL)])
+        #expect(images == [.init(imageURL: imageURL), .init(imageURL: imageURL)])
         #expect(texts == ["before", "after\nbefore", "after"])
         #expect(original.description == "before\n<image>\nafter")
         let repeated = try AnyLanguageModel.Prompt([original, original]).makeTranscriptSegments()
@@ -144,7 +144,7 @@ struct PromptAttachmentTests {
         }
         #expect(before.content == "before")
         #expect(after.content == "after")
-        #expect(image.source == .data(testImageData, mimeType: "image/png"))
+        #expect(image.attachment == .init(imageData: testImageData, mimeType: "image/png"))
         try FileManager.default.removeItem(at: url)
 
         let transcript = AnyLanguageModel.Transcript(entries: [
@@ -177,7 +177,7 @@ struct PromptAttachmentTests {
             Issue.record("Missing image")
             return
         }
-        #expect(image.source == .url(url))
+        #expect(image.attachment == .init(imageURL: url))
     }
 
     #if canImport(CoreGraphics) && canImport(ImageIO)
@@ -204,7 +204,7 @@ struct PromptAttachmentTests {
             }
             let segments = try input.makeTranscriptSegments()
             guard case .image(let segment) = segments.last,
-                case .data(let bytes, let mime) = segment.source
+                case .data(let bytes, let mime) = segment.attachment.source
             else {
                 Issue.record("No encoded image")
                 return
@@ -232,7 +232,7 @@ struct PromptAttachmentTests {
                     AnyLanguageModel.Attachment(try image(), orientation: .right)
                 }.makeTranscriptSegments()
                 guard case .image(let image) = try #require(encoded.first),
-                    case .data(let data, _) = image.source
+                    case .data(let data, _) = image.attachment.source
                 else {
                     Issue.record("Failed to encode the image fixture")
                     return

@@ -59,6 +59,7 @@ struct TranscriptOverlapTests {
         #expect(session.transcript.contains { $0.id == "kept-output" })
     }
 
+    @available(*, deprecated)
     @Test func multimodalRollbackKeepsOverlappingResponse() async throws {
         let failing = ControlledRequest(fails: true)
         let successful = ControlledRequest(fails: false)

@@ -57,6 +57,7 @@ import Testing
             try await providerProfileCanSwitchModelForToolContinuation(provider, streaming)
         }
 
+        @available(*, deprecated)
         @Test(arguments: [Provider.ollama], [false, true])
         func ollamaSchemaPromptHandoff(_ provider: Provider, _ streaming: Bool) async throws {
             try await modelHandoffsRestoreOriginalSchemaPromptOption(provider, streaming)

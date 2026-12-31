@@ -71,10 +71,14 @@ struct LocalImageFileTests {
     }
 
     private static func respond(_ session: LanguageModelSession, imageAt url: URL, streaming: Bool) async throws {
+        let prompt = Prompt {
+            "Describe it"
+            Attachment(imageURL: url)
+        }
         if streaming {
-            _ = try await session.streamResponse(to: "Describe it", image: .init(url: url)).collect()
+            _ = try await session.streamResponse(to: prompt).collect()
         } else {
-            _ = try await session.respond(to: "Describe it", image: .init(url: url))
+            _ = try await session.respond(to: prompt)
         }
     }
 
@@ -193,7 +197,9 @@ struct LocalImageFileTests {
     /// so a file that was deleted since doesn't matter.
     @Test(arguments: [Provider.responses, .openResponses], [false, true])
     func doesNotReadAFileThatIsNotSent(provider: Provider, streaming: Bool) async throws {
-        let missing = Transcript.Segment.image(.init(url: URL(fileURLWithPath: "/missing/drawing.heic")))
+        let missing = Transcript.Segment.attachment(
+            .init(content: .image(.init(imageURL: URL(fileURLWithPath: "/missing/drawing.heic"))))
+        )
         let transport = FakeTransport(replies: [provider.reply(streaming: streaming)])
         let session = LanguageModelSession(
             model: provider.model(transport),

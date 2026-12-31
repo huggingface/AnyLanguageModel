@@ -2435,9 +2435,10 @@ extension LanguageModelSession {
 extension LanguageModelSession {
     /// Produces a text response to a prompt and an image.
     ///
-    /// - Note: This API is exclusive to AnyLanguageModel
-    ///   and will change to match Foundation Models 27 prompt attachments
-    ///   in AnyLanguageModel 2.0.
+    /// - Note: This API is exclusive to AnyLanguageModel.
+    ///   AnyLanguageModel 2.0 removes it.
+    ///   Use a prompt with an ``Attachment``, as with Foundation Models 27.
+    @available(*, deprecated, message: "Use a prompt with an Attachment for each image.")
     @discardableResult
     nonisolated public func respond(
         to prompt: String,
@@ -2453,9 +2454,10 @@ extension LanguageModelSession {
 
     /// Produces a text response to a prompt and images.
     ///
-    /// - Note: This API is exclusive to AnyLanguageModel
-    ///   and will change to match Foundation Models 27 prompt attachments
-    ///   in AnyLanguageModel 2.0.
+    /// - Note: This API is exclusive to AnyLanguageModel.
+    ///   AnyLanguageModel 2.0 removes it.
+    ///   Use a prompt with an ``Attachment``, as with Foundation Models 27.
+    @available(*, deprecated, message: "Use a prompt with an Attachment for each image.")
     @discardableResult
     nonisolated public func respond(
         to prompt: String,
@@ -2473,9 +2475,10 @@ extension LanguageModelSession {
 
     /// Produces a response of the specified type to a prompt and an image.
     ///
-    /// - Note: This API is exclusive to AnyLanguageModel
-    ///   and will change to match Foundation Models 27 prompt attachments
-    ///   in AnyLanguageModel 2.0.
+    /// - Note: This API is exclusive to AnyLanguageModel.
+    ///   AnyLanguageModel 2.0 removes it.
+    ///   Use a prompt with an ``Attachment``, as with Foundation Models 27.
+    @available(*, deprecated, message: "Use a prompt with an Attachment for each image.")
     @discardableResult
     nonisolated public func respond<Content>(
         to prompt: String,
@@ -2495,9 +2498,10 @@ extension LanguageModelSession {
 
     /// Produces a response of the specified type to a prompt and images.
     ///
-    /// - Note: This API is exclusive to AnyLanguageModel
-    ///   and will change to match Foundation Models 27 prompt attachments
-    ///   in AnyLanguageModel 2.0.
+    /// - Note: This API is exclusive to AnyLanguageModel.
+    ///   AnyLanguageModel 2.0 removes it.
+    ///   Use a prompt with an ``Attachment``, as with Foundation Models 27.
+    @available(*, deprecated, message: "Use a prompt with an Attachment for each image.")
     @discardableResult
     nonisolated public func respond<Content>(
         to prompt: String,
@@ -2581,9 +2585,10 @@ extension LanguageModelSession {
 
     /// Streams a text response to a prompt and an image.
     ///
-    /// - Note: This API is exclusive to AnyLanguageModel
-    ///   and will change to match Foundation Models 27 prompt attachments
-    ///   in AnyLanguageModel 2.0.
+    /// - Note: This API is exclusive to AnyLanguageModel.
+    ///   AnyLanguageModel 2.0 removes it.
+    ///   Use a prompt with an ``Attachment``, as with Foundation Models 27.
+    @available(*, deprecated, message: "Use a prompt with an Attachment for each image.")
     public func streamResponse(
         to prompt: String,
         image: Transcript.ImageSegment,
@@ -2598,9 +2603,10 @@ extension LanguageModelSession {
 
     /// Streams a text response to a prompt and images.
     ///
-    /// - Note: This API is exclusive to AnyLanguageModel
-    ///   and will change to match Foundation Models 27 prompt attachments
-    ///   in AnyLanguageModel 2.0.
+    /// - Note: This API is exclusive to AnyLanguageModel.
+    ///   AnyLanguageModel 2.0 removes it.
+    ///   Use a prompt with an ``Attachment``, as with Foundation Models 27.
+    @available(*, deprecated, message: "Use a prompt with an Attachment for each image.")
     public func streamResponse(
         to prompt: String,
         images: [Transcript.ImageSegment],
@@ -2617,9 +2623,10 @@ extension LanguageModelSession {
 
     /// Streams a response of the specified type to a prompt and an image.
     ///
-    /// - Note: This API is exclusive to AnyLanguageModel
-    ///   and will change to match Foundation Models 27 prompt attachments
-    ///   in AnyLanguageModel 2.0.
+    /// - Note: This API is exclusive to AnyLanguageModel.
+    ///   AnyLanguageModel 2.0 removes it.
+    ///   Use a prompt with an ``Attachment``, as with Foundation Models 27.
+    @available(*, deprecated, message: "Use a prompt with an Attachment for each image.")
     nonisolated public func streamResponse<Content>(
         to prompt: String,
         image: Transcript.ImageSegment,
@@ -2638,9 +2645,10 @@ extension LanguageModelSession {
 
     /// Streams a response of the specified type to a prompt and images.
     ///
-    /// - Note: This API is exclusive to AnyLanguageModel
-    ///   and will change to match Foundation Models 27 prompt attachments
-    ///   in AnyLanguageModel 2.0.
+    /// - Note: This API is exclusive to AnyLanguageModel.
+    ///   AnyLanguageModel 2.0 removes it.
+    ///   Use a prompt with an ``Attachment``, as with Foundation Models 27.
+    @available(*, deprecated, message: "Use a prompt with an Attachment for each image.")
     nonisolated public func streamResponse<Content>(
         to prompt: String,
         images: [Transcript.ImageSegment],

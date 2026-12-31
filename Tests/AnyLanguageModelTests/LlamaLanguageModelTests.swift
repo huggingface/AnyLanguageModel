@@ -687,9 +687,11 @@ import Testing
 
         @Test func multimodal_rejectsImageURL() async throws {
             let session = LanguageModelSession(model: model)
-            let imageSegment = Transcript.ImageSegment(url: testImageURL)
             do {
-                _ = try await session.respond(to: "Describe this image", image: imageSegment)
+                _ = try await session.respond {
+                    "Describe this image"
+                    Attachment(imageURL: testImageURL)
+                }
                 Issue.record("Expected error when image segments are present")
             } catch let error as LlamaLanguageModelError {
                 #expect(error == .unsupportedFeature)
@@ -698,9 +700,11 @@ import Testing
 
         @Test func multimodal_rejectsImageData() async throws {
             let session = LanguageModelSession(model: model)
-            let imageSegment = Transcript.ImageSegment(data: testImageData, mimeType: "image/png")
             do {
-                _ = try await session.respond(to: "Describe this image", image: imageSegment)
+                _ = try await session.respond {
+                    "Describe this image"
+                    Attachment(imageData: testImageData, mimeType: "image/png")
+                }
                 Issue.record("Expected error when image segments are present")
             } catch let error as LlamaLanguageModelError {
                 #expect(error == .unsupportedFeature)
@@ -995,7 +999,7 @@ import Testing
                 .prompt(
                     Transcript.Prompt(segments: [
                         .text(.init(content: "What is the dominant color of this image? Answer with one word.")),
-                        .image(.init(data: Self.redSquarePNG, mimeType: "image/png")),
+                        .attachment(.init(content: .image(.init(imageData: Self.redSquarePNG, mimeType: "image/png")))),
                     ])
                 )
             ])
@@ -1010,7 +1014,7 @@ import Testing
                 .prompt(
                     Transcript.Prompt(segments: [
                         .text(.init(content: "What is the dominant color of this image? Answer with one word.")),
-                        .image(.init(data: Self.redSquarePNG, mimeType: "image/png")),
+                        .attachment(.init(content: .image(.init(imageData: Self.redSquarePNG, mimeType: "image/png")))),
                     ])
                 )
             ])
@@ -1029,7 +1033,7 @@ import Testing
                 .prompt(
                     Transcript.Prompt(segments: [
                         .text(.init(content: "Use getWeather to get the weather in the city in this image.")),
-                        .image(.init(data: Self.redSquarePNG, mimeType: "image/png")),
+                        .attachment(.init(content: .image(.init(imageData: Self.redSquarePNG, mimeType: "image/png")))),
                     ])
                 )
             ])
@@ -1047,7 +1051,7 @@ import Testing
             let transcript = Transcript(entries: [
                 .prompt(
                     Transcript.Prompt(segments: [
-                        .image(.init(data: Self.redSquarePNG, mimeType: "image/png"))
+                        .attachment(.init(content: .image(.init(imageData: Self.redSquarePNG, mimeType: "image/png"))))
                     ])
                 )
             ])

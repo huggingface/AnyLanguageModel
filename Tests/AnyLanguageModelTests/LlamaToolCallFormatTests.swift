@@ -946,7 +946,9 @@ import Testing
 
         @Test(arguments: [LlamaToolCallFormat.hermesJSON, .qwenXML])
         func toolResponseImagesBecomePlaceholders(format: LlamaToolCallFormat) {
-            let image = Transcript.Segment.image(.init(data: Data([0x89]), mimeType: "image/png"))
+            let image = Transcript.Segment.attachment(
+                .init(content: .image(.init(imageData: Data([0x89]), mimeType: "image/png")))
+            )
             let mixed = format.toolResponseMessage(
                 toolName: "f",
                 segments: [.text(.init(content: "before")), image, .text(.init(content: "after"))]
@@ -957,7 +959,9 @@ import Testing
         }
 
         @Test func gemmaToolResponseImagesBecomePlaceholders() {
-            let image = Transcript.Segment.image(.init(data: Data([0x89]), mimeType: "image/png"))
+            let image = Transcript.Segment.attachment(
+                .init(content: .image(.init(imageData: Data([0x89]), mimeType: "image/png")))
+            )
             let imageOnly = LlamaToolCallFormat.gemma.toolResponseMessage(toolName: "f", segments: [image])
             #expect(imageOnly.content == "<|tool_response>response:f{value:<|\"|><image><|\"|>}<tool_response|>")
             let mixed = LlamaToolCallFormat.gemma.toolResponseMessage(

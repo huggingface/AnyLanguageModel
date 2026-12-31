@@ -15,6 +15,7 @@ import Testing
             try await providerProfileCanSwitchModelForToolContinuation(provider, streaming)
         }
 
+        @available(*, deprecated)
         @Test(arguments: [Provider.gemini], [false, true])
         func geminiSchemaPromptHandoff(_ provider: Provider, _ streaming: Bool) async throws {
             try await modelHandoffsRestoreOriginalSchemaPromptOption(provider, streaming)
@@ -90,7 +91,7 @@ import Testing
                 streaming: streaming,
                 segments: [
                     .text(.init(content: "before")),
-                    .image(.init(data: testImageData, mimeType: "image/tiff")),
+                    .attachment(.init(content: .image(.init(imageData: testImageData, mimeType: "image/tiff")))),
                     .text(.init(content: "after")),
                 ]
             )
@@ -105,7 +106,7 @@ import Testing
                 streaming: streaming,
                 segments: [
                     .text(.init(content: "before")),
-                    .image(.init(source: .url(url))),
+                    .attachment(.init(content: .image(.init(imageURL: url)))),
                     .text(.init(content: "after")),
                 ]
             )
@@ -117,7 +118,7 @@ import Testing
         func geminiProfileSupportedToolImageIsInlined(_ streaming: Bool) async throws {
             let response = try await geminiProfileFunctionResponse(
                 streaming: streaming,
-                segments: [.image(.init(data: testImageData, mimeType: "image/png"))]
+                segments: [.attachment(.init(content: .image(.init(imageData: testImageData, mimeType: "image/png"))))]
             )
             let part = try #require(response["parts"]?.arrayValue?.first?.objectValue?["inlineData"]?.objectValue)
             #expect(part["mime_type"] == .string("image/png"))

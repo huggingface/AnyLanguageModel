@@ -115,7 +115,7 @@ extension Transcript.Segment {
     ///   Until then, read an attachment with the ``attachment`` property.
     public static func attachment(_ attachment: Transcript.AttachmentSegment) -> Transcript.Segment {
         switch attachment.content {
-        case .image(let image): .image(.init(id: attachment.id, attachment: image))
+        case .image(let image): withImage(image, id: attachment.id)
         }
     }
 
@@ -144,5 +144,33 @@ extension Transcript.Segment {
     public var attachment: Transcript.AttachmentSegment? {
         guard case .image(let segment) = self else { return nil }
         return .init(id: segment.id, content: .image(segment.attachment))
+    }
+}
+
+// MARK: - Deprecated Image Types
+
+/// Creates the deprecated image case of a segment for the attachment that replaces it.
+///
+/// Swift warns wherever code uses a deprecated declaration,
+/// except in another deprecated declaration.
+/// A segment still stores an image as that case,
+/// so it calls a deprecated witness through this protocol's requirement,
+/// which Swift doesn't report.
+private protocol DeprecatedImageSegments {
+    /// Returns a segment with the deprecated image case.
+    static func deprecatedImage(_ image: Transcript.ImageAttachment, id: String) -> Self
+}
+
+extension DeprecatedImageSegments {
+    /// Returns a segment with the deprecated image case, without a deprecation warning.
+    static func withImage(_ image: Transcript.ImageAttachment, id: String) -> Self {
+        deprecatedImage(image, id: id)
+    }
+}
+
+extension Transcript.Segment: DeprecatedImageSegments {
+    @available(*, deprecated)
+    fileprivate static func deprecatedImage(_ image: Transcript.ImageAttachment, id: String) -> Self {
+        .image(.init(id: id, attachment: image))
     }
 }

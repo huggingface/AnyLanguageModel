@@ -58,7 +58,7 @@ public struct ImageAttachmentContent: Sendable, Equatable {
                     guard let source = Self.makeImageSource(url: url),
                         let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
                     else {
-                        throw Transcript.ImageEncodingError.imageConversionFailed
+                        throw Self.encodingError
                     }
                     return try Self(
                         source: .image(
@@ -80,7 +80,7 @@ public struct ImageAttachmentContent: Sendable, Equatable {
                         nil
                     )
                 else {
-                    throw Transcript.ImageEncodingError.imageConversionFailed
+                    throw Self.encodingError
                 }
                 var properties: [CFString: Any] = [:]
                 if let orientation {
@@ -88,7 +88,7 @@ public struct ImageAttachmentContent: Sendable, Equatable {
                 }
                 CGImageDestinationAddImage(destination, image, properties as CFDictionary)
                 guard CGImageDestinationFinalize(destination) else {
-                    throw Transcript.ImageEncodingError.imageConversionFailed
+                    throw Self.encodingError
                 }
                 return .init(imageData: bytes as Data, mimeType: "image/png")
         #endif
@@ -143,3 +143,27 @@ extension Attachment: PromptRepresentable where Content == ImageAttachmentConten
         Prompt(components: [.image(id: UUID().uuidString, content: content)])
     }
 }
+
+#if canImport(CoreGraphics) && canImport(ImageIO)
+    // MARK: - Deprecated Image Encoding Error
+
+    /// Creates the deprecated error for an image that can't be encoded.
+    ///
+    /// Code can catch this error for a prompt until AnyLanguageModel 2.0.
+    /// As for a segment's deprecated image case,
+    /// a deprecated witness creates it, so that Swift doesn't warn.
+    private protocol DeprecatedImageEncodingErrors {
+        static func deprecatedEncodingError() -> any Error
+    }
+
+    extension DeprecatedImageEncodingErrors {
+        static var encodingError: any Error { deprecatedEncodingError() }
+    }
+
+    extension ImageAttachmentContent: DeprecatedImageEncodingErrors {
+        @available(*, deprecated)
+        fileprivate static func deprecatedEncodingError() -> any Error {
+            Transcript.ImageEncodingError.imageConversionFailed
+        }
+    }
+#endif

@@ -276,7 +276,7 @@ import Testing
                 Issue.record("The transcript must retain the remote image segment")
                 return
             }
-            #expect(image.source == .url(url))
+            #expect(image.attachment == .init(imageURL: url))
 
             let data = try JSONEncoder().encode(session.transcript)
             let transcript = try JSONDecoder().decode(Transcript.self, from: data)

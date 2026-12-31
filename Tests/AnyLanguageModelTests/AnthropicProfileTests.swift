@@ -18,7 +18,7 @@ import Testing
             )
             let segments: [Transcript.Segment] = [
                 .text(.init(content: "before")),
-                .image(.init(data: testImageData, mimeType: "image/tiff")),
+                .attachment(.init(content: .image(.init(imageData: testImageData, mimeType: "image/tiff")))),
                 .text(.init(content: "after")),
             ]
             session.toolExecutionDelegate = ProfileImageDelegate(segments: segments)
@@ -69,6 +69,7 @@ import Testing
             try await providerProfileCanSwitchModelForToolContinuation(provider, streaming)
         }
 
+        @available(*, deprecated)
         @Test(arguments: [Provider.anthropic], [false, true])
         func anthropicSchemaPromptHandoff(_ provider: Provider, _ streaming: Bool) async throws {
             try await modelHandoffsRestoreOriginalSchemaPromptOption(provider, streaming)

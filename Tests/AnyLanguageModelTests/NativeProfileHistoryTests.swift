@@ -131,7 +131,7 @@ import Testing
                     AnyLanguageModel.Instructions("Projected")
                 }
                 .model(AnyLanguageModel.FoundationLanguageModel(recording))
-                .historyTransform(replacingPrompts(with: [.image(.init(url: url))]))
+                .historyTransform(replacingPrompts(with: [.attachment(.init(content: .image(.init(imageURL: url))))]))
             )
 
             await #expect(throws: AnyLanguageModel.PromptBridgeError.self) {
@@ -524,7 +524,7 @@ import Testing
                     guard count > 1 else { return entries }
                     return entries.map { entry in
                         guard case .prompt = entry else { return entry }
-                        return .prompt(.init(segments: [.image(.init(url: url))]))
+                        return .prompt(.init(segments: [.attachment(.init(content: .image(.init(imageURL: url))))]))
                     }
                 }
             )

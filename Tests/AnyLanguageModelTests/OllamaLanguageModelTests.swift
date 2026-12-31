@@ -185,7 +185,7 @@ struct OllamaLanguageModelTests {
             .prompt(
                 Transcript.Prompt(segments: [
                     .text(.init(content: "Describe this image")),
-                    .image(.init(url: testImageURL)),
+                    .attachment(.init(content: .image(.init(imageURL: testImageURL)))),
                 ])
             )
         ])
@@ -200,7 +200,7 @@ struct OllamaLanguageModelTests {
             .prompt(
                 Transcript.Prompt(segments: [
                     .text(.init(content: "Describe this image")),
-                    .image(.init(data: testImageData, mimeType: "image/png")),
+                    .attachment(.init(content: .image(.init(imageData: testImageData, mimeType: "image/png")))),
                 ])
             )
         ])

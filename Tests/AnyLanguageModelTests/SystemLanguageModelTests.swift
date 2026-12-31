@@ -421,13 +421,17 @@ import Testing
     /// rather than reaching the model as nothing while the transcript shows it given.
     @available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)
     @Test(arguments: [
-        Transcript.ImageSegment(url: URL(string: "https://example.com/forecast.png")!),
-        Transcript.ImageSegment(data: Data("not an image".utf8), mimeType: "image/png"),
+        Transcript.AttachmentSegment(
+            content: .image(.init(imageURL: URL(string: "https://example.com/forecast.png")!))
+        ),
+        Transcript.AttachmentSegment(
+            content: .image(.init(imageData: Data("not an image".utf8), mimeType: "image/png"))
+        ),
     ])
-    func providedImageFoundationModelsCannotTakeFailsTheCall(image: Transcript.ImageSegment) async throws {
+    func providedImageFoundationModelsCannotTakeFailsTheCall(image: Transcript.AttachmentSegment) async throws {
         let weatherTool = spy(on: WeatherTool())
         let session = LanguageModelSession(model: SystemLanguageModel.default, tools: [weatherTool])
-        session.toolExecutionDelegate = ScriptedDelegate([.provideOutput([.image(image)])])
+        session.toolExecutionDelegate = ScriptedDelegate([.provideOutput([.attachment(image)])])
         let record = ToolCallRecord()
         await ToolCallRecord.$current.withValue(record) {
             await #expect(throws: PromptBridgeError.self) {
@@ -466,7 +470,7 @@ import Testing
                 Issue.record("Expected the native Tool's image, not its text description")
                 return
             }
-            #expect(image.source == .data(data, mimeType: "image/png"))
+            #expect(image.attachment == .init(imageData: data, mimeType: "image/png"))
             _ = try output.segments.toFoundationModelsToolOutput()
         }
 
@@ -487,8 +491,10 @@ import Testing
         @Test func providedImageIsAttached() async throws {
             let weatherTool = spy(on: WeatherTool())
             let session = LanguageModelSession(model: SystemLanguageModel.default, tools: [weatherTool])
-            let image = Transcript.ImageSegment(data: try onePixelPNG(), mimeType: "image/png")
-            session.toolExecutionDelegate = ScriptedDelegate([.provideOutput([.image(image)])])
+            let image = Transcript.AttachmentSegment(
+                content: .image(.init(imageData: try onePixelPNG(), mimeType: "image/png"))
+            )
+            session.toolExecutionDelegate = ScriptedDelegate([.provideOutput([.attachment(image)])])
             let record = ToolCallRecord()
             try await ToolCallRecord.$current.withValue(record) {
                 _ = try await callTool(weatherTool, with: GeneratedContent(properties: ["city": "Paris"]), in: session)
@@ -497,7 +503,7 @@ import Testing
                 if case .toolOutput(let output) = entry { return output }
                 return nil
             }
-            #expect(outputs.map(\.segments) == [[.image(image)]])
+            #expect(outputs.map(\.segments) == [[.attachment(image)]])
         }
 
         private func onePixelPNG() throws -> Data {
