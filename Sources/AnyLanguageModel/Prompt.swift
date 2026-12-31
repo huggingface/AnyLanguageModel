@@ -60,7 +60,7 @@ public struct Prompt: Sendable {
             case .text(let text):
                 return .text(.init(id: id, content: text.content))
             case .image(_, let content):
-                return .image(try content.makeSegment(id: id))
+                return .attachment(.init(id: id, content: .image(try content.makeAttachment())))
             }
         }
     }

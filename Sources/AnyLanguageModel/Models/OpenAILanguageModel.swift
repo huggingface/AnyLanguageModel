@@ -2025,7 +2025,7 @@ private func convertSegmentsToOpenAIBlocks(_ segments: [Transcript.Segment]) -> 
                 blocks.append(.text(structured.content.jsonString))
             }
         case .image(let image):
-            switch image.source {
+            switch image.attachment.source {
             case .url(let url):
                 blocks.append(.imageURL(url.absoluteString))
             case .data(let data, let mimeType):

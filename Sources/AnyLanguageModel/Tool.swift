@@ -137,8 +137,9 @@ extension Tool {
         }
 
         return try output.promptRepresentation.makeTranscriptSegments().map { segment in
-            guard case .image(let image) = segment,
-                case .url(let url) = image.source,
+            guard let attachment = segment.attachment,
+                case .image(let image) = attachment.content,
+                let url = image.url,
                 url.isFileURL
             else { return segment }
 
@@ -155,7 +156,12 @@ extension Tool {
                 mimeType = toolOutputImageMIMEType(forPathExtension: url.pathExtension)
             #endif
             guard let mimeType else { throw ToolAttachmentError.unknownImageType(url) }
-            return .image(.init(id: image.id, data: try Data(contentsOf: url), mimeType: mimeType))
+            return .attachment(
+                .init(
+                    id: attachment.id,
+                    content: .image(.init(imageData: try Data(contentsOf: url), mimeType: mimeType))
+                )
+            )
         }
     }
 }

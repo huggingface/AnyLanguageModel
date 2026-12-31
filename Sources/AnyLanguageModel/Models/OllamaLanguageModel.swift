@@ -921,7 +921,7 @@ private func convertSegmentsToOllama(_ segments: [Transcript.Segment]) -> (Strin
         case .structure(let s):
             textParts.append(s.content.jsonString)
         case .image(let img):
-            switch img.source {
+            switch img.attachment.source {
             case .data(let data, _):
                 images.append(data.base64EncodedString())
             case .url(let url):

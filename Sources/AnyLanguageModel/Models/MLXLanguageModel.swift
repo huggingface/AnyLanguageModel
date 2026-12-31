@@ -2216,7 +2216,7 @@ import Foundation
         for segment in segments {
             switch segment {
             case .image(let imageSegment):
-                switch imageSegment.source {
+                switch imageSegment.attachment.source {
                 case .url(let url):
                     images.append(.url(url))
                 case .data(let data, _):

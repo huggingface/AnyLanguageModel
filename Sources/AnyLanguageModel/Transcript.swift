@@ -148,8 +148,16 @@ public struct Transcript: Sendable, Equatable, Codable {
         /// The stable identity of the entity associated with this instance.
         public var id: String
 
+        /// The image, in the form that the package's models read.
+        let attachment: ImageAttachment
+
         /// The source of the image data.
-        public let source: Source
+        public var source: Source {
+            switch attachment.source {
+            case .data(let data, let mimeType): .data(data, mimeType: mimeType)
+            case .url(let url): .url(url)
+            }
+        }
 
         /// The origin of an image's content.
         ///
@@ -202,8 +210,12 @@ public struct Transcript: Sendable, Equatable, Codable {
         ///   - id: A unique identifier for this segment. Defaults to a generated UUID.
         ///   - source: The image source.
         public init(id: String = UUID().uuidString, source: Source) {
-            self.id = id
-            self.source = source
+            switch source {
+            case .data(let data, let mimeType):
+                self.init(id: id, attachment: ImageAttachment(imageData: data, mimeType: mimeType))
+            case .url(let url):
+                self.init(id: id, attachment: ImageAttachment(imageURL: url))
+            }
         }
 
         /// Creates an image segment from raw bytes.
@@ -213,8 +225,7 @@ public struct Transcript: Sendable, Equatable, Codable {
         ///   - data: The encoded image bytes.
         ///   - mimeType: The MIME type corresponding to the image data (for example, `image/png`).
         public init(id: String = UUID().uuidString, data: Data, mimeType: String) {
-            self.id = id
-            self.source = .data(data, mimeType: mimeType)
+            self.init(id: id, attachment: ImageAttachment(imageData: data, mimeType: mimeType))
         }
 
         /// Creates an image segment from a URL.
@@ -223,8 +234,28 @@ public struct Transcript: Sendable, Equatable, Codable {
         ///   - id: A unique identifier for this segment. Defaults to a generated UUID.
         ///   - url: A URL that references an image.
         public init(id: String = UUID().uuidString, url: URL) {
+            self.init(id: id, attachment: ImageAttachment(imageURL: url))
+        }
+
+        init(id: String, attachment: ImageAttachment) {
             self.id = id
-            self.source = .url(url)
+            self.attachment = attachment
+        }
+
+        private enum CodingKeys: String, CodingKey { case id, source }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                id: try container.decode(String.self, forKey: .id),
+                source: try container.decode(Source.self, forKey: .source)
+            )
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(id, forKey: .id)
+            try container.encode(source, forKey: .source)
         }
     }
 
