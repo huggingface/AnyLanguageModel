@@ -964,7 +964,9 @@ private enum ChatReply: Decodable, Sendable {
     func response() throws -> ChatResponse {
         switch self {
         case .response(let response): response
-        case .error(let message): throw OllamaError(message: message)
+        case .error(let message):
+            let error = OllamaError(message: message)
+            throw error.asContextSizeError ?? error
         }
     }
 }

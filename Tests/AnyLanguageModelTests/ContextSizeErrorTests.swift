@@ -208,6 +208,27 @@ struct ContextSizeErrorTests {
         #expect(!description.contains("{"))
     }
 
+    @Test(arguments: [
+        #"request (4166 tokens) exceeds the available context size (4096 tokens), try increasing it"#,
+        // Ollama 0.30 to 0.40.3
+        #"{\"error\":{\"code\":400,\"message\":\"any text\",\"type\":\"exceed_context_size_error\"}}"#,
+    ])
+    func throwsForAnErrorLineInOllamasStream(error: String) async throws {
+        let transport = FakeTransport(replies: [
+            .init(chunks: [
+                #"""
+                {"model":"test","created_at":"2026-01-01T00:00:00Z","message":{"role":"assistant","content":"Hel"},"done":false}
+                """# + "\n",
+                #"{"error":"\#(error)"}"# + "\n",
+            ])
+        ])
+        let session = LanguageModelSession(model: Provider.ollama.model(transport))
+
+        let description = try await Self.contextSizeError(from: session, streaming: true)
+        #expect(description.contains(" Ollama: "))
+        #expect(!description.contains("{"))
+    }
+
     @Test(arguments: [Provider.responses, .openResponses], [false, true])
     func throwsForAFailedResponse(provider: Provider, streaming: Bool) async throws {
         let errors = [

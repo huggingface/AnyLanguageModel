@@ -63,6 +63,16 @@ extension ResponseStreamFailure {
     }
 }
 
+extension OllamaError {
+    /// A context-size error with Ollama's code and message,
+    /// or `nil` if Ollama doesn't say that the request is too long for the model.
+    var asContextSizeError: (any Error)? {
+        let error = providerError(in: message)
+        guard error.saysRequestIsTooLong else { return nil }
+        return contextSizeError(details: error.description(after: "Ollama") ?? description)
+    }
+}
+
 /// What a provider reports about a request that failed.
 private struct ProviderError {
     /// The error's codes, in each field that a provider uses for one.
