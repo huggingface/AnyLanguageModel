@@ -52,6 +52,29 @@ struct TranscriptAttachmentTests {
         #expect(Transcript.Segment.structure(.init(source: "s", content: GeneratedContent("Hi"))).attachment == nil)
     }
 
+    @Test(arguments: [false, true])
+    func aSessionKeepsTheIDOfAnAttachment(streaming: Bool) async throws {
+        let segments = Self.saved.enumerated().map { index, saved in
+            Transcript.Segment.attachment(.init(id: "photo-\(index)", content: .image(saved.image)))
+        }
+        let history = Transcript(entries: [
+            .prompt(.init(segments: segments)),
+            .response(.init(assetIDs: [], segments: [.text(.init(content: "Done"))])),
+        ])
+        let session = LanguageModelSession(model: MockLanguageModel(), transcript: history)
+        if streaming {
+            _ = try await session.streamResponse(to: "Again").collect()
+        } else {
+            _ = try await session.respond(to: "Again")
+        }
+        guard case .prompt(let prompt)? = session.transcript.first else {
+            Issue.record("Missing prompt")
+            return
+        }
+        #expect(prompt.segments == segments)
+        #expect(prompt.segments.map(\.id) == ["photo-0", "photo-1", "photo-2"])
+    }
+
     @Test func savedImagesKeepTheirJSON() throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
