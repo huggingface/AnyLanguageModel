@@ -93,6 +93,10 @@ public struct Transcript: Sendable, Equatable, Codable {
         ///
         /// Create one with ``attachment(_:)``, and read it with ``attachment``.
         ///
+        /// Swift warns where code creates this case, but not where a pattern matches it.
+        /// Before you move to AnyLanguageModel 2.0, search your code for `.image` patterns,
+        /// and read ``attachment`` in the `default` branch instead.
+        ///
         /// - Note: This API is exclusive to AnyLanguageModel.
         ///   AnyLanguageModel 2.0 replaces it with the `attachment` case of Foundation Models 27.
         @available(*, deprecated, message: "Use attachment(_:) to create the segment.")
@@ -156,7 +160,15 @@ public struct Transcript: Sendable, Equatable, Codable {
         let attachment: ImageAttachment
 
         /// The source of the image data.
-        @available(*, deprecated, message: "Read the url, data, and mimeType of the segment's ImageAttachment.")
+        ///
+        /// Read the `attachment` property of the ``Transcript/Segment`` instead,
+        /// in the `default` branch of a `switch`.
+        @available(
+            *,
+            deprecated,
+            message:
+                "Read the attachment property of the Transcript.Segment instead, in the default branch of a switch."
+        )
         public var source: Source {
             switch attachment.source {
             case .data(let data, let mimeType): .data(data, mimeType: mimeType)

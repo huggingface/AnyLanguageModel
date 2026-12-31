@@ -519,12 +519,22 @@ In 2.0, `Transcript.Segment.attachment` is an enumeration case, as in Foundation
 The code above compiles with both versions.
 In 1.x, `case .attachment` can't match a segment.
 Inside an extension of `Transcript`, the name `Attachment` means `Transcript.Attachment`,
-so write `AnyLanguageModel.Attachment` there for an attachment in a prompt.
+so write `AnyLanguageModel.Attachment` there for an attachment in a prompt,
+and add your module's name to a type of your own
+that is named `Attachment`, `ImageAttachment`, or `AttachmentSegment`.
 Transcripts that you saved with images keep their JSON format in 1.x.
 
+Swift warns where your code creates `Transcript.Segment.image`, but not where a pattern matches it,
+such as `case .image(let image)` or `if case .image = segment`.
+Code that only matches images can build without a warning in 1.x and fail to compile with 2.0,
+so search for `.image` patterns, and read `segment.attachment` in the `default` branch instead.
+
 In 2.0, a `switch` over `Transcript.Entry`, `Transcript.Segment`,
-or `GenerationSchema.SchemaError` needs a `default` or `@unknown default` branch.
-Swift already warns about one that has neither.
+or `GenerationSchema.SchemaError` needs a branch for unknown cases.
+Swift already warns about one that has none.
+For `Transcript.Segment`, use `default`:
+with `@unknown default`, Swift asks you to add the `image` case, which 2.0 removes.
+For the other two types, use `default` or `@unknown default`.
 
 ### Tool Calling
 
@@ -1409,6 +1419,9 @@ say which API they follow.
 - `Attachment`, `Transcript.AttachmentSegment`, `Transcript.Attachment`, and `Transcript.ImageAttachment`:
   [image inputs](#image-inputs) and [images in the transcript](#images-in-the-transcript),
   which follow the Foundation Models 27 API.
+  `Transcript.AttachmentSegment` has no `label`.
+  `Transcript.ImageAttachment` has no `cgImage`, `ciImage`, `orientation`, or `pixelBuffer`,
+  no initializers for platform images, and no `init(imageURL:orientation:)`.
   The `imageData:mimeType:` initializers,
   the `data` and `mimeType` of a `Transcript.ImageAttachment`,
   and the `attachment` property of a `Transcript.Segment` are only in AnyLanguageModel,
