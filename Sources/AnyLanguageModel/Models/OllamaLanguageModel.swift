@@ -752,15 +752,32 @@ func extractTopLevelChatParameters(_ options: GenerationOptions) -> [String: JSO
 }
 
 private func convertToolToOllamaFormat(_ tool: any Tool) throws -> [String: JSONValue] {
-    let resolvedSchema = tool.parameters.withResolvedRoot() ?? tool.parameters
     return [
         "type": .string("function"),
         "function": .object([
             "name": .string(tool.name),
             "description": .string(tool.description),
-            "parameters": try resolvedSchema.jsonValue(constantsAsEnums: true),
+            "parameters": try convertToolParametersToOllamaFormat(tool.parameters),
         ]),
     ]
+}
+
+/// The schema of a tool's arguments, with each nested type in place of a reference to it.
+///
+/// Ollama before 0.40.17 drops a property's `$ref`, so the model doesn't learn what the property takes.
+/// Of a nested object, Ollama keeps the properties from 0.13.5 on.
+///
+/// A schema that can't be inlined, such as that of a type that contains itself,
+/// keeps its references and their definitions, and only a reference at the root is replaced.
+/// So does a schema whose root is a union:
+/// Ollama before 0.40.17 drops the union, so only the definitions tell the model about the arguments.
+private func convertToolParametersToOllamaFormat(_ parameters: GenerationSchema) throws -> JSONValue {
+    if let inlined = try? parameters.inlinedJSONValue(constantsAsEnums: true),
+        inlined.objectValue?["type"] == "object"
+    {
+        return inlined
+    }
+    return try (parameters.withResolvedRoot() ?? parameters).jsonValue(constantsAsEnums: true)
 }
 
 private func convertSchemaToOllamaFormat(_ schema: GenerationSchema) throws -> JSONSchema {
