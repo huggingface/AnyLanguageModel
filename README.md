@@ -327,9 +327,9 @@ instead of parsing raw strings.
 Ollama and the cloud providers (OpenAI, Open Responses, Anthropic, and Gemini)
 also support guided generation,
 including nested `@Generable` types and arrays of them.
-A type that contains itself, such as a tree,
-works with the system model and the local models;
-the other providers throw an error for it as a response type.
+A response type that contains itself, such as a tree,
+works with all on-device models and with Private Cloud Compute;
+Ollama and these cloud providers throw an error for it.
 For more details, see
 [Generating Swift data structures with guided generation](https://developer.apple.com/documentation/foundationmodels/generating-swift-data-structures-with-guided-generation).
 

@@ -14,6 +14,9 @@ private struct SchemaScope: Sendable {
     ///
     /// A task that a getter starts inherits the scope and can go on after the getter returns.
     /// It isn't a part of the getter, so it has no scope and makes complete schemas.
+    ///
+    /// A block that isn't in a task, and that runs on the same thread while the getter turns the run loop,
+    /// counts as a part of the getter. It can't encode a schema that contains a type whose schema is being made.
     static var current: SchemaScope? {
         guard let scope = inherited, scope.task == currentTask, scope.isActive else { return nil }
         return scope
