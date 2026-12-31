@@ -732,11 +732,12 @@ private func convertToolToOllamaFormat(_ tool: any Tool) throws -> [String: JSON
 /// So does a schema whose root is a union:
 /// Ollama before 0.40.17 drops the union, so only the definitions tell the model about the arguments.
 private func convertToolParametersToOllamaFormat(_ parameters: GenerationSchema) throws -> JSONValue {
-    let resolved = parameters.withResolvedRoot() ?? parameters
-    if case .object = resolved.root, let inlined = try? resolved.inlinedJSONValue(constantsAsEnums: true) {
+    if let inlined = try? parameters.inlinedJSONValue(constantsAsEnums: true),
+        inlined.objectValue?["type"] == "object"
+    {
         return inlined
     }
-    return try resolved.jsonValue(constantsAsEnums: true)
+    return try (parameters.withResolvedRoot() ?? parameters).jsonValue(constantsAsEnums: true)
 }
 
 private func convertSchemaToOllamaFormat(_ schema: GenerationSchema) throws -> JSONSchema {

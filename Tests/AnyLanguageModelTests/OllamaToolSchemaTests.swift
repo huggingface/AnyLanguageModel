@@ -177,6 +177,16 @@ struct OllamaToolSchemaTests {
     private static let stop =
         #"{"type":"object","description":"A stop","properties":{"city":{"type":"string"}},"required":["city"]}"#
 
+    /// The root's definition can itself be a reference.
+    @Test func aChainOfReferencesAtTheRootIsWrittenInPlace() async throws {
+        let json =
+            ##"{"$ref":"#/$defs/Arguments","$defs":{"Arguments":{"$ref":"#/$defs/Stop"},"Stop":\##(Self.stop)}}"##
+        let schema = try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8))
+        let parameters = try await parameters(schema, streaming: false)
+        #expect(parameters.objectValue?["properties"] == ["city": ["type": "string"]])
+        #expect(parameters.objectValue?["$defs"] == nil)
+    }
+
     /// A server of the Model Context Protocol describes its tools with JSON schemas.
     @Test func aDecodedSchemaWithItsOwnDefinitionsIsWrittenInPlace() async throws {
         let json = #"""
