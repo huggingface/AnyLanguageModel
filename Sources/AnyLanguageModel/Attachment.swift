@@ -17,6 +17,8 @@ public struct Attachment<Content> {
 public struct ImageAttachmentContent: Sendable, Equatable {
     enum Source: Sendable {
         case url(URL, orientation: UInt32?)
+        /// An image's bytes, which go to the transcript as they are.
+        case data(Data, mimeType: String)
         #if canImport(CoreGraphics) && canImport(ImageIO)
             case image(CGImage, orientation: CGImagePropertyOrientation?)
         #endif
@@ -24,10 +26,23 @@ public struct ImageAttachmentContent: Sendable, Equatable {
 
     let source: Source
 
+    init(source: Source) {
+        self.source = source
+    }
+
+    init(_ segment: Transcript.ImageSegment) {
+        switch segment.source {
+        case .url(let url): source = .url(url, orientation: nil)
+        case .data(let data, let mimeType): source = .data(data, mimeType: mimeType)
+        }
+    }
+
     public static func == (lhs: Self, rhs: Self) -> Bool {
         switch (lhs.source, rhs.source) {
         case (.url(let a, let ao), .url(let b, let bo)):
             return a == b && ao == bo
+        case (.data(let a, let aType), .data(let b, let bType)):
+            return a == b && aType == bType
         #if canImport(CoreGraphics) && canImport(ImageIO)
             case (.image(let a, let ao), .image(let b, let bo)):
                 return a === b && ao == bo
@@ -63,6 +78,8 @@ public struct ImageAttachmentContent: Sendable, Equatable {
                 }
             #endif
             return .init(id: id, url: url)
+        case .data(let data, let mimeType):
+            return .init(id: id, data: data, mimeType: mimeType)
         #if canImport(CoreGraphics) && canImport(ImageIO)
             case .image(let image, let orientation):
                 let bytes = NSMutableData()
@@ -114,6 +131,6 @@ extension Attachment where Content == ImageAttachmentContent {
 
 extension Attachment: PromptRepresentable where Content == ImageAttachmentContent {
     public var promptRepresentation: Prompt {
-        Prompt(components: [.image(id: UUID().uuidString, content: content)])
+        Prompt(components: [.image(id: nil, content: content)])
     }
 }

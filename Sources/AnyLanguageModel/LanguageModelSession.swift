@@ -342,6 +342,14 @@ public final class LanguageModelSession: @unchecked Sendable {
         return resolution.context
     }
 
+    /// The prompt entry that this session recorded for its profile request in progress, if any.
+    ///
+    /// The profile can change the entry in the history, which keeps its ID.
+    nonisolated var recordedProfilePrompt: Transcript.Prompt? {
+        guard let prepared = ProfileRequestBinding.prepared, prepared.session === self else { return nil }
+        return prepared.prompt
+    }
+
     nonisolated func toolRoundLimit(for provider: String, options: GenerationOptions) -> ToolRoundLimit {
         guard let prepared = ProfileRequestBinding.prepared,
             prepared.session === self
@@ -2506,77 +2514,12 @@ extension LanguageModelSession {
         includeSchemaInPrompt: Bool = true,
         options: GenerationOptions = GenerationOptions()
     ) async throws -> Response<Content> where Content: Generable {
-        let profileTracker = dynamicProfile == nil ? nil : PreparedProfileRequestTracker()
-        return try await wrapRespond(profileTracker: profileTracker) { promptID in
-            // Build segments from text and images
-            var segments: [Transcript.Segment] = []
-            if !prompt.isEmpty {
-                segments.append(.text(.init(content: prompt)))
-            }
-            segments.append(contentsOf: images.map { .image($0) })
-
-            // Add prompt to transcript
-            let requestPrompt = Transcript.Prompt(
-                id: promptID,
-                segments: segments,
-                options: options,
-                responseFormat: type == String.self ? nil : .init(type: type)
-            )
-            let promptEntry = Transcript.Entry.prompt(requestPrompt)
-            let initialContext = try appendPrompt(promptEntry, options: options)
-
-            // Extract text content for the Prompt parameter
-            let textPrompt = Prompt(prompt)
-
-            let profiled = try await profiledResponse(
-                prompt: requestPrompt,
-                initialContext: initialContext,
-                includeSchemaInPrompt: includeSchemaInPrompt,
-                options: options,
-                tracker: profileTracker
-            ) {
-                model,
-                resolvedOptions,
-                contextOptions in
-                try await model.respond(
-                    within: self,
-                    to: textPrompt,
-                    generating: type,
-                    includeSchemaInPrompt: contextOptions.includeSchemaInPrompt
-                        ?? includeSchemaInPrompt,
-                    options: resolvedOptions
-                )
-            }
-            let response = Self.representingNilExplicitly(
-                in: profiled.response,
-                responseFormat: type == String.self ? nil : .init(type: type)
-            )
-
-            // Add response entry to transcript
-            let textContent: String
-            if case .string(let str) = response.rawContent.kind {
-                textContent = str
-            } else {
-                textContent = response.rawContent.jsonString
-            }
-
-            let responseEntry = Transcript.Entry.response(
-                Transcript.Response(
-                    assetIDs: [],
-                    segments: [.text(.init(content: textContent))],
-                    providerMetadata: response.providerMetadata
-                )
-            )
-
-            try await commitResponse(
-                response,
-                entry: responseEntry,
-                promptID: promptID,
-                prepared: profiled.prepared
-            )
-
-            return response
-        }
+        try await respond(
+            to: Prompt(prompt, images: images),
+            generating: type,
+            includeSchemaInPrompt: includeSchemaInPrompt,
+            options: options
+        )
     }
 
     /// Streams a text response to a prompt and an image.
@@ -2648,73 +2591,11 @@ extension LanguageModelSession {
         includeSchemaInPrompt: Bool = true,
         options: GenerationOptions = GenerationOptions()
     ) -> sending ResponseStream<Content> where Content: Generable {
-        // Build segments from text and images
-        var segments: [Transcript.Segment] = []
-        if !prompt.isEmpty {
-            segments.append(.text(.init(content: prompt)))
-        }
-        segments.append(contentsOf: images.map { .image($0) })
-
-        // Create prompt entry that will be added when stream starts
-        let requestPrompt = Transcript.Prompt(
-            segments: segments,
-            options: options,
-            responseFormat: type == String.self ? nil : .init(type: type)
-        )
-        let promptEntry = Transcript.Entry.prompt(requestPrompt)
-        let initialContext: RequestContext?
-        do {
-            initialContext = try appendPrompt(promptEntry, options: options)
-        } catch {
-            return ResponseStream(stream: AsyncThrowingStream { $0.finish(throwing: error) })
-        }
-
-        // Extract text content for the Prompt parameter
-        let textPrompt = Prompt(prompt)
-
-        let counted = CountedRequestsUsage { [self] in recordUsage($0) }
-        let upstream: ResponseStream<Content>
-        let profileTracker: PreparedProfileRequestTracker?
-        if dynamicProfile != nil {
-            let tracker = PreparedProfileRequestTracker()
-            profileTracker = tracker
-            upstream = profileDispatchedStream(
-                requestPrompt: requestPrompt,
-                initialContext: initialContext,
-                includeSchemaInPrompt: includeSchemaInPrompt,
-                options: options,
-                tracker: tracker,
-                counted: counted
-            ) {
-                model,
-                resolvedOptions,
-                contextOptions in
-                model.streamResponse(
-                    within: self,
-                    to: textPrompt,
-                    generating: type,
-                    includeSchemaInPrompt: contextOptions.includeSchemaInPrompt
-                        ?? includeSchemaInPrompt,
-                    options: resolvedOptions
-                )
-            }
-        } else {
-            profileTracker = nil
-            upstream = RequestUsageChannel.streaming(counted) {
-                model.streamResponse(
-                    within: self,
-                    to: textPrompt,
-                    generating: type,
-                    includeSchemaInPrompt: includeSchemaInPrompt,
-                    options: options
-                )
-            }
-        }
-        return wrapStream(
-            upstream,
-            promptEntry: promptEntry,
-            profileTracker: profileTracker,
-            counted: counted
+        streamResponse(
+            to: Prompt(prompt, images: images),
+            generating: type,
+            includeSchemaInPrompt: includeSchemaInPrompt,
+            options: options
         )
     }
 }

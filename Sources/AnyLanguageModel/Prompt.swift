@@ -28,7 +28,8 @@ import Foundation
 public struct Prompt: Sendable {
     enum Component: Sendable {
         case text(Transcript.TextSegment)
-        case image(id: String, content: ImageAttachmentContent)
+        /// An image, with the ID of the caller's segment if it came from one.
+        case image(id: String?, content: ImageAttachmentContent)
     }
 
     let components: [Component]
@@ -53,30 +54,57 @@ public struct Prompt: Sendable {
         self.components = components
     }
 
+    /// Creates a prompt of text, if it isn't empty, and the images after it, which keep their IDs.
+    init(_ text: String, images: [Transcript.ImageSegment]) {
+        components =
+            (text.isEmpty ? [] : [.text(.init(content: text))])
+            + images.map { .image(id: $0.id, content: ImageAttachmentContent($0)) }
+    }
+
     func makeTranscriptSegments(occurrenceID: String = UUID().uuidString) throws -> [Transcript.Segment] {
         try components.enumerated().map { index, component in
             let id = Self.transcriptSegmentID(occurrenceID: occurrenceID, index: index)
             switch component {
             case .text(let text):
                 return .text(.init(id: id, content: text.content))
-            case .image(_, let content):
-                return .image(try content.makeSegment(id: id))
+            case .image(let callerID, let content):
+                return .image(try content.makeSegment(id: callerID ?? id))
             }
         }
     }
 
+    /// Whether `segments` are those of this prompt in the transcript entry with the ID `occurrenceID`.
+    ///
+    /// A text segment's ID tells which entry it's from.
+    /// Beside such a segment, any image can stand for this prompt's image,
+    /// because a model or a profile can replace an image, such as with a smaller one.
+    ///
+    /// In a prompt without text, the content of images with IDs from the app must match too,
+    /// and a search through several entries must start with the last one,
+    /// because the app can give an image to several prompts, or one ID to several images.
     func matchesTranscriptOccurrence(
         _ segments: [Transcript.Segment],
         occurrenceID: String
     ) -> Bool {
         guard components.count == segments.count else { return false }
-        return segments.indices.allSatisfy { index in
-            segments[index].id
-                == Self.transcriptSegmentID(
-                    occurrenceID: occurrenceID,
-                    index: index
-                )
+        var hasText = false
+        var hasOwnImages = true
+        for (index, (component, segment)) in zip(components, segments).enumerated() {
+            let hasOccurrenceID =
+                segment.id == Self.transcriptSegmentID(occurrenceID: occurrenceID, index: index)
+            switch (component, segment) {
+            case (.text, _):
+                guard hasOccurrenceID else { return false }
+                hasText = true
+            case (.image(let callerID?, let content), .image(let image)):
+                if hasOwnImages { hasOwnImages = (try? content.makeSegment(id: callerID)) == image }
+            case (.image(nil, _), .image):
+                if !hasOccurrenceID { hasOwnImages = false }
+            case (.image, _):
+                return false
+            }
         }
+        return hasText || hasOwnImages
     }
 
     private static func transcriptSegmentID(occurrenceID: String, index: Int) -> String {
