@@ -325,6 +325,63 @@ struct PromptAttachmentTests {
             #expect(second.content == "prompts:2 images:1 right:1")
         }
 
+        /// How a session gives its model the request's instructions.
+        enum SessionKind: CaseIterable, Sendable {
+            case plain, dynamicInstructions, profile
+        }
+
+        /// The `image:` and `images:` methods, each streaming or not.
+        @available(macOS 27, iOS 27, visionOS 27, *)
+        @Test(arguments: SessionKind.allCases, [false, true])
+        func imageMethodsSendThePromptOnce(kind: SessionKind, streaming: Bool) async throws {
+            let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".png")
+            try testImageData.write(to: url)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let data = AnyLanguageModel.Transcript.ImageSegment(data: testImageData, mimeType: "image/png")
+            let file = AnyLanguageModel.Transcript.ImageSegment(url: url)
+
+            let bridge = BridgeModel()
+            let model = AnyLanguageModel.FoundationLanguageModel(bridge)
+            let session =
+                switch kind {
+                case .plain: AnyLanguageModel.LanguageModelSession(model: model)
+                case .dynamicInstructions:
+                    AnyLanguageModel.LanguageModelSession(model: model, dynamicInstructions: BriefInstructions())
+                case .profile: AnyLanguageModel.LanguageModelSession(profile: BriefProfile(model: model))
+                }
+
+            let replies =
+                if streaming {
+                    [
+                        try await session.streamResponse(to: "One", image: data).collect().content,
+                        try await session.streamResponse(to: "Two", images: [data, file]).collect().content,
+                        try await session.streamResponse(to: "", image: file, generating: String.self)
+                            .collect().content,
+                        try await session.streamResponse(to: "Four", images: [], generating: String.self)
+                            .collect().content,
+                    ]
+                } else {
+                    [
+                        try await session.respond(to: "One", image: data).content,
+                        try await session.respond(to: "Two", images: [data, file]).content,
+                        try await session.respond(to: "", image: file, generating: String.self).content,
+                        try await session.respond(to: "Four", images: [], generating: String.self).content,
+                    ]
+                }
+
+            #expect(
+                replies == [
+                    "prompts:1 images:1 right:0", "prompts:2 images:3 right:0", "prompts:3 images:4 right:0",
+                    "prompts:4 images:4 right:0",
+                ]
+            )
+            #expect(
+                bridge.promptTexts.withLock { $0 } == [
+                    ["One"], ["One", "Two"], ["One", "Two", ""], ["One", "Two", "", "Four"],
+                ]
+            )
+        }
+
         @available(macOS 27, iOS 27, visionOS 27, *)
         @Test func nativeToolWrapperRetainsOrdinaryImageOutput() async throws {
             let output = try AnyLanguageModel.Prompt {
@@ -358,6 +415,8 @@ struct PromptAttachmentTests {
         private struct BridgeModel: FoundationModels.LanguageModel {
             typealias Executor = BridgeExecutor
             var callsTools = false
+            /// The text of each prompt in each request.
+            let promptTexts = Locked<[[String]]>([])
             var capabilities: FoundationModels.LanguageModelCapabilities {
                 .init([.vision, .toolCalling])
             }
@@ -400,6 +459,10 @@ struct PromptAttachmentTests {
                     guard case .prompt(let prompt) = entry else { return nil }
                     return prompt
                 }
+                let texts = prompts.map { prompt in
+                    prompt.segments.compactMap { if case .text(let text) = $0 { text.content } else { nil } }.joined()
+                }
+                model.promptTexts.withLock { $0.append(texts) }
                 let images = prompts.flatMap { prompt in
                     prompt.segments.compactMap {
                         segment -> FoundationModels.Transcript.ImageAttachment? in
@@ -421,6 +484,21 @@ struct PromptAttachmentTests {
             }
         }
     #endif
+}
+
+private struct BriefInstructions: AnyLanguageModel.DynamicInstructions {
+    var body: some AnyLanguageModel.DynamicInstructions {
+        AnyLanguageModel.Instructions("Be brief.")
+    }
+}
+
+private struct BriefProfile: AnyLanguageModel.LanguageModelSession.DynamicProfile {
+    let model: any AnyLanguageModel.LanguageModel
+
+    var body: some AnyLanguageModel.LanguageModelSession.DynamicProfile {
+        AnyLanguageModel.LanguageModelSession.Profile { AnyLanguageModel.Instructions("Be brief.") }
+            .model(model)
+    }
 }
 
 private struct ImageTool: AnyLanguageModel.Tool {

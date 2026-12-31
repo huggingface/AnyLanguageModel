@@ -53,6 +53,13 @@ public struct Prompt: Sendable {
         self.components = components
     }
 
+    /// Creates a prompt of text, if it isn't empty, and the images after it.
+    init(_ text: String, images: [Transcript.ImageSegment]) {
+        components =
+            (text.isEmpty ? [] : [.text(.init(content: text))])
+            + images.map { .image(id: $0.id, content: ImageAttachmentContent($0)) }
+    }
+
     func makeTranscriptSegments(occurrenceID: String = UUID().uuidString) throws -> [Transcript.Segment] {
         try components.enumerated().map { index, component in
             let id = Self.transcriptSegmentID(occurrenceID: occurrenceID, index: index)

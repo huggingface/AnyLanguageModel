@@ -427,6 +427,8 @@ to Foundation Models only in apps built with Swift 6.4 or later
 that run on macOS, iOS, visionOS, or watchOS 27 or later.
 On earlier runtimes, and on tvOS,
 they throw an error when a prompt has an attachment.
+Images given to `respond` or `streamResponse` with `image:` or `images:`
+follow the same conditions.
 An image in a Tool output follows the same conditions:
 it goes to Foundation Models as an attachment,
 and otherwise the tool call throws the same error.

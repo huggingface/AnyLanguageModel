@@ -739,6 +739,12 @@
                                         )
                                     )
                                 )
+                            case .data(let data, let mimeType):
+                                return FoundationModels.Prompt(
+                                    try FoundationModels.Attachment<FoundationModels.ImageAttachmentContent>(
+                                        Transcript.ImageSegment(data: data, mimeType: mimeType)
+                                    )
+                                )
                             case .image(let value, let orientation):
                                 return FoundationModels.Prompt(
                                     FoundationModels.Attachment(value, orientation: orientation)
@@ -1706,7 +1712,7 @@
 
         @available(macOS 27.0, iOS 27.0, visionOS 27.0, watchOS 27.0, *)
         extension FoundationModels.Attachment where Content == FoundationModels.ImageAttachmentContent {
-            /// The image as an attachment, for a tool's output.
+            /// The image as an attachment, for a prompt or a tool's output.
             ///
             /// - Throws: ``PromptBridgeError/nonFileImageURL`` for an image on the web,
             ///   and ``PromptBridgeError/unreadableImage`` for data that isn't an image.
