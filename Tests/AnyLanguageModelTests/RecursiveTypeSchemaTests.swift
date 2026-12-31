@@ -624,12 +624,40 @@ struct RecursiveTypeSchemaTests {
         try expectComplete(taken)
 
         // A JSON Pointer reads `/` as another level, and `~` and `%` start an escape.
-        let names = ["Tree/Node": "Root", "A~1": "Root", "50%": "Root", "": "Root", "A.b-c_1": "A.b-c_1"]
+        let names = [
+            "Tree/Node": "Tree_Node", "A tree": "A_tree", "A~1": "A_1", "50%": "50_", "": "Root", "A.b-c_1": "A.b-c_1",
+        ]
         for (title, name) in names {
             let schema = try decoded(#"{"type":"object","title":"\#(title)",\#(properties)}"#)
             #expect(schema.root == .ref(name))
             try expectComplete(schema)
         }
+    }
+
+    /// Has a schema that was written as JSON, with references to the root.
+    fileprivate struct Titled<Key>: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            let titles = ["Int": #""title":"A tree","#, "Int8": #""title":"A thread","#]
+            let title = titles["\(Key.self)"] ?? ""
+            let next = ##""next":{"$ref":"#"},"\##(Key.self)":{"type":"string"}"##
+            let json = #"{\#(title)"type":"object","properties":{\#(next)},"required":[]}"#
+            return try! JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8))
+        }
+    }
+
+    /// Two of them have other titles, and two have none.
+    @Test func typesWithDecodedSchemasStayApart() throws {
+        let types: [any Generable.Type] = [
+            Titled<Int>.self, Titled<Int8>.self, Titled<Int16>.self, Titled<Int32>.self,
+        ]
+        let names = types.map { String(reflecting: $0) }
+        for order in [types, types.reversed()] {
+            let schema = GenerationSchema(type: Recursive.Tree.self, anyOf: order)
+            try expectComplete(schema)
+            #expect(Set(schema.defs.keys) == Set(names))
+        }
+        #expect(Titled<Int>.generationSchema.root == .ref("A_tree"))
+        #expect(Titled<Int16>.generationSchema.root == .ref("Root"))
     }
 
     /// Both `#` and `#/$defs/#` then name the definition.

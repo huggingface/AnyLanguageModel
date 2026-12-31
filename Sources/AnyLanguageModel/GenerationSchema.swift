@@ -358,6 +358,8 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
     /// They stay with the schema when a type keeps it, so that the schema means the same wherever it's used.
     /// A schema that is decoded has none.
     var cyclicNames: Set<String> = []
+    /// The name that decoding gave to the root, if the JSON referred to it as `#`.
+    var decodedRootName: String?
 
     private var completed: GenerationSchema {
         guard !openReferences.isEmpty else { return self }

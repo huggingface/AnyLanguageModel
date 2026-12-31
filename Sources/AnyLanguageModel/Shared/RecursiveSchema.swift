@@ -90,6 +90,7 @@ extension GenerationSchema {
 
         var schema = scope.entering(type) {
             var schema = type.generationSchema
+            schema.nameDecodedRoot(String(reflecting: type))
             schema.replaceOpenReferences()
             return schema
         }
@@ -180,23 +181,32 @@ extension GenerationSchema {
     /// Foundation Models encodes a type that contains itself with such references.
     /// When there's a definition with the name `#`, they refer to that one.
     ///
-    /// - Parameter title: The title of the root. It becomes the name, unless a reader of the reference
-    ///   could take a character in it for something else, such as `/` for another level.
+    /// - Parameter title: The title of the root, which becomes the name.
+    ///   A reader of the reference could take some characters for something else,
+    ///   such as `/` for another level, so only letters, digits, `_`, `-`, and `.` stay.
     mutating func nameReferencesToRoot(title: String?) {
         let rootName = "#"
         guard storedDefs[rootName] == nil,
             ([storedRoot] + storedDefs.values).contains(where: { $0.references.contains(rootName) })
         else { return }
-        var baseName = "Root"
-        if let title, !title.isEmpty,
-            title.allSatisfy({ $0.isLetter || ("0" ... "9").contains($0) || "_-.".contains($0) })
-        {
-            baseName = title
-        }
+        let plainTitle = String(
+            (title ?? "").map { $0.isLetter || ("0" ... "9").contains($0) || "_-.".contains($0) ? $0 : "_" }
+        )
+        let baseName = plainTitle.isEmpty ? "Root" : plainTitle
         let name = sequence(first: baseName) { "\($0)_" }.first { storedDefs[$0] == nil }!
         storedDefs[name] = storedRoot
         storedRoot = .ref(name)
         rename([rootName: name])
+        decodedRootName = name
+    }
+
+    /// Names a root that JSON referred to as `#` after the type that has this schema.
+    ///
+    /// Other types can have schemas with the same title, or without one.
+    private mutating func nameDecodedRoot(_ typeName: String) {
+        guard let name = decodedRootName, storedRoot == .ref(name), storedDefs[typeName] == nil else { return }
+        rename([name: typeName])
+        decodedRootName = typeName
     }
 
     // MARK: Definitions
