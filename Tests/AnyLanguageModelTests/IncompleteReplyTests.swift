@@ -7,12 +7,12 @@ import Testing
 @Suite("Incomplete replies")
 struct IncompleteReplyTests {
     enum Provider: CaseIterable, Sendable {
-        case chatCompletions, responses, openResponses, anthropic, gemini
+        case chatCompletions, responses, openResponses, anthropic, gemini, ollama
 
         /// The provider's reason for a reply that reached the token limit.
         var limitReason: String {
             switch self {
-            case .chatCompletions: "length"
+            case .chatCompletions, .ollama: "length"
             case .responses, .openResponses: "max_output_tokens"
             case .anthropic: "max_tokens"
             case .gemini: "MAX_TOKENS"
@@ -36,6 +36,8 @@ struct IncompleteReplyTests {
                 AnthropicLanguageModel(apiKey: "test", model: "test", transport: transport)
             case .gemini:
                 GeminiLanguageModel(apiKey: "test", model: "test", transport: transport)
+            case .ollama:
+                OllamaLanguageModel(model: "test", transport: transport)
             }
         }
     }
@@ -66,6 +68,26 @@ struct IncompleteReplyTests {
 
     private static func sseReply(_ events: [[String: Any]]) throws -> FakeTransport.Reply {
         .init(chunks: try events.map { "data: \(try encode($0))\n\n" })
+    }
+
+    /// A reply of Ollama, as one JSON object or as a stream of lines.
+    /// Only the last line of a stream has the reason and the usage.
+    private static func ollamaReply(
+        _ message: [String: Any],
+        doneReason: String?,
+        streaming: Bool
+    ) throws -> FakeTransport.Reply {
+        func line(_ message: [String: Any], done: Bool) -> [String: Any] {
+            [
+                "model": "test", "created_at": "2026-12-31T00:00:00.000Z", "done": done,
+                "message": message.merging(["role": "assistant"]) { $1 },
+            ]
+        }
+        var end: [String: Any] = ["prompt_eval_count": 9, "eval_count": 5]
+        end["done_reason"] = doneReason
+        guard streaming else { return try jsonReply(line(message, done: true).merging(end) { $1 }) }
+        let lines = [line(message, done: false), line(["content": ""], done: true).merging(end) { $1 }]
+        return .init(chunks: try lines.map { try encode($0) + "\n" })
     }
 
     private static func answer(from session: LanguageModelSession, streaming: Bool) async throws -> String {
@@ -179,6 +201,13 @@ struct IncompleteReplyTests {
             candidate["finishReason"] = reason
             let payload = ["candidates": [candidate]]
             return try streaming ? sseReply([payload]) : jsonReply(payload)
+        case .ollama:
+            let call = ["function": ["name": "save", "arguments": [:] as [String: Any]]]
+            return try ollamaReply(
+                ["content": "", "tool_calls": [call]],
+                doneReason: reason ?? "stop",
+                streaming: streaming
+            )
         }
     }
 
@@ -225,11 +254,13 @@ struct IncompleteReplyTests {
                 "usageMetadata": ["promptTokenCount": 9, "candidatesTokenCount": 5],
             ]
             return try streaming ? sseReply([payload]) : jsonReply(payload)
+        case .ollama:
+            return try ollamaReply(["content": text], doneReason: reason ?? "stop", streaming: streaming)
         }
     }
 
     /// The arguments are cut before they start, inside a string, and between values.
-    /// Gemini sends whole calls, so it isn't one of these providers.
+    /// Gemini and Ollama send whole calls, so they aren't among these providers.
     @Test(
         arguments: [Provider.chatCompletions, .responses, .openResponses, .anthropic],
         ["", #"{"contents":"line one\nline tw"#, #"{"contents":"line one""#]
@@ -442,18 +473,67 @@ struct IncompleteReplyTests {
         #expect(try await Self.answer(from: session, streaming: streaming) == "Once upon")
     }
 
-    /// Gemini sends a function call whole, so the token limit doesn't cut it off.
-    @Test(arguments: [false, true])
-    func runsAWholeFunctionCallAtGeminisTokenLimit(streaming: Bool) async throws {
+    /// Gemini and Ollama send a tool call whole, so the token limit doesn't cut it off.
+    @Test(arguments: [Provider.gemini, .ollama], [false, true])
+    func runsAWholeToolCallAtTheTokenLimit(provider: Provider, streaming: Bool) async throws {
         let tool = SaveTool()
         let transport = FakeTransport(replies: [
-            try Self.toolCallReply(.gemini, arguments: "{}", cutOffFor: "MAX_TOKENS", streaming: streaming),
-            try Self.textReply(.gemini, "Done", streaming: streaming),
+            try Self.toolCallReply(provider, arguments: "{}", cutOffFor: provider.limitReason, streaming: streaming),
+            try Self.textReply(provider, "Done", streaming: streaming),
         ])
-        let session = LanguageModelSession(model: Provider.gemini.model(transport), tools: [tool])
+        let session = LanguageModelSession(model: provider.model(transport), tools: [tool])
 
         #expect(try await Self.answer(from: session, streaming: streaming) == "Done")
         #expect(tool.callCount.withLock { $0 } == 1)
+    }
+
+    // MARK: - Ollama
+
+    /// Thinking counts toward the token limit but isn't an answer.
+    /// A stream that throws without a snapshot still counts its usage.
+    @Test(arguments: [false, true])
+    func throwsForAnOllamaReplyThatOnlyThinksUntilTheLimit(streaming: Bool) async throws {
+        func session() throws -> LanguageModelSession {
+            let reply = try Self.ollamaReply(
+                ["content": "", "thinking": "Let me think"],
+                doneReason: "length",
+                streaming: streaming
+            )
+            return LanguageModelSession(model: Provider.ollama.model(FakeTransport(replies: [reply])))
+        }
+
+        let text = try session()
+        let description = try await Self.decodingFailure(from: text, streaming: streaming)
+        #expect(description.contains("(length)"))
+        #expect(description.contains("maximumResponseTokens"))
+
+        let structured = try session()
+        _ = try await Self.decodingFailure { _ = try await Self.note(from: structured, streaming: streaming) }
+
+        for session in [text, structured] {
+            #expect(session.usage.input.totalTokenCount == 9)
+            #expect(session.usage.output.totalTokenCount == 5)
+            #expect(session.transcript.count == 1)
+        }
+    }
+
+    /// With JSON mode, a model can write blank space after its answer until the limit.
+    @Test(arguments: [false, true])
+    func returnsOllamasCompleteJSONBeforeBlankSpaceUntilTheLimit(streaming: Bool) async throws {
+        let json = #"{"title":"Once"}"# + String(repeating: "\n ", count: 200)
+        let reply = try Self.textReply(.ollama, json, cutOffFor: "length", streaming: streaming)
+        let session = LanguageModelSession(model: Provider.ollama.model(FakeTransport(replies: [reply])))
+
+        #expect(try await Self.note(from: session, streaming: streaming) == Note(title: "Once"))
+    }
+
+    /// Ollama can end a reply without an answer or a limit, which stays an empty reply.
+    @Test(arguments: [nil, "stop"], [false, true])
+    func keepsAnEmptyOllamaReplyThatWasNotCutOff(reason: String?, streaming: Bool) async throws {
+        let reply = try Self.ollamaReply(["content": ""], doneReason: reason, streaming: streaming)
+        let session = LanguageModelSession(model: Provider.ollama.model(FakeTransport(replies: [reply])))
+
+        #expect(try await Self.answer(from: session, streaming: streaming) == "")
     }
 
     // MARK: - Responses API
@@ -649,6 +729,7 @@ struct IncompleteReplyTests {
         case .chatCompletions, .responses, .openResponses: reasons.append("content_filter")
         case .anthropic: reasons += ["refusal", "model_context_window_exceeded"]
         case .gemini: reasons.append("SAFETY")
+        case .ollama: break
         }
         let json = #"{"title":"Once up"#
         for reason in reasons {
@@ -779,13 +860,15 @@ struct IncompleteReplyTests {
     }
 
     /// A blocked reply isn't usable, and Anthropic says to discard one that doesn't match its schema.
-    @Test(arguments: Provider.allCases, [false, true])
+    /// Ollama has no reason for a blocked reply.
+    @Test(arguments: Provider.allCases.filter { $0 != .ollama }, [false, true])
     func throwsForCompleteJSONThatWasBlocked(provider: Provider, streaming: Bool) async throws {
-        let reasons =
+        let reasons: [String] =
             switch provider {
             case .chatCompletions, .responses, .openResponses: ["content_filter"]
             case .anthropic: ["refusal", "schema_enforcement_failed"]
             case .gemini: ["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"]
+            case .ollama: []
             }
         for reason in reasons {
             let reply = try Self.textReply(provider, #"{"title":"Once"}"#, cutOffFor: reason, streaming: streaming)
@@ -807,7 +890,8 @@ struct IncompleteReplyTests {
     }
 
     /// A connection can close before the event that ends the reply.
-    @Test(arguments: Provider.allCases)
+    /// Ollama's model throws an error of its own for that.
+    @Test(arguments: Provider.allCases.filter { $0 != .ollama })
     func judgesAStructuredStreamThatEndsEarlyByItsJSON(provider: Provider) async throws {
         func session(_ json: String) throws -> LanguageModelSession {
             let event: [String: Any] =
@@ -817,6 +901,7 @@ struct IncompleteReplyTests {
                 case .anthropic:
                     ["type": "content_block_start", "index": 0, "content_block": ["type": "text", "text": json]]
                 case .gemini: ["candidates": [["content": ["role": "model", "parts": [["text": json]]]]]]
+                case .ollama: [:]
                 }
             return LanguageModelSession(model: provider.model(FakeTransport(replies: [try Self.sseReply([event])])))
         }

@@ -292,6 +292,12 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             let roundText = chatResponse.message.content ?? ""
             let thinking = chatResponse.message.thinking ?? ""
             let reasoning = thinking.isEmpty ? nil : Transcript.Reasoning.ollama(thinking)
+            try requireAnswer(
+                generating: type,
+                text: roundText,
+                hasToolCalls: chatResponse.message.toolCalls?.isEmpty == false,
+                doneReason: chatResponse.doneReason
+            )
 
             if let toolCalls = chatResponse.message.toolCalls, !toolCalls.isEmpty {
                 try session.recordToolRound(toolRounds, completed: entries)
@@ -418,11 +424,11 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         let stream = AsyncThrowingStream<LanguageModelSession.ResponseStream<Content>.Snapshot, any Error> {
             continuation in
             let task = Task {
+                var state = StreamingResponseState<Content>()
                 do {
                     let format: JSONValue? =
                         type == String.self ? nil : try JSONValue(convertSchemaToOllamaFormat(schema))
                     var inFlightMessages: [OllamaMessage] = []
-                    var state = StreamingResponseState<Content>()
                     let toolRounds = session.toolRoundLimit(for: "Ollama", options: options)
                     while true {
                         try Task.checkCancellation()
@@ -482,6 +488,7 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         var toolCalls: [OllamaToolCall] = []
                         var thinking = ""
                         var done = false
+                        var doneReason: String?
                         for try await reply in chunks {
                             let chunk = try reply.response()
                             state.usage.merge(chunk.reportedUsage)
@@ -496,11 +503,18 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             }
                             if chunk.done {
                                 done = true
+                                doneReason = chunk.doneReason
                                 break
                             }
                         }
                         try Task.checkCancellation()
                         guard done else { throw OllamaError.incompleteResponse }
+                        try requireAnswer(
+                            generating: type,
+                            text: state.text,
+                            hasToolCalls: !toolCalls.isEmpty,
+                            doneReason: doneReason
+                        )
                         guard !toolCalls.isEmpty else {
                             // The final round's reasoning reaches the last snapshot.
                             if !thinking.isEmpty {
@@ -577,6 +591,7 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                     }
                     continuation.finish()
                 } catch {
+                    RequestUsageChannel.countBeforeThrowing(state.requests)
                     continuation.finish(throwing: error)
                 }
             }
@@ -584,6 +599,28 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         }
         return LanguageModelSession.ResponseStream(stream: stream)
     }
+}
+
+/// Throws an error if a round reached the token limit and the part that arrived isn't usable,
+/// or if its JSON lost its end.
+///
+/// Ollama sends each tool call whole, so the limit doesn't cut off the calls that arrived.
+/// A model's thinking isn't an answer, so a round that has only thinking at the limit isn't usable.
+private func requireAnswer<Content>(
+    generating type: Content.Type,
+    text: String,
+    hasToolCalls: Bool,
+    doneReason: String?
+) throws {
+    // Of Ollama's reasons, only this one says that a reply was cut off.
+    let limitReason = "length"
+    try requireUsableReply(
+        generating: type,
+        provider: "Ollama",
+        cutOffReason: doneReason == limitReason && !hasToolCalls ? limitReason : nil,
+        text: text,
+        hasToolCalls: hasToolCalls
+    )
 }
 
 // MARK: - Tool Invocation Handling
@@ -974,6 +1011,8 @@ private struct ChatResponse: Decodable, Sendable {
     let createdAt: Date
     let message: ChatMessageResponse
     let done: Bool
+    /// Why the reply ended: `stop`, or `length` at the token limit.
+    let doneReason: String?
     let promptEvalCount: Int?
     let evalCount: Int?
 
@@ -989,6 +1028,7 @@ private struct ChatResponse: Decodable, Sendable {
         case createdAt = "created_at"
         case message
         case done
+        case doneReason = "done_reason"
         case promptEvalCount = "prompt_eval_count"
         case evalCount = "eval_count"
     }
