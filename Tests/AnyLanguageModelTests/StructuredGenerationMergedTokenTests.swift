@@ -668,6 +668,162 @@ struct StructuredGenerationMergedTokenTests {
         #expect(run.decoded == run.output)
     }
 
+    // MARK: - Empty arrays
+
+    private static let brackets = [
+        "[]", " []", "[],", "[]}", "[]\n", "[\"", "[{", "[[", "[1", "[-", "[ ", "-", ":[", ":[\"", ":[],",
+        "null",
+    ]
+
+    /// Generates an object whose property `a` has the value `node`.
+    private func generateProperty(_ node: GenerationSchema.Node, samples: [String], budget: Int = 200) async throws
+        -> String
+    {
+        let run = try await generate(
+            object(["a": node]),
+            merged: Self.brackets,
+            samples: ["\"", "a"] + samples,
+            budget: budget
+        )
+        #expect(run.decoded == run.output)
+        return run.output
+    }
+
+    /// One sample shows that the array is empty, also when it has the structure after the array.
+    @Test(arguments: ["[]", " []", "[],", "[]}", "[]\n"])
+    func arrayIsEmptyAfterOneToken(empty: String) async throws {
+        for items in [string, integer, .boolean, array(of: string), object(["b": string])] {
+            #expect(try await generateProperty(array(of: items), samples: ["\"", ":", empty, "}"]) == "{\"a\":[]}")
+            let root = try await generate(array(of: items), merged: Self.brackets, samples: [empty])
+            #expect(root.output == "[]")
+            #expect(root.decoded == root.output)
+        }
+    }
+
+    /// The end of the name can have both brackets. It can also have the start of an item,
+    /// which many vocabularies join to the name.
+    @Test func endOfANameShowsWhetherTheArrayIsEmpty() async throws {
+        for items in [string, integer] {
+            #expect(try await generateProperty(array(of: items), samples: ["\"", ":[],", "}"]) == "{\"a\":[]}")
+        }
+        let filled = try await generateProperty(array(of: string), samples: ["\"", ":[\"", "a", "\"", "]", "}"])
+        #expect(filled == "{\"a\":[\"a\"]}")
+    }
+
+    /// Few vocabularies have a token for `":[]`, so after `":[`, the model can still choose `[]`.
+    @Test func bracketAfterANameLeavesTheArrayOpen() async throws {
+        let name = ["\"", ":["]
+        for items in [string, integer, array(of: integer), object(["b": string])] {
+            for node in [array(of: items), .anyOf([array(of: items), .null])] {
+                #expect(try await generateProperty(node, samples: name + ["[]", "}"]) == "{\"a\":[]}")
+            }
+        }
+        for (items, samples, output) in [
+            (string, ["[\"", "a", "\"", "]"], "[\"a\"]"),
+            (integer, ["[-", "1", "]"], "[-1]"),
+            (integer, ["[", "1", "1", "]"], "[1]"),
+            (integer, ["[", "]"], "[]"),
+            // The first row still has no question before its bracket.
+            (array(of: integer), ["[[", "1", "1", "]", "]"], "[[1]]"),
+            (array(of: integer), ["[", "[", "]", "]"], "[[]]"),
+        ] {
+            let property = try await generateProperty(array(of: items), samples: name + samples + ["}"])
+            #expect(property == "{\"a\":\(output)}")
+        }
+        // This array can't be empty, so the bracket shows that the number has no sign, and nothing asks for one.
+        let one = try await generateProperty(array(of: integer, minItems: 1), samples: name + ["1", "]", "}"])
+        #expect(one == "{\"a\":[1]}")
+    }
+
+    /// After a token that has the start of an item, nothing asks again whether the array is empty.
+    @Test func startOfAnItemShowsThatTheArrayIsNotEmpty() async throws {
+        let name = ["\"", ":"]
+        for (items, samples, output) in [
+            (string, ["[\"", "a", "\"", "]"], "[\"a\"]"),
+            (integer, ["[1", "2", "]"], "[2]"),
+            (integer, ["[-", "2", "]"], "[-2]"),
+            (object(["b": integer]), ["[{", "\"", "b", "\"", ":", "1", "}", "]"], "[{\"b\":1}]"),
+            (array(of: string), ["[[", "\"", "a", "\"", "]", "]"], "[[\"a\"]]"),
+            // These show nothing about such an item, so there is another sample.
+            (integer, ["[\"", "1", "2", "]"], "[2]"),
+            (integer, ["[\"", "]"], "[]"),
+            (string, ["[ ", "\"", "a", "\"", "]"], "[\"a\"]"),
+            (string, ["[", "]"], "[]"),
+        ] {
+            let property = try await generateProperty(array(of: items), samples: name + samples + ["}"])
+            #expect(property == "{\"a\":\(output)}")
+        }
+    }
+
+    /// The first row has no question of its own, because the bracket before it shows nothing about it.
+    @Test func rowsCanBeEmpty() async throws {
+        let run = try await generate(
+            array(of: array(of: integer)),
+            merged: Self.brackets,
+            samples: ["[", "[", "1", "2", "]", ",", "[]", ",", "[1", "1", "]", "]"]
+        )
+        #expect(run.output == "[[2],[],[1]]")
+        #expect(run.decoded == run.output)
+    }
+
+    @Test func boundsOverrideAnEmptyToken() async throws {
+        #expect(try await generateProperty(array(of: string, maxItems: 0), samples: ["\"", ":", "}"]) == "{\"a\":[]}")
+        let one = array(of: string, minItems: 1)
+        #expect(try await generateProperty(one, samples: ["\"", ":", "a", "\"", "]", "}"]) == "{\"a\":[\"a\"]}")
+        // The question about the sign also offers the empty array, which these bounds don't allow.
+        let number = array(of: integer, minItems: 1)
+        #expect(try await generateProperty(number, samples: ["\"", ":", "[]", "1", "]", "}"]) == "{\"a\":[1]}")
+    }
+
+    /// The tokens have no room for an item, whatever the model samples.
+    @Test(arguments: ["[]", "[\""])
+    func arrayWithoutRoomForAnItemIsEmpty(sample: String) async throws {
+        #expect(
+            try await generateProperty(array(of: string), samples: ["\"", ":", sample], budget: 12) == "{\"a\":[]}"
+        )
+    }
+
+    @Test func optionalArrayCanBeEmptyOrNull() async throws {
+        let optional = GenerationSchema.Node.anyOf([array(of: string), .null])
+        for (samples, output) in [
+            (["\"", ":", "null", "}"], "null"),
+            (["\"", ":", "[]", "[]", "}"], "[]"),
+            (["\"", ":[],", "}"], "[]"),
+            (["\"", ":[\"", "a", "\"", "]", "}"], "[\"a\"]"),
+        ] {
+            #expect(try await generateProperty(optional, samples: samples) == "{\"a\":\(output)}")
+        }
+    }
+
+    /// The end of the name offers a bracket but not `":"`, so the model chooses between an array and a string after it.
+    @Test func bracketAfterANameDoesNotChooseAnArrayOverAString() async throws {
+        let union = GenerationSchema.Node.anyOf([object(["a": array(of: string)]), object(["a": string])])
+        for (samples, output) in [
+            (["\"", "a", "\""], "\"a\""),
+            (["[", "[\"", "a", "\"", "]"], "[\"a\"]"),
+            (["[", "[]"], "[]"),
+        ] {
+            let run = try await generate(
+                union,
+                merged: Self.brackets,
+                samples: ["\"", "a", "\"", ":["] + samples + ["}"]
+            )
+            #expect(run.output == "{\"a\":\(output)}")
+        }
+    }
+
+    /// Without a token for both brackets, the only question is the one after the bracket.
+    @Test func vocabularyWithoutAnEmptyTokenAsksAfterTheBracket() async throws {
+        for (samples, output) in [(["]"], "[]"), (["\"", "a", "\"", "]"], "[\"a\"]")] {
+            let run = try await generate(
+                object(["a": array(of: string)]),
+                merged: ["[\"", ":[", ":[\""],
+                samples: ["\"", "a", "\"", ":"] + samples + ["}"]
+            )
+            #expect(run.output == "{\"a\":\(output)}")
+        }
+    }
+
     // MARK: - Roots
 
     private func generateRoot(_ root: GenerationSchema.Node, samples: [String]) async throws -> String {
