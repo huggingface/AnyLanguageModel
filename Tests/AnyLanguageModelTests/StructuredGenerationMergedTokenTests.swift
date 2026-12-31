@@ -926,6 +926,217 @@ struct StructuredGenerationMergedTokenTests {
         #expect(run.decoded == run.output)
     }
 
+    // MARK: - Ends of objects
+
+    /// A vocabulary that joins the end of an object to the structure after it.
+    private static let braces = ["},", "},{", "}]", "}]},", "}}", "}},", "}}]", "[]", "true", "false", "null"]
+
+    private static let key = ["\"", "a", "\"", ":"]
+
+    /// Generates a list of objects whose property `a` has the value `node`.
+    ///
+    /// - Parameter items: The samples for each item, from its value on.
+    private func generateItems(
+        _ node: GenerationSchema.Node,
+        minItems: Int? = nil,
+        maxItems: Int? = nil,
+        items: [[String]]
+    ) async throws -> String {
+        // Items are optional here, so there is a question about the first one.
+        let start = (minItems ?? 0) == 0 ? ["[", "{"] : []
+        let run = try await generate(
+            array(of: object(["a": node]), minItems: minItems, maxItems: maxItems),
+            merged: Self.braces,
+            samples: start + items.flatMap { Self.key + $0 }
+        )
+        #expect(run.decoded == run.output)
+        return run.output
+    }
+
+    /// After the brace alone, a model that knows `},` would rarely choose the comma.
+    @Test func endOfAnObjectWithoutOptionalPropertiesShowsTheChoiceAfterIt() async throws {
+        let choice = GenerationSchema.Node.string(.init(description: nil, pattern: nil, enumChoices: ["a"]))
+        for (node, samples, value) in [
+            (array(of: string), ["[]"], "[]"),
+            (array(of: string), ["[", "\"", "a", "\"", "]"], "[\"a\"]"),
+            (array(of: array(of: string)), ["[", "[", "]", "]"], "[[]]"),
+            (.anyOf([array(of: string), .null]), ["null"], "null"),
+            (array(of: string, minItems: 1, maxItems: 1), ["a", "\""], "[\"a\"]"),
+            (string, ["a", "\""], "\"a\""),
+            (choice, ["a"], "\"a\""),
+            (.boolean, ["true"], "true"),
+        ] as [(GenerationSchema.Node, [String], String)] {
+            for next in ["},", "},{"] {
+                let output = try await generateItems(node, items: [samples + [next], samples + ["}]"]])
+                #expect(output == "[{\"a\":\(value)},{\"a\":\(value)}]")
+            }
+            // The brace alone leaves the choice to another sample.
+            let output = try await generateItems(node, items: [samples + ["}", ","], samples + ["}", "]"]])
+            #expect(output == "[{\"a\":\(value)},{\"a\":\(value)}]")
+        }
+    }
+
+    /// A number ends on such a token, so nothing asks again.
+    @Test func endOfANumberShowsTheChoiceAfterTheObject() async throws {
+        let output = try await generateItems(integer, items: [["1", "},"], ["2", "}]"]])
+        #expect(output == "[{\"a\":1},{\"a\":2}]")
+    }
+
+    @Test func endOfAnObjectInAnObjectShowsTheChoiceAfterBoth() async throws {
+        let inner = Self.key + ["true"]
+        let output = try await generateItems(object(["a": .boolean]), items: [inner + ["}},"], inner + ["}}", "]"]])
+        #expect(output == "[{\"a\":{\"a\":true}},{\"a\":{\"a\":true}}]")
+
+        // The object around it has no other property, so `},` doesn't fit.
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generateItems(object(["a": .boolean]), items: [inner + ["},"]])
+        }
+    }
+
+    /// `}]},` ends the list in an item, and shows that another item follows.
+    @Test func endOfAnObjectShowsTheChoiceAfterTheListAroundIt() async throws {
+        let inner = ["[", "{"] + Self.key + ["true"]
+        let output = try await generateItems(
+            array(of: object(["a": .boolean])),
+            items: [inner + ["}]},"], ["[]", "}]"]]
+        )
+        #expect(output == "[{\"a\":[{\"a\":true}]},{\"a\":[]}]")
+    }
+
+    /// Small models often forget the bracket of the array when they want to end everything.
+    @Test(arguments: ["}}", "}},"])
+    func braceInPlaceOfABracketEndsTheArray(end: String) async throws {
+        #expect(try await generateItems(.boolean, items: [["true", end]]) == "[{\"a\":true}]")
+    }
+
+    @Test func boundsLimitTheEndOfAnObject() async throws {
+        // Nothing asks where only one thing can follow, so nothing takes the last sample, which wouldn't be allowed.
+        let two = try await generateItems(.boolean, minItems: 2, maxItems: 2, items: [["true"], ["true", "a"]])
+        #expect(two == "[{\"a\":true},{\"a\":true}]")
+
+        // After the last item that the bounds of the inner list allow, the comma isn't offered,
+        // but the model can show what comes after the list.
+        let inner = array(of: object(["a": .boolean]), minItems: 1, maxItems: 1)
+        let item = Self.key + ["true"]
+        let output = try await generateItems(inner, items: [item + ["}]},"], item + ["}]", "}]"]])
+        #expect(output == "[{\"a\":[{\"a\":true}]},{\"a\":[{\"a\":true}]}]")
+        await #expect(throws: ConstrainedGenerationError.self) {
+            try await generateItems(inner, items: [item + ["},"]])
+        }
+    }
+
+    /// The object around it still needs `b`, or can have it.
+    @Test func propertiesLimitTheEndOfAnObject() async throws {
+        let value = object(["a": .boolean])
+        let start = Self.key + Self.key + ["true"]
+        let end = [",", "\"", "b", "\"", ":"] + Self.key + ["true"]
+        let required = try await generate(
+            object(["a": value, "b": value]),
+            merged: Self.braces,
+            samples: start + end + ["}}"]
+        )
+        #expect(required.output == "{\"a\":{\"a\":true},\"b\":{\"a\":true}}")
+        for (samples, output) in [
+            (["},"] + end + ["}}"], "{\"a\":{\"a\":true},\"b\":{\"a\":true}}"),
+            (["}}"], "{\"a\":{\"a\":true}}"),
+            // A bracket in place of the brace ends it too.
+            (["}]"], "{\"a\":{\"a\":true}}"),
+        ] {
+            let optional = try await generate(
+                objectWithOptional(value),
+                merged: Self.braces,
+                samples: start + samples
+            )
+            #expect(optional.output == output)
+        }
+    }
+
+    /// The keys of the nested object choose the variant, after which the object around it ends or needs `b`.
+    @Test func variantOverridesTheEndOfANestedObject() async throws {
+        let union = GenerationSchema.Node.anyOf([
+            object(["a": object(["a": .boolean])]),
+            object(["a": object(["b": .boolean]), "b": .boolean]),
+        ])
+        let first = try await generate(
+            array(of: union, minItems: 1),
+            merged: Self.braces,
+            samples: Self.key + Self.key + ["true", "}}]"]
+        )
+        #expect(first.output == "[{\"a\":{\"a\":true}}]")
+
+        let b = ["\"", "b", "\"", ":", "true"]
+        let second = try await generate(
+            array(of: union, minItems: 1),
+            merged: Self.braces,
+            samples: Self.key + b + ["}}", ","] + b + ["}]"]
+        )
+        #expect(second.output == "[{\"a\":{\"b\":true},\"b\":true}]")
+    }
+
+    /// Nothing comes after the object, so nothing takes the last sample, which wouldn't be allowed.
+    @Test func objectThatIsTheResponseEndsWithoutASample() async throws {
+        let run = try await generate(object(["a": .boolean]), merged: Self.braces, samples: Self.key + ["true", "a"])
+        #expect(run.output == "{\"a\":true}")
+    }
+
+    /// Without a token that joins the brace to something, the only question is the one after it.
+    @Test func vocabularyWithoutMergedBracesAsksAfterTheBrace() async throws {
+        let item = Self.key + ["true"]
+        let run = try await generate(
+            array(of: object(["a": .boolean])),
+            merged: ["}\n", "true", "false"],
+            samples: ["{"] + item + [","] + item + ["]"]
+        )
+        #expect(run.output == "[{\"a\":true},{\"a\":true}]")
+        #expect(run.decoded == run.output)
+    }
+
+    /// The samples can ask for more than the bounds and the tokens allow.
+    @Test func treesAreValidWithinTheirBoundsAndBudget() async throws {
+        struct Node: Decodable {
+            var a: [Node]
+            var b: [Bool]?
+        }
+        func check(_ node: Node) {
+            #expect(node.a.count <= 3)
+            #expect(node.b.map { $0.count == 2 } ?? true)
+            node.a.forEach(check)
+        }
+        let tree = GenerationSchema.Node.object(
+            .init(
+                description: nil,
+                properties: [
+                    "a": array(of: .ref("Tree"), maxItems: 3),
+                    "b": array(of: .boolean, minItems: 2, maxItems: 2),
+                ],
+                required: ["a"]
+            )
+        )
+        var completed = 0
+        for seed in 1 ... 600 {
+            let budget = 12 + seed % 90
+            let backend = RandomBackend(
+                texts: Self.bare + Self.braces + ["]}", "]},"],
+                budget: budget,
+                seed: UInt64(seed)
+            )
+            var generator = try ConstrainedJSONGenerator(
+                backend: backend,
+                schema: GenerationSchema(root: .ref("Tree"), defs: ["Tree": tree])
+            )
+            do {
+                let output = try await generator.generate()
+                #expect(output == backend.decoded.withLock { $0 })
+                #expect(generator.generatedTokenCount <= budget)
+                check(try JSONDecoder().decode(Node.self, from: Data(output.utf8)))
+                completed += 1
+            } catch ConstrainedGenerationError.tokenBudgetExceeded {
+                // The budget can be too small for the values that the schema requires.
+            }
+        }
+        #expect(completed > 500)
+    }
+
     // MARK: - Random samples
 
     @Test func modelSeesTheTextThatIsReturned() async throws {
