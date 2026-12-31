@@ -167,8 +167,8 @@ struct ContextSizeErrorTests {
 
         let description = try await Self.contextSizeError(from: session, streaming: streaming)
         #expect(description.contains("Status 400"))
-        #expect(description.contains(provider.tooLong))
         #expect(description.contains(provider.message))
+        #expect(!description.contains("{"))
     }
 
     @Test(arguments: Provider.allCases, [false, true])
@@ -202,7 +202,10 @@ struct ContextSizeErrorTests {
         let session = LanguageModelSession(model: provider.model(transport))
 
         let description = try await Self.contextSizeError(from: session, streaming: true)
-        #expect(description.contains(event))
+        #expect(description.contains("Provider error (Status 200)"))
+        let isShort = provider == .responses || provider == .openResponses
+        #expect(description.contains(isShort ? "Too long" : provider.message))
+        #expect(!description.contains("{"))
     }
 
     @Test(arguments: [Provider.responses, .openResponses], [false, true])
@@ -349,7 +352,26 @@ struct ContextSizeErrorTests {
             return
         }
         #expect(context.debugDescription.contains("Status \(status)"))
-        #expect(context.debugDescription.contains(body))
+        #expect(!context.debugDescription.contains("{"))
+    }
+
+    @Test(arguments: [
+        // OpenRouter sends the developer's ID next to the error.
+        (
+            #"""
+            {"error":{"code":400,"message":"any text","metadata":{"error_type":"context_length_exceeded"}},"user_id":"user_1"}
+            """#,
+            "HTTP error (Status 400): context_length_exceeded: any text"
+        ),
+        // The body stays if it has no message.
+        (
+            #"{"error":{"code":"context_length_exceeded"}}"#,
+            #"HTTP error (Status 400): {"error":{"code":"context_length_exceeded"}}"#
+        ),
+    ])
+    func describesTheCodeAndTheMessage(body: String, details: String) async throws {
+        let error = try await Self.thrownError(status: 400, body: body)
+        #expect(error.localizedDescription == "The request doesn't fit in the model's context. \(details)")
     }
 
     // MARK: - Other errors

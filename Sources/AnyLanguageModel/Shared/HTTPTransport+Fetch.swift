@@ -13,7 +13,7 @@ import HTTPTypes
 ///
 /// A request that is too long for the model throws
 /// ``LanguageModelSession/GenerationError/exceededContextWindowSize(_:)`` instead,
-/// with the response's status and body in its description.
+/// with the response's status and the provider's code and message in its description.
 ///
 /// A request that fails on the way, such as one the network drops, throws the transport's own
 /// error: `URLError` from a URL session, or `HTTPClientError` from AsyncHTTPClient.

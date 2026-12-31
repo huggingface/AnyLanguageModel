@@ -35,7 +35,7 @@ func requireRoomForResponse(promptTokenCount: Int, contextSize: Int) throws {
 // MARK: - Providers
 
 extension HTTPTransportError {
-    /// A context-size error with this error's description, which has the status and the body,
+    /// A context-size error with the status and the provider's code and message,
     /// or `nil` if the provider doesn't say that the request is too long for the model.
     var asContextSizeError: LanguageModelSession.GenerationError? {
         guard let status = response?.status, let body,
@@ -44,7 +44,10 @@ extension HTTPTransportError {
             let json = try? JSONDecoder().decode(JSONValue.self, from: body),
             let error = providerError(in: json), error.saysRequestIsTooLong
         else { return nil }
-        return contextSizeError(details: description)
+        // The rest of the body stays out, because an app can show the description in an alert.
+        return contextSizeError(
+            details: error.description(after: "\(kind) (Status \(status.code))") ?? description
+        )
     }
 }
 
@@ -68,6 +71,13 @@ private struct ProviderError {
 
     var saysRequestIsTooLong: Bool {
         codes.contains(where: isContextSizeCode) || isContextSizeMessage(message)
+    }
+
+    /// The code and the message after a prefix, or `nil` if there's no message.
+    func description(after prefix: String) -> String? {
+        guard let message, !message.isEmpty else { return nil }
+        let code = codes.first(where: isContextSizeCode) ?? codes.first
+        return [prefix, code, message].compactMap { $0 }.joined(separator: ": ")
     }
 }
 

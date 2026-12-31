@@ -2859,7 +2859,8 @@ extension LanguageModelSession {
         /// The request doesn't fit in the model's context.
         ///
         /// Try again with a shorter history.
-        /// The context's `debugDescription` has the provider's reply, or the token counts of a local model.
+        /// The context's `debugDescription` has what the provider reported,
+        /// such as its code and message, or the token counts of a local model.
         case exceededContextWindowSize(Context)
         case assetsUnavailable(Context)
         case guardrailViolation(Context)
