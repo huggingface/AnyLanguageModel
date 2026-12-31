@@ -398,14 +398,7 @@
             promptTokenCount: Int,
             maxContextLength: Int
         ) throws -> GenerationConfig {
-            guard promptTokenCount < maxContextLength else {
-                throw LanguageModelSession.GenerationError.exceededContextWindowSize(
-                    .init(
-                        debugDescription:
-                            "The prompt has \(promptTokenCount) tokens, and the model's context holds \(maxContextLength)"
-                    )
-                )
-            }
+            try requireRoomForResponse(promptTokenCount: promptTokenCount, contextSize: maxContextLength)
             var config = config
             config.maxNewTokens = min(config.maxNewTokens, maxContextLength - promptTokenCount)
             config.maxLength = promptTokenCount + config.maxNewTokens

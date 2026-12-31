@@ -1683,8 +1683,8 @@ private func requireAnswer<Content>(
             hasToolCalls: hasToolUse
         )
     } catch is LanguageModelSession.GenerationError where stopReason == "model_context_window_exceeded" {
-        throw LanguageModelSession.GenerationError.exceededContextWindowSize(
-            .init(debugDescription: "No answer in response, which ended with stop reason model_context_window_exceeded")
+        throw contextSizeError(
+            details: "No answer in response, which ended with stop reason model_context_window_exceeded"
         )
     }
 }

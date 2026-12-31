@@ -23,13 +23,19 @@ struct ResponseStreamFailure: Decodable, Sendable, Equatable {
 /// A malformed part becomes `nil` so the failure is still reported.
 struct FailedResponse: Decodable, Sendable {
     let error: ResponseStreamFailure?
+    /// OpenRouter's own code for the error.
+    let errorType: String?
     let usage: ResponsesUsage?
 
-    private enum CodingKeys: String, CodingKey { case error, usage }
+    private enum CodingKeys: String, CodingKey {
+        case error, usage
+        case errorType = "error_type"
+    }
 
     init(from decoder: any Decoder) throws {
         let container = try? decoder.container(keyedBy: CodingKeys.self)
         self.error = try? container?.decodeIfPresent(ResponseStreamFailure.self, forKey: .error)
+        self.errorType = try? container?.decodeIfPresent(String.self, forKey: .errorType)
         self.usage = try? container?.decodeIfPresent(ResponsesUsage.self, forKey: .usage)
     }
 }

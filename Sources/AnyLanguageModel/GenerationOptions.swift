@@ -177,11 +177,12 @@ public struct GenerationOptions: Sendable, Equatable {
     ///
     /// If the model produce `maximumResponseTokens` before it naturally completes its response,
     /// the response will be terminated early. No error will be thrown for a text response.
-    /// The OpenAI, Open Responses, Anthropic, and Gemini models throw
+    /// The OpenAI, Open Responses, Anthropic, Gemini, and Ollama models throw
     /// ``LanguageModelSession/GenerationError/decodingFailure(_:)``
     /// if the part that arrived isn't usable:
     /// a structured response that isn't complete, a reply without text, or a tool call.
     /// Gemini sends each tool call whole, so its tool calls still run.
+    /// Ollama also cuts off a reply when the model's context, set by its `num_ctx` option, is full.
     /// The MLX, llama.cpp, and Core ML models shorten strings and arrays
     /// to fit a structured response in the limit,
     /// and throw an error if it still isn't complete.
@@ -193,7 +194,7 @@ public struct GenerationOptions: Sendable, Equatable {
     /// its context size supports. If the response exceeds that limit without terminating,
     /// an error will be thrown.
     /// The hosted models differ.
-    /// The OpenAI, Open Responses, and Gemini models leave the limit to the provider,
+    /// The OpenAI, Open Responses, Gemini, and Ollama models leave the limit to the provider,
     /// and return the text that arrived before it.
     /// The Anthropic model asks for at most 1024 tokens, and throws
     /// ``LanguageModelSession/GenerationError/decodingFailure(_:)`` if that cuts off the response.

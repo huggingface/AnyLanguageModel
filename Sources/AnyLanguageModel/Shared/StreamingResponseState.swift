@@ -2,6 +2,13 @@
 struct StreamingResponseState<Content: Generable> {
     /// The text of the current round, which providers replay as that round's assistant message.
     var text = ""
+    /// The part of the current round's text that's the structured answer,
+    /// or `nil` if all of the text is.
+    ///
+    /// Snapshots have this part, but `text` keeps the rest for replay.
+    var answer: String?
+    /// Whether the text of the current round gave a snapshot.
+    var hasRoundSnapshot = false
     var entries: [Transcript.Entry] = []
     /// The current round's usage.
     ///
@@ -43,10 +50,13 @@ struct StreamingResponseState<Content: Generable> {
         Content.self == String.self ? earlierText + text : text
     }
 
+    /// The text to decode as the response.
+    var answerText: String { answer ?? responseText }
+
     func snapshot(providerMetadata: [String: String]? = nil) -> LanguageModelSession.ResponseStream<Content>.Snapshot? {
         guard
             var snapshot = LanguageModelSession.ResponseStream<Content>.Snapshot(
-                text: responseText,
+                text: answerText,
                 requests: requests,
                 wrapperProperty: wrapperProperty
             )
@@ -54,6 +64,20 @@ struct StreamingResponseState<Content: Generable> {
         snapshot.transcriptEntries = ArraySlice(entries)
         snapshot.providerMetadata = providerMetadata
         return snapshot
+    }
+
+    /// Throws an error if the final round gave no snapshot because its text doesn't decode as the content type.
+    ///
+    /// Without the error,
+    /// the last snapshot of an earlier round's text would become the response.
+    func requireContent() throws {
+        guard Content.self != String.self, !hasRoundSnapshot, snapshot() == nil else { return }
+        _ = try Content(
+            ProviderResponseSchema.unwrapping(
+                (try? GeneratedContent(json: answerText)) ?? GeneratedContent(answerText),
+                fromProperty: wrapperProperty
+            )
+        )
     }
 
     /// A stopped tool call can have no response text, including for structured generation.
@@ -103,5 +127,7 @@ struct StreamingResponseState<Content: Generable> {
         countedUsage = .zero
         earlierText = responseText
         text = ""
+        answer = nil
+        hasRoundSnapshot = false
     }
 }

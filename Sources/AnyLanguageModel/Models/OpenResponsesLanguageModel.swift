@@ -604,13 +604,19 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             )
                         var toolCalls: [OpenResponsesToolCall] = []
                         var refusal = ResponsesStreamRefusal()
+                        var streamedText = ResponsesStreamText()
                         var cutOffReason: String?
                         responseEvents: for try await event in events {
                             switch event {
                             case .outputTextDelta(let delta):
-                                state.text += delta
+                                state.text += delta.text
+                                if type != String.self {
+                                    streamedText.append(delta)
+                                    state.answer = streamedText.answerSoFar
+                                }
                                 let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                 if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                    state.hasRoundSnapshot = true
                                     continuation.yield(snapshot)
                                 }
                             case .refusalDelta(let delta):
@@ -652,17 +658,25 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 {
                                     state.text = completedText
                                 }
+                                if type != String.self {
+                                    state.answer = streamedText.answer(
+                                        outputText: response?.outputText,
+                                        output: response?.output
+                                    )
+                                }
                                 let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                 if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                    state.hasRoundSnapshot = true
                                     continuation.yield(snapshot)
                                 }
                                 break responseEvents
                             case .failed(let response):
                                 state.usage.merge(response?.usage?.reportedUsage)
-                                throw OpenResponsesLanguageModelError.streamFailed(
-                                    code: response?.error?.code,
-                                    message: response?.error?.message
-                                )
+                                throw response?.error?.asContextSizeError(errorType: response?.errorType)
+                                    ?? OpenResponsesLanguageModelError.streamFailed(
+                                        code: response?.error?.code,
+                                        message: response?.error?.message
+                                    )
                             case .ignored:
                                 break
                             }
@@ -674,10 +688,13 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             generating: type,
                             provider: "Open Responses",
                             cutOffReason: cutOffReason,
-                            text: state.text,
+                            text: state.answer ?? state.text,
                             hasToolCalls: !toolCalls.isEmpty
                         )
-                        guard !toolCalls.isEmpty else { break }
+                        guard !toolCalls.isEmpty else {
+                            try state.requireContent()
+                            break
+                        }
                         try Task.checkCancellation()
                         try session.recordToolRound(toolRounds, completed: state.entries)
                         let (callsEntry, resolution) = try await resolveToolCalls(
@@ -690,6 +707,9 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                         switch resolution {
                         case .stop:
                             state.entries.append(.toolCalls(callsEntry))
+                            // The text of a tool round goes back whole with its calls,
+                            // so the response takes its text only if all of it is the answer.
+                            state.answer = nil
                             continuation.yield(
                                 try state.stoppedSnapshot(
                                     provider: "Open Responses",
@@ -814,7 +834,11 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
             let toolCalls = extractToolCallsFromOutput(resp.output)
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
             if resp.status == "failed" {
-                throw OpenResponsesLanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
+                throw resp.error?.asContextSizeError(errorType: resp.errorType?.stringValue)
+                    ?? OpenResponsesLanguageModelError.streamFailed(
+                        code: resp.error?.code,
+                        message: resp.error?.message
+                    )
             }
             if type != String.self {
                 structuredText = structuredResponseText(outputText: resp.outputText, output: resp.output)
@@ -1063,6 +1087,8 @@ private enum OpenResponsesAPI {
         let usage: ResponsesUsage?
         let outputText: String?
         let error: ResponseStreamFailure?
+        /// OpenRouter's own code for the error.
+        let errorType: JSONValue?
         let status: String?
         let incompleteDetails: ResponsesIncompleteDetails?
 
@@ -1074,6 +1100,7 @@ private enum OpenResponsesAPI {
             case usage
             case outputText = "output_text"
             case error
+            case errorType = "error_type"
             case status
             case incompleteDetails = "incomplete_details"
         }
@@ -1463,7 +1490,7 @@ private func resolveToolCalls(
 // MARK: - Streaming events
 
 private enum OpenResponsesStreamEvent: Decodable, Sendable {
-    case outputTextDelta(String)
+    case outputTextDelta(ResponsesTextDelta)
     case refusalDelta(String)
     case refusalDone(String)
     case completed(OpenResponsesAPI.Response?, isIncomplete: Bool)
@@ -1475,7 +1502,7 @@ private enum OpenResponsesStreamEvent: Decodable, Sendable {
         let type = try c.decodeIfPresent(String.self, forKey: .type)
         switch type {
         case "response.output_text.delta":
-            self = .outputTextDelta(try c.decode(String.self, forKey: .delta))
+            self = .outputTextDelta(try ResponsesTextDelta(from: decoder))
         case "response.refusal.delta":
             if let delta = try c.decodeIfPresent(String.self, forKey: .delta) {
                 self = .refusalDelta(delta)
@@ -1513,6 +1540,9 @@ public enum OpenResponsesLanguageModelError: LocalizedError, Sendable {
 
     /// The server sent a `response.failed` event while streaming,
     /// or a response with the status `failed`.
+    ///
+    /// A request that is too long for the model throws
+    /// ``LanguageModelSession/GenerationError/exceededContextWindowSize(_:)`` instead.
     ///
     /// - Parameters:
     ///   - code: The error code from the failed response, if the server sent one.

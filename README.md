@@ -410,6 +410,66 @@ pass the model's multimodal projector with `mmprojPath:`.
 > but `Attachment(imageData:mimeType:)` is an AnyLanguageModel extension.
 > See [Differences from Foundation Models](#differences-from-foundation-models).
 
+### Document OCR
+
+You can use an OCR model to read text, tables, and formulas
+from document images.
+For example,
+[GLM-OCR](https://huggingface.co/zai-org/GLM-OCR)
+runs on device with the `MLX` trait:
+
+```swift
+let model = MLXLanguageModel(modelId: "mlx-community/GLM-OCR-8bit")
+let session = LanguageModelSession(model: model)
+
+let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 4096)
+let response = try await session.respond(options: options) {
+    "Text Recognition:"
+    Attachment(imageURL: URL(fileURLWithPath: "/path/to/page.png"))
+}
+print(response.content)
+```
+
+GLM-OCR supports three prompts for document parsing.
+Use the prompt that matches the content of the image:
+
+| Prompt                 | Output                               |
+| ---------------------- | ------------------------------------ |
+| `Text Recognition:`    | Text, with formulas as LaTeX         |
+| `Table Recognition:`   | An HTML `<table>`                    |
+| `Formula Recognition:` | A LaTeX display formula between `$$` |
+
+GLM-OCR also accepts a JSON template
+after the instruction line from its model card,
+and fills in the fields from the image
+instead of transcribing it.
+
+For a region of a page, crop the page's `CGImage` before you send it:
+
+```swift
+let session = LanguageModelSession(model: model)
+
+let region = CGRect(x: 580, y: 985, width: 830, height: 80) // pixels, top-left origin
+if let formula = pageImage.cropping(to: region) {
+    let response = try await session.respond(options: options) {
+        "Formula Recognition:"
+        Attachment(formula)
+    }
+    print(response.content) // $$ \pi_ {r} (y \mid x) = \frac {1}{Z (x)} ... \tag {4} $$
+}
+```
+
+Leave a margin around the region,
+so that the crop doesn't cut through the characters.
+Use a new session for each image
+so that earlier pages don't stay in the context.
+
+> [!IMPORTANT]
+> GLM-OCR can write text that isn't in the image.
+> For example, for a crop that cut through a formula,
+> it returned a different formula without an error.
+> Compare important text with the image.
+
 ### Prompt attachments
 
 Image attachments use the Foundation Models 27 prompt construction syntax,
@@ -1087,6 +1147,92 @@ the latest value is kept for each metadata key.
 > [Foundation Models 27 usage API](https://developer.apple.com/documentation/foundationmodels/languagemodelsession/usage-swift.struct).
 > `Codable` and `Equatable` support are AnyLanguageModel extensions.
 
+### Long Conversations
+
+Most models get the session's whole history with each prompt,
+so a long conversation can grow past the model's context.
+The request then throws
+`LanguageModelSession.GenerationError.exceededContextWindowSize`.
+Catch the error and try again with a shorter history:
+
+```swift
+extension Transcript {
+    /// The transcript without the older half of its turns, or `nil` if only instructions are left.
+    func droppingOlderTurns() -> Transcript? {
+        let instructions = prefix { entry in
+            if case .instructions = entry { true } else { false }
+        }
+        guard count > instructions.count else { return nil }
+        // Each turn ends with a response.
+        let ends = indices.filter { index in
+            if case .response = self[index] { true } else { false }
+        }
+        let start = ends.isEmpty ? endIndex : ends[(ends.count - 1) / 2] + 1
+        return Transcript(entries: Array(instructions) + self[start...])
+    }
+}
+
+func respond(
+    to prompt: String,
+    in session: LanguageModelSession,
+    model: any LanguageModel,
+    options: GenerationOptions = GenerationOptions()
+) async throws -> (answer: String, session: LanguageModelSession) {
+    var attempt = session
+    while true {
+        // Without this policy, the history keeps the prompt that failed.
+        attempt.transcriptErrorHandlingPolicy = .revertTranscript
+        do {
+            return (try await attempt.respond(to: prompt, options: options).content, attempt)
+        } catch let error as LanguageModelSession.GenerationError {
+            guard case .exceededContextWindowSize = error,
+                let history = attempt.transcript.droppingOlderTurns()
+            else { throw error }
+            let shorter = LanguageModelSession(model: model, tools: attempt.tools, transcript: history)
+            shorter.toolExecutionDelegate = attempt.toolExecutionDelegate
+            attempt = shorter
+        }
+    }
+}
+```
+
+Use the returned session for the next prompt.
+The instructions stay, and each turn goes as a whole,
+so no tool output loses its call.
+A shorter history is in a new session,
+whose usage and session properties start again.
+If the prompt doesn't fit by itself, the last attempt throws the error,
+and your session keeps its whole history.
+The recipe also sets the `.revertTranscript` policy on your session.
+If your session has [dynamic instructions](#dynamic-instructions) or a [profile](#dynamic-profiles),
+make the shorter one with the same initializer and pass the history as `history:`.
+The request after a tool call can also be too long.
+Another attempt then runs the tools again,
+so don't use this recipe with a tool that must run only once.
+
+The error's `localizedDescription` has what the provider reported,
+such as the HTTP status of a rejected request, the code, and the message,
+or the token counts of a local model.
+If a provider's code and text aren't known, its usual error stays, such as `HTTPTransportError`.
+
+For a request that is too long, this error replaces `HTTPTransportError`,
+`LlamaLanguageModelError.promptExceedsContextWindow`,
+and `streamFailed` of the OpenAI and Open Responses models.
+Swift doesn't warn about an old error in a `catch` or a `case`,
+so search your code for them.
+
+Some models don't report a long history:
+
+- Ollama drops the oldest messages by default,
+  except for the models that it runs with its MLX engine.
+  Set the [custom option](#ollama) `"truncate": .bool(false)` to get the error instead.
+  A reply that fills the rest of the context throws `decodingFailure` if it has no usable answer;
+  a larger `num_ctx` or a shorter history helps.
+- `MLXLanguageModel` doesn't check the size of the prompt.
+- `CoreMLLanguageModel` doesn't get the earlier turns,
+  so a shorter history can't prevent its error.
+- Apple's models throw Foundation Models' own errors.
+
 ### HTTP Transport
 
 The remote models
@@ -1232,6 +1378,8 @@ When the provider answers with an error status,
 the model throws an `HTTPTransportError`
 with the response's status, headers, and body,
 so you can read a header such as `Retry-After`.
+A request that is too long for the model throws
+[another error](#long-conversations) instead.
 Known provider error events in an HTTP 200 SSE stream also terminate the stream.
 They throw `HTTPTransportError` with `kind == .providerError`,
 the successful HTTP response, and the failed event's JSON data in `body`.

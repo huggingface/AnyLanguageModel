@@ -10,13 +10,16 @@ import Foundation
 /// But a number that lost its last digits is still a number,
 /// so one that isn't inside an object or an array isn't usable at a token limit.
 ///
-/// - Parameter cutOffReason: The provider's reason for a reply that it cut off, or `nil` for a whole reply.
+/// - Parameters:
+///   - cutOffReason: The provider's reason for a reply that it cut off, or `nil` for a whole reply.
+///   - limitSuggestion: What the caller can do about a reply that reached the token limit.
 func requireUsableReply<Content>(
     generating type: Content.Type,
     provider: String,
     cutOffReason: String?,
     text: String,
-    hasToolCalls: Bool
+    hasToolCalls: Bool,
+    limitSuggestion: String = requestLimitSuggestion
 ) throws {
     var reason = cutOffReason
     if !hasToolCalls {
@@ -29,11 +32,14 @@ func requireUsableReply<Content>(
             reason = reason ?? "the JSON ends early"
         }
     }
-    if let reason { throw incompleteReplyError(provider: provider, reason: reason) }
+    if let reason { throw incompleteReplyError(provider: provider, reason: reason, limitSuggestion: limitSuggestion) }
 }
 
 /// The reasons for a reply that reached the token limit of its request, which the caller can raise.
 private let requestLimitReasons: Set = ["length", "max_output_tokens", "max_tokens", "MAX_TOKENS"]
+
+/// What the caller can do about a reply that reached the token limit of its request.
+let requestLimitSuggestion = "Raise the token limit, such as maximumResponseTokens in the generation options."
 
 /// Whether a reason says that a reply reached a token limit:
 /// that of its request, that of the model's context, or Gemini's own.
@@ -43,11 +49,13 @@ private func isTokenLimit(_ reason: String) -> Bool {
 }
 
 /// The error for a reply that isn't complete, with the provider's reason and what the caller can do.
-func incompleteReplyError(provider: String, reason: String) -> LanguageModelSession.GenerationError {
+func incompleteReplyError(
+    provider: String,
+    reason: String,
+    limitSuggestion: String = requestLimitSuggestion
+) -> LanguageModelSession.GenerationError {
     let suggestion =
-        requestLimitReasons.contains(reason)
-        ? "Raise the token limit, such as maximumResponseTokens in the generation options."
-        : "Try again, or change the prompt."
+        requestLimitReasons.contains(reason) ? limitSuggestion : "Try again, or change the prompt."
     return .decodingFailure(
         .init(debugDescription: "The \(provider) reply isn't complete (\(reason)). \(suggestion)")
     )

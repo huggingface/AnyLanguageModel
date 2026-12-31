@@ -2136,6 +2136,11 @@ import Foundation
                 promptTokenCount = Self.multimodalPromptTokenCount(chunkCount: mtmd_input_chunks_size(chunks)) {
                     Int(mtmd_input_chunk_get_n_tokens(mtmd_input_chunks_get(chunks, $0)))
                 }
+                // Each token takes a context cell, whatever its position.
+                try requireRoomForResponse(
+                    promptTokenCount: promptTokenCount,
+                    contextSize: Int(llama_n_ctx(context))
+                )
 
                 let evalResult = mtmd_helper_eval_chunks(
                     mtmdContext,
@@ -2242,10 +2247,10 @@ import Foundation
         ///   - startIndex: The index of the first prompt token to decode. Earlier
         ///     tokens are already present in the context's state. Defaults to `0`.
         /// - Returns: `true` if the model has an encoder (for position tracking during generation).
-        /// - Throws: `promptExceedsContextWindow` if the prompt cannot fit in the context window,
+        /// - Throws: `exceededContextWindowSize` if the prompt cannot fit in the context window,
         ///   `insufficientMemory` if an encoder prompt exceeds the batch capacity, `encoderOnlyModel`
         ///   if the model cannot generate text, `encodingFailed` or `decodingFailed` on failure.
-        private func prepareInitialBatch(
+        func prepareInitialBatch(
             batch: OpaquePointer,
             promptTokens: [llama_token],
             model: OpaquePointer,
@@ -2256,9 +2261,7 @@ import Foundation
             startIndex: Int = 0
         ) throws -> Bool {
             // Leave at least one context cell free for generation.
-            guard promptTokens.count < contextSize else {
-                throw LlamaLanguageModelError.promptExceedsContextWindow
-            }
+            try requireRoomForResponse(promptTokenCount: promptTokens.count, contextSize: Int(contextSize))
 
             let hasEncoder = llama_model_has_encoder(model)
             let hasDecoder = llama_model_has_decoder(model)
@@ -2743,6 +2746,12 @@ import Foundation
         case decodingFailed
         case invalidModelPath
         case insufficientMemory
+        /// The prompt doesn't fit in the context.
+        @available(
+            *,
+            deprecated,
+            message: "A long prompt throws LanguageModelSession.GenerationError.exceededContextWindowSize instead."
+        )
         case promptExceedsContextWindow
         case unsupportedFeature
         case encoderOnlyModel

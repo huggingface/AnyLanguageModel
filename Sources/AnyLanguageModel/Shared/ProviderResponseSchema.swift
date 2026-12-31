@@ -102,7 +102,16 @@ extension GenerationSchema {
 ///   - output: The `output` items of the reply.
 /// - Returns: The text of the answer, or `nil` if the reply has no text.
 func structuredResponseText(outputText: String?, output: [JSONValue]?) -> String? {
-    let messages = (output ?? []).map(outputTextBlocks).filter { !$0.isEmpty }
+    structuredResponseText(outputText: outputText, messages: outputTextMessages(in: output))
+}
+
+/// Returns the text to decode as the structured response of a reply with the given messages.
+///
+/// - Parameters:
+///   - outputText: The top-level `output_text` of the reply.
+///   - messages: The text blocks of each message that has any.
+/// - Returns: The text of the answer, or `nil` if the reply has no text.
+func structuredResponseText(outputText: String?, messages: [[String]]) -> String? {
     let messageTexts = messages.map { $0.joined() }
     let joinedText = messageTexts.joined()
 
@@ -126,6 +135,11 @@ func structuredResponseText(outputText: String?, output: [JSONValue]?) -> String
     }
     if let outputText, !outputText.isEmpty { return outputText }
     return messages.isEmpty ? nil : joinedText
+}
+
+/// Returns the text blocks of each `message` item that has any.
+func outputTextMessages(in output: [JSONValue]?) -> [[String]] {
+    (output ?? []).map(outputTextBlocks).filter { !$0.isEmpty }
 }
 
 /// Returns the text of each `output_text` block in a `message` item.
