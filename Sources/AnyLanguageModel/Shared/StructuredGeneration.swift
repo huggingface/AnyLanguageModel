@@ -114,6 +114,10 @@ struct StructuredGenerationTokenSets: Sendable {
     let signedBrackets: Set<Int>
     /// Tokens that have both brackets of an empty array.
     let emptyBrackets: Set<Int>
+    /// Tokens that start with a closing brace, by the character after it, like the comma of `},`.
+    ///
+    /// The key is `nil` for a brace alone, and whitespace doesn't count.
+    let objectEnds: [Character?: Set<Int>]
     /// Tokens that join the end of a property name to the start of an array or a negative number, like `":[`.
     ///
     /// The key is the text through the colon,
@@ -142,6 +146,7 @@ struct StructuredGenerationTokenSets: Sendable {
         var unsignedStarts = Set<Int>()
         var signedBrackets = Set<Int>()
         var emptyBrackets = Set<Int>()
+        var objectEnds: [Character?: Set<Int>] = [:]
         var valueStarts: [String: [Int: String]] = [:]
         var booleans = Set<Int>()
         var nulls = Set<Int>()
@@ -216,6 +221,9 @@ struct StructuredGenerationTokenSets: Sendable {
                 if value.hasPrefix("[") || value == "-" { valueStarts[name, default: [:]][token] = value }
             }
             if first.isWhitespace, trimmed == "-" { spacedSigns.insert(token) }
+            if start == "}" {
+                objectEnds[trimmed.dropFirst().first { !$0.isWhitespace }, default: []].insert(token)
+            }
             if start == "[" {
                 switch trimmed.dropFirst().first(where: { !$0.isWhitespace }) {
                 case "-": signedBrackets.insert(token)
@@ -253,6 +261,7 @@ struct StructuredGenerationTokenSets: Sendable {
         self.unsignedStarts = unsignedStarts
         self.signedBrackets = signedBrackets
         self.emptyBrackets = emptyBrackets
+        self.objectEnds = objectEnds
         self.valueStarts = valueStarts
         self.decimalStarts = decimalStarts
         self.booleanStarts = booleans
@@ -458,8 +467,20 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     private var availableTokens: Int { backend.remainingTokens - reservedTokens - numberMargin }
     /// The number of arrays and objects that are open.
     private var nesting = 0
+    /// What can come after the current value in each array and object around it, the innermost last.
+    private var surroundings: [Surrounding] = []
     /// The tokens for the parts of a value that the schema doesn't require, such as another item of an array.
     private var optionalTokens: Int { nesting < Self.maximumNesting ? availableTokens : 0 }
+
+    /// What can come after a value in the array or object that has it, by the schema.
+    ///
+    /// The tokens can still leave no room for what the schema allows.
+    private struct Surrounding {
+        /// The bracket or brace that ends the array or object.
+        let end: Character
+        let canEnd: Bool
+        let canContinue: Bool
+    }
 
     /// Creates a constrained JSON generator.
     ///
@@ -1040,6 +1061,11 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             variants[index].required.subtracting(emittedKeys)
                 .reduce(1 + (reserves?[index] ?? 0)) { $0 + (sizesByKey[index][$1] ?? 0) }
         }
+        /// Whether the object has all required properties of the variant at `index`.
+        func isComplete(_ index: Int) -> Bool {
+            let variant = variants[index]
+            return variant.required.allSatisfy { emittedKeys.contains($0) || variant.properties[$0] == nil }
+        }
 
         // Like Foundation Models, the object of an enumeration case starts with its `type`,
         // whose value chooses the case. Other unions follow the keys the model writes.
@@ -1059,10 +1085,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             let tokens = max(optionalTokens, live.map(tokensToFinish).min() ?? 1)
             live = live.filter { tokensToFinish($0) <= tokens }
 
-            let closable = live.filter { index in
-                let variant = variants[index]
-                return variant.required.allSatisfy { emittedKeys.contains($0) || variant.properties[$0] == nil }
-            }
+            let closable = live.filter(isComplete)
             let canClose = !closable.isEmpty
             let emittedAnyProperty = !emittedKeys.isEmpty
             // An optional key is offered when its typical value fits before the required structure of its variant.
@@ -1115,14 +1138,23 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 throw ConstrainedGenerationError.tokenizationFailed
             }
             emittedKeys.insert(key)
+            surroundings.append(
+                Surrounding(
+                    end: "}",
+                    canEnd: live.contains(where: isComplete),
+                    canContinue: live.contains { !emittedKeys.isSuperset(of: variants[$0].properties.keys) }
+                )
+            )
             output += try await generateValue(
                 forKey: key,
                 of: variants,
                 narrowing: &live,
                 leaving: live.map(tokensToFinish)
             )
+            surroundings.removeLast()
         }
 
+        try await sampleEndOfObject()
         output += try await emit("}")
         return (output, live)
     }
@@ -1390,8 +1422,12 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
             // The product can't overflow after the clamp, and no token limit is as large.
             let tokensAfterItem = 1 + min(max(0, minItems - count), 1 << 20) * itemTokens
             let extraTokensBefore = extraNumberTokens
+            surroundings.append(
+                Surrounding(end: "]", canEnd: count >= minItems, canContinue: maxItems.map { count < $0 } ?? true)
+            )
             // Strings in the item leave room for long numbers after them.
             output += try await generateNode(node.items, leaving: tokensAfterItem + extraItemTokens[extra].tokens)
+            surroundings.removeLast()
             extraItemTokens[extra].tokens = max(
                 extraItemTokens[extra].tokens,
                 extraNumberTokens - extraTokensBefore - numberMargin
@@ -1426,6 +1462,31 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         // and one like `,-` shows the sign of the next number.
         sampledStructure = structure(of: token)
         return closeTokens.contains(token) ? (true, token) : (false, token)
+    }
+
+    /// Lets the model show whether the array or object around an object continues,
+    /// before the brace that ends the object, and without decoding the sample.
+    ///
+    /// Vocabularies join the brace to the structure after it, as in `},`.
+    /// After the brace alone, a model that wants another item can't choose its usual token,
+    /// so it would end too many arrays.
+    private mutating func sampleEndOfObject() async throws {
+        // The token that ended the last value, like `"},`, can already have the brace.
+        guard !sampledStructure.hasPrefix("}"), let surrounding = surroundings.last, surrounding.canEnd else { return }
+        let brace = tokens.objectEnds[nil] ?? []
+        // When small models want to end everything, they often forget the bracket of an array, as in `}}`.
+        // Without that token, they would continue the array instead, so it shows the end here too.
+        var allowed = ["]", "}"].reduce(into: brace) { $0.formUnion(tokens.objectEnds[$1] ?? []) }
+        if surrounding.canContinue { allowed.formUnion(tokens.objectEnds[","] ?? []) }
+        guard allowed.count > brace.count else { return }
+        let token = try await backend.sample(from: allowed)
+        if backend.endTokens.contains(token) {
+            throw ConstrainedGenerationError.earlyTermination(emittedText)
+        }
+        sampledStructure = structure(of: token)
+        if let next = sampledStructure.dropFirst().first, next != ",", next != surrounding.end {
+            sampledStructure = "}\(surrounding.end)"
+        }
     }
 
     /// The text of `token` without whitespace, which isn't part of the structure.
