@@ -93,6 +93,28 @@ struct GeminiToolResponseTests {
     }
 
     @Test(arguments: [false, true])
+    func callsThatShareAnIDKeepItInEveryResponse(streaming: Bool) async throws {
+        let parts: [[String: Any]] = ["Paris", "Tokyo"].map { city in
+            ["functionCall": ["id": "call-a", "name": "getWeather", "args": ["city": city]]]
+        }
+        let transport = FakeTransport(replies: [
+            try Self.reply(parts: parts, streaming: streaming),
+            try Self.reply(parts: [Self.text("Both sunny.")], streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: Self.model(transport), tools: [WeatherTool()])
+        _ = try await Self.ask(session, "Weather in Paris and Tokyo?", streaming: streaming)
+
+        try #require(transport.bodies.count == 2)
+        let contents = try Self.contents(in: transport.bodies[1])
+        try #require(contents.count == 3)
+        for (index, key) in [(1, "functionCall"), (2, "functionResponse")] {
+            let sent = try #require(contents[index]["parts"] as? [[String: Any]])
+            let ids = sent.map { ($0[key] as? [String: Any])?["id"] as? String }
+            #expect(ids == ["call-a", "call-a"])
+        }
+    }
+
+    @Test(arguments: [false, true])
     func parallelFunctionCallsContinueAndReplayInOneUserContent(streaming: Bool) async throws {
         let transport = FakeTransport(replies: [
             try Self.reply(

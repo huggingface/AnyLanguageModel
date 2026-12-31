@@ -940,7 +940,7 @@ extension Transcript {
     fileprivate func toGeminiContent() throws -> [GeminiContent] {
         var messages = [GeminiContent]()
         var pendingFunctionResponses = [GeminiPart]()
-        var pendingCallIDs = [String: String]()
+        var suppliedCallIDs = [String: String]()
 
         func flushFunctionResponses() {
             guard !pendingFunctionResponses.isEmpty else { return }
@@ -979,7 +979,7 @@ extension Transcript {
                 let functionCallParts: [GeminiPart] = toolCalls.map { call in
                     let args = call.arguments.jsonValue.objectValue ?? [:]
                     let id = call.providerMetadata?[functionCallIDMetadataKey]
-                    pendingCallIDs[call.id] = id
+                    suppliedCallIDs[call.id] = id
                     return .functionCall(
                         GeminiFunctionCall(
                             id: id,
@@ -999,7 +999,8 @@ extension Transcript {
             case .toolOutput(let toolOutput):
                 // Coalesce consecutive function responses into one user message (Gemini requires
                 // one turn carrying a functionResponse part for each parallel functionCall).
-                let id = pendingCallIDs.removeValue(forKey: toolOutput.id)
+                // Calls in one round can share an ID, so keep it for the next output.
+                let id = suppliedCallIDs[toolOutput.id]
                 let functionResponse = try toGeminiFunctionResponse(toolOutput, id: id)
                 pendingFunctionResponses.append(.functionResponse(functionResponse))
             }
