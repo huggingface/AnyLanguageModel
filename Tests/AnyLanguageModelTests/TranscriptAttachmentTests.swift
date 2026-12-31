@@ -45,6 +45,8 @@ struct TranscriptAttachmentTests {
             let segment = Transcript.Segment.attachment(attachment)
             #expect(segment.id == "i")
             #expect(segment.attachment == attachment)
+            #expect(attachment.description == "<image>")
+            #expect(attachment.description == segment.description)
         }
         #expect(Transcript.Segment.text(.init(content: "Hi")).attachment == nil)
         #expect(Transcript.Segment.structure(.init(source: "s", content: GeneratedContent("Hi"))).attachment == nil)
@@ -96,6 +98,44 @@ struct TranscriptAttachmentTests {
         #expect(body.contains(Self.jpeg.base64EncodedString()))
         #expect(body.contains("image/jpeg"))
         #expect(!body.contains("image/png"))
+    }
+
+    @Test func anthropicSendsTheBytesOfAnEncodedImage() async throws {
+        let reply = #"""
+            {"id":"m","type":"message","role":"assistant","model":"test","content":[{"type":"text","text":"Done"}],\#
+            "stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}
+            """#
+        let transport = FakeTransport(replies: [.init(chunks: [reply])])
+        let model = AnthropicLanguageModel(apiKey: "test", model: "test", transport: transport)
+        let message = try await Self.messageWithEncodedImage(to: model, over: transport)
+
+        let content = try #require(message["content"] as? [[String: Any]])
+        let source = try #require(content.last?["source"] as? [String: Any])
+        #expect(source["data"] as? String == Self.jpeg.base64EncodedString())
+        #expect(source["media_type"] as? String == "image/jpeg")
+    }
+
+    /// Ollama takes no MIME type.
+    @Test func ollamaSendsTheBytesOfAnEncodedImage() async throws {
+        let reply =
+            #"{"model":"test","created_at":"2026-01-01T00:00:00Z","message":{"role":"assistant","content":"Done"},"done":true}"#
+        let transport = FakeTransport(replies: [.init(chunks: [reply])])
+        let model = OllamaLanguageModel(model: "test", transport: transport)
+        let message = try await Self.messageWithEncodedImage(to: model, over: transport)
+        #expect(message["images"] as? [String] == [Self.jpeg.base64EncodedString()])
+    }
+
+    /// The last message of the request for a prompt with an encoded image.
+    private static func messageWithEncodedImage(
+        to model: any LanguageModel,
+        over transport: FakeTransport
+    ) async throws -> [String: Any] {
+        _ = try await LanguageModelSession(model: model).respond {
+            "Describe it"
+            Attachment(imageData: jpeg, mimeType: "image/jpeg")
+        }
+        let body = try #require(try JSONSerialization.jsonObject(with: transport.bodies[0]) as? [String: Any])
+        return try #require((body["messages"] as? [[String: Any]])?.last)
     }
 
     #if canImport(FoundationModels) && compiler(>=6.4) && !os(tvOS) && !os(watchOS)

@@ -44,6 +44,8 @@ extension Transcript {
     ///
     /// - Note: This API follows the Foundation Models 27 `Transcript.ImageAttachment` API.
     ///   ``init(imageData:mimeType:)``, ``data``, and ``mimeType`` are exclusive to AnyLanguageModel.
+    ///   It doesn't have Apple's `cgImage`, `ciImage`, `orientation`, and `pixelBuffer(resolution:pixelFormat:)`,
+    ///   its initializers for platform images, or `init(imageURL:orientation:)`.
     public struct ImageAttachment: Sendable, Equatable {
         enum Source: Sendable, Equatable {
             case data(Data, mimeType: String)
@@ -147,12 +149,20 @@ extension Transcript.Segment {
     }
 }
 
+extension Transcript.AttachmentSegment: CustomStringConvertible {
+    public var description: String {
+        switch content {
+        case .image: "<image>"
+        }
+    }
+}
+
 // MARK: - Deprecated Image Types
 
 /// Creates the deprecated image case of a segment for the attachment that replaces it.
 ///
-/// Swift warns wherever code uses a deprecated declaration,
-/// except in another deprecated declaration.
+/// Swift warns wherever code creates a deprecated enum case,
+/// except in a deprecated declaration.
 /// A segment still stores an image as that case,
 /// so it calls a deprecated witness through this protocol's requirement,
 /// which Swift doesn't report.
