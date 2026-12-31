@@ -28,7 +28,8 @@ import Foundation
 public struct Prompt: Sendable {
     enum Component: Sendable {
         case text(Transcript.TextSegment)
-        case image(id: String, content: ImageAttachmentContent)
+        /// An image, with the ID of the caller's segment if it came from one.
+        case image(id: String?, content: ImageAttachmentContent)
     }
 
     let components: [Component]
@@ -53,7 +54,7 @@ public struct Prompt: Sendable {
         self.components = components
     }
 
-    /// Creates a prompt of text, if it isn't empty, and the images after it.
+    /// Creates a prompt of text, if it isn't empty, and the images after it, which keep their IDs.
     init(_ text: String, images: [Transcript.ImageSegment]) {
         components =
             (text.isEmpty ? [] : [.text(.init(content: text))])
@@ -66,23 +67,28 @@ public struct Prompt: Sendable {
             switch component {
             case .text(let text):
                 return .text(.init(id: id, content: text.content))
-            case .image(_, let content):
-                return .image(try content.makeSegment(id: id))
+            case .image(let callerID, let content):
+                return .image(try content.makeSegment(id: callerID ?? id))
             }
         }
     }
 
+    /// Whether `segments` are those of this prompt in the transcript entry with the ID `occurrenceID`.
+    ///
+    /// An image that has an ID from the app doesn't tell which entry it's from,
+    /// because the app can give an image to several prompts, or one ID to several images.
+    /// So its content must match too, and a search through several entries must start with the last one.
     func matchesTranscriptOccurrence(
         _ segments: [Transcript.Segment],
         occurrenceID: String
     ) -> Bool {
         guard components.count == segments.count else { return false }
-        return segments.indices.allSatisfy { index in
-            segments[index].id
-                == Self.transcriptSegmentID(
-                    occurrenceID: occurrenceID,
-                    index: index
-                )
+        return zip(components, segments).enumerated().allSatisfy { index, pair in
+            if case (.image(let callerID?, let content), let segment) = pair {
+                guard case .image(let image) = segment else { return false }
+                return (try? content.makeSegment(id: callerID)) == image
+            }
+            return pair.1.id == Self.transcriptSegmentID(occurrenceID: occurrenceID, index: index)
         }
     }
 

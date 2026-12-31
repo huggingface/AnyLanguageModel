@@ -122,6 +122,43 @@ struct PromptAttachmentTests {
         }
     }
 
+    /// The transcript has the caller's segments as they are:
+    /// two images with one ID in the first prompt, and the first image again in the second.
+    @Test(arguments: [false, true])
+    func imageMethodsKeepTheIDsOfTheImages(streaming: Bool) async throws {
+        let first = AnyLanguageModel.Transcript.ImageSegment(id: "photo", url: imageURL)
+        let second = AnyLanguageModel.Transcript.ImageSegment(
+            id: "photo",
+            data: testImageData,
+            mimeType: "image/png"
+        )
+        let session = AnyLanguageModel.LanguageModelSession(model: MockLanguageModel())
+        if streaming {
+            _ = try await session.streamResponse(to: "One", images: [first, second]).collect()
+            _ = try await session.streamResponse(to: "Two", image: first).collect()
+        } else {
+            _ = try await session.respond(to: "One", images: [first, second])
+            _ = try await session.respond(to: "Two", image: first)
+        }
+
+        let images = session.transcript.compactMap { entry -> [AnyLanguageModel.Transcript.ImageSegment]? in
+            guard case .prompt(let prompt) = entry else { return nil }
+            return prompt.segments.compactMap { if case .image(let image) = $0 { image } else { nil } }
+        }
+        #expect(images == [[first, second], [first]])
+    }
+
+    /// Only the images identify a prompt without text, so they must be the same, not only their IDs.
+    @Test func aPromptOfImagesMatchesOnlyTheSameImages() throws {
+        let image = AnyLanguageModel.Transcript.ImageSegment(id: "photo", url: imageURL)
+        let other = AnyLanguageModel.Transcript.ImageSegment(id: "photo", data: testImageData, mimeType: "image/png")
+        let prompt = AnyLanguageModel.Prompt("", images: [image])
+
+        #expect(prompt.matchesTranscriptOccurrence([.image(image)], occurrenceID: "turn"))
+        #expect(!prompt.matchesTranscriptOccurrence([.image(other)], occurrenceID: "turn"))
+        #expect(!prompt.matchesTranscriptOccurrence([.text(.init(id: "photo", content: ""))], occurrenceID: "turn"))
+    }
+
     @Test func ordinaryToolReturnsOrderedImageSegments() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
         try testImageData.write(to: url)
@@ -328,6 +365,15 @@ struct PromptAttachmentTests {
         /// How a session gives its model the request's instructions.
         enum SessionKind: CaseIterable, Sendable {
             case plain, dynamicInstructions, profile
+
+            func session(model: any AnyLanguageModel.LanguageModel) -> AnyLanguageModel.LanguageModelSession {
+                switch self {
+                case .plain: AnyLanguageModel.LanguageModelSession(model: model)
+                case .dynamicInstructions:
+                    AnyLanguageModel.LanguageModelSession(model: model, dynamicInstructions: BriefInstructions())
+                case .profile: AnyLanguageModel.LanguageModelSession(profile: BriefProfile(model: model))
+                }
+            }
         }
 
         /// The `image:` and `images:` methods, each streaming or not.
@@ -341,14 +387,7 @@ struct PromptAttachmentTests {
             let file = AnyLanguageModel.Transcript.ImageSegment(url: url)
 
             let bridge = BridgeModel()
-            let model = AnyLanguageModel.FoundationLanguageModel(bridge)
-            let session =
-                switch kind {
-                case .plain: AnyLanguageModel.LanguageModelSession(model: model)
-                case .dynamicInstructions:
-                    AnyLanguageModel.LanguageModelSession(model: model, dynamicInstructions: BriefInstructions())
-                case .profile: AnyLanguageModel.LanguageModelSession(profile: BriefProfile(model: model))
-                }
+            let session = kind.session(model: AnyLanguageModel.FoundationLanguageModel(bridge))
 
             let replies =
                 if streaming {
@@ -380,6 +419,72 @@ struct PromptAttachmentTests {
                     ["One"], ["One", "Two"], ["One", "Two", ""], ["One", "Two", "", "Four"],
                 ]
             )
+        }
+
+        /// The images that repeat an ID or a whole segment each go to the model, and each prompt goes once.
+        @available(macOS 27, iOS 27, visionOS 27, *)
+        @Test(arguments: SessionKind.allCases, [false, true])
+        func repeatedImagesDoNotRepeatOrDropAPrompt(kind: SessionKind, streaming: Bool) async throws {
+            let image = AnyLanguageModel.Transcript.ImageSegment(
+                id: "photo",
+                data: testImageData,
+                mimeType: "image/png"
+            )
+            let bridge = BridgeModel()
+            let session = kind.session(model: AnyLanguageModel.FoundationLanguageModel(bridge))
+
+            var replies: [String] = []
+            // The last two prompts have the same segments and no text.
+            for (text, images) in [("One", [image, image]), ("Two", [image]), ("", [image]), ("", [image])] {
+                replies.append(
+                    streaming
+                        ? try await session.streamResponse(to: text, images: images).collect().content
+                        : try await session.respond(to: text, images: images).content
+                )
+            }
+
+            #expect(
+                replies == [
+                    "prompts:1 images:2 right:0", "prompts:2 images:3 right:0", "prompts:3 images:4 right:0",
+                    "prompts:4 images:5 right:0",
+                ]
+            )
+            #expect(bridge.promptTexts.withLock { $0.last } == ["One", "Two", "", ""])
+        }
+
+        /// The image of the current prompt isn't left out without an error.
+        @available(macOS 27, iOS 27, visionOS 27, *)
+        @Test(arguments: SessionKind.allCases, [false, true])
+        func imageMethodsThrowForAnImageThatFoundationModelsCannotTake(
+            kind: SessionKind,
+            streaming: Bool
+        ) async throws {
+            let url = try #require(URL(string: "https://example.com/image.png"))
+            let good = AnyLanguageModel.Transcript.ImageSegment(data: testImageData, mimeType: "image/png")
+            let web = AnyLanguageModel.Transcript.ImageSegment(url: url)
+            let unreadable = AnyLanguageModel.Transcript.ImageSegment(data: Data("text".utf8), mimeType: "image/png")
+
+            for (image, expected) in [
+                (web, AnyLanguageModel.PromptBridgeError.nonFileImageURL), (unreadable, .unreadableImage),
+            ] {
+                let bridge = BridgeModel()
+                let session = kind.session(model: AnyLanguageModel.FoundationLanguageModel(bridge))
+                await #expect(throws: expected) {
+                    if streaming {
+                        _ = try await session.streamResponse(to: "One", image: image).collect()
+                    } else {
+                        _ = try await session.respond(to: "One", image: image)
+                    }
+                }
+                await #expect(throws: expected) {
+                    if streaming {
+                        _ = try await session.streamResponse(to: "Two", images: [good, image]).collect()
+                    } else {
+                        _ = try await session.respond(to: "Two", images: [good, image])
+                    }
+                }
+                #expect(bridge.promptTexts.withLock { $0 }.isEmpty)
+            }
         }
 
         @available(macOS 27, iOS 27, visionOS 27, *)

@@ -131,6 +131,6 @@ extension Attachment where Content == ImageAttachmentContent {
 
 extension Attachment: PromptRepresentable where Content == ImageAttachmentContent {
     public var promptRepresentation: Prompt {
-        Prompt(components: [.image(id: UUID().uuidString, content: content)])
+        Prompt(components: [.image(id: nil, content: content)])
     }
 }
