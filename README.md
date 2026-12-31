@@ -478,9 +478,11 @@ Ollama takes only image data,
 so it sends any image URL in a prompt, and a remote URL in a Tool output,
 as text without downloading it.
 
-This compatibility surface covers `CGImage`, `imageURL`, and `imageData` attachments in
-prompts and ordinary Tool outputs. Instruction attachments, labels, `CIImage`,
-pixel buffers, and newer data attachments remain outside this change.
+Prompts and ordinary Tool outputs take only images as attachments,
+from a `CGImage`, an `imageURL`, or the `imageData` of an encoded image.
+AnyLanguageModel doesn't support attachments in instructions, labels, `CIImage`, or pixel buffers.
+It also doesn't have `Transcript.DataAttachment`,
+the Foundation Models 27 type for data with any content type.
 
 ### Images in the transcript
 
@@ -525,6 +527,14 @@ so write `AnyLanguageModel.Attachment` there for an attachment in a prompt,
 and add your module's name to a type of your own
 that is named `Attachment`, `ImageAttachment`, or `AttachmentSegment`.
 Transcripts that you saved with images keep their JSON format in 1.x.
+
+To save an image by itself, store a `Transcript.Segment` that you create with `.attachment(_:)`.
+The segment is `Codable`, but `Transcript.AttachmentSegment`, `Transcript.Attachment`,
+and `Transcript.ImageAttachment` aren't.
+The JSON of a segment differs from that of a `Transcript.ImageSegment` by itself:
+the segment puts the same object inside `{"image":{"_0":…}}`.
+So data that you saved as a `Transcript.ImageSegment` or an array of them doesn't decode as segments.
+Decode it as `Transcript.ImageSegment` in 1.x, and save it again as segments.
 
 Swift warns where your code creates `Transcript.Segment.image`, but not where a pattern matches it,
 such as `case .image(let image)` or `if case .image = segment`.
@@ -1471,7 +1481,10 @@ say which API they follow.
   `GenerationGuide`, and `LanguageModelFeedback`,
   for language models defined outside AnyLanguageModel.
 - `Codable` conformance for `GeneratedContent`, `GenerationID`, `Usage`,
-  and the types nested in `Transcript`.
+  and the types that make up the entries of a `Transcript`,
+  except `Transcript.AttachmentSegment`, `Transcript.Attachment`,
+  and `Transcript.ImageAttachment`.
+  To save an image by itself, [store a segment](#images-in-the-transcript).
 - `HTTPTransport`, `HTTPResponseBody`, `HTTPTransportError`, and `makeDefaultTransport()`:
   [HTTP transports](#http-transport) for remote models.
 - `GeneratedContentError`, `Transcript.ReasoningReplayError`, `SystemLanguageModel.Error`,
