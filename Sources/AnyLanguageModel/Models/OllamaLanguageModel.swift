@@ -724,12 +724,19 @@ private func convertToolToOllamaFormat(_ tool: any Tool) throws -> [String: JSON
 
 /// The schema of a tool's arguments, with each nested type in place of a reference to it.
 ///
-/// Many Ollama servers drop a property's `$ref`, so the model doesn't learn what the property takes.
+/// Ollama before 0.40.17 drops a property's `$ref`, so the model doesn't learn what the property takes.
+/// Of a nested object, Ollama keeps the properties from 0.13.5 on.
+///
 /// A schema that can't be inlined, such as that of a type that contains itself,
 /// keeps its references and their definitions, and only a reference at the root is replaced.
+/// So does a schema whose root is a union:
+/// Ollama before 0.40.17 drops the union, so only the definitions tell the model about the arguments.
 private func convertToolParametersToOllamaFormat(_ parameters: GenerationSchema) throws -> JSONValue {
-    if let inlined = try? parameters.inlinedJSONValue(constantsAsEnums: true) { return inlined }
-    return try (parameters.withResolvedRoot() ?? parameters).jsonValue(constantsAsEnums: true)
+    let resolved = parameters.withResolvedRoot() ?? parameters
+    if case .object = resolved.root, let inlined = try? resolved.inlinedJSONValue(constantsAsEnums: true) {
+        return inlined
+    }
+    return try resolved.jsonValue(constantsAsEnums: true)
 }
 
 private func convertSchemaToOllamaFormat(_ schema: GenerationSchema) throws -> JSONSchema {

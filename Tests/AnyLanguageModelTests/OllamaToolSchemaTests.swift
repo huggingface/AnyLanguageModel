@@ -5,7 +5,7 @@ import Testing
 
 /// The schemas of tools' arguments in requests to Ollama.
 ///
-/// Many Ollama servers drop a property's `$ref`.
+/// Ollama before 0.40.17 drops a property's `$ref`, and a union at the root.
 @Suite("Ollama tool schemas")
 struct OllamaToolSchemaTests {
     @Generable(description: "A system of units")
@@ -44,6 +44,15 @@ struct OllamaToolSchemaTests {
 
     @Generable
     struct Options { var place: Place? }
+
+    @Generable(description: "What to do")
+    enum Action {
+        case visit(Place)
+        case wait(days: Int)
+    }
+
+    @Generable(description: "A step")
+    struct Step { var action: Action }
 
     private struct SchemaTool: Tool {
         let name = "plan"
@@ -129,6 +138,70 @@ struct OllamaToolSchemaTests {
         let options = try await parameters(Options.generationSchema, streaming: false)
         #expect(options.objectValue?["required"] == [])
         #expect(options.objectValue?["properties"]?.objectValue?["place"]?.objectValue?["type"] == "object")
+    }
+
+    /// Ollama before 0.40.17 keeps the definitions beside a union at the root, but drops the union.
+    @Test(arguments: [false, true])
+    func aUnionAtTheRootKeepsItsDefinitions(streaming: Bool) async throws {
+        let decoded =
+            ##"{"anyOf":[{"$ref":"#/$defs/Stop"},{"type":"null"}],"$defs":{"Stop":\##(Self.stop)}}"##
+        let schemas = [
+            Action.generationSchema,
+            GenerationSchema(type: Step.self, anyOf: [Place.self, Flat.self]),
+            try JSONDecoder().decode(GenerationSchema.self, from: Data(decoded.utf8)),
+        ]
+        for schema in schemas {
+            let parameters = try await parameters(schema, streaming: streaming)
+            #expect(try parameters == (schema.withResolvedRoot() ?? schema).jsonValue(constantsAsEnums: true))
+            #expect(parameters.objectValue?["anyOf"] != nil)
+            #expect(parameters.objectValue?["$defs"]?.objectValue?.isEmpty == false)
+        }
+    }
+
+    @Test func aUnionInAPropertyIsWrittenInPlace() async throws {
+        let parameters = try await parameters(Step.generationSchema, streaming: false)
+        #expect(parameters.objectValue?["type"] == "object")
+        #expect(parameters.objectValue?["$defs"] == nil)
+
+        let action = parameters.objectValue?["properties"]?.objectValue?["action"]?.objectValue
+        guard case .array(let cases)? = action?["anyOf"] else {
+            Issue.record("The property has no union: \(parameters)")
+            return
+        }
+        let properties = cases.map { $0.objectValue?["properties"]?.objectValue }
+        #expect(properties.map { $0?["type"]?.objectValue?["enum"] } == [["visit"], ["wait"]])
+        #expect(properties.first??["value"]?.objectValue?["properties"]?.objectValue?["city"] != nil)
+        #expect(properties.last??["days"]?.objectValue?["type"] == "integer")
+    }
+
+    private static let stop =
+        #"{"type":"object","description":"A stop","properties":{"city":{"type":"string"}},"required":["city"]}"#
+
+    /// A server of the Model Context Protocol describes its tools with JSON schemas.
+    @Test func aDecodedSchemaWithItsOwnDefinitionsIsWrittenInPlace() async throws {
+        let json = #"""
+            {
+                "type": "object",
+                "properties": {
+                    "start": {"$ref": "#/$defs/Stop"},
+                    "stops": {"type": "array", "items": {"$ref": "#/$defs/Stop"}}
+                },
+                "required": ["start"],
+                "$defs": {"Stop": \#(Self.stop)}
+            }
+            """#
+        let schema = try JSONDecoder().decode(GenerationSchema.self, from: Data(json.utf8))
+        let stop: JSONValue = [
+            "type": "object", "description": "A stop", "properties": ["city": ["type": "string"]],
+            "required": ["city"], "additionalProperties": false,
+        ]
+        let expected: JSONValue = [
+            "type": "object",
+            "properties": ["start": stop, "stops": ["type": "array", "items": stop]],
+            "required": ["start"],
+            "additionalProperties": false,
+        ]
+        #expect(try await parameters(schema, streaming: false) == expected)
     }
 
     private static func recursive() throws -> GenerationSchema { Recursive.Tree.generationSchema }
