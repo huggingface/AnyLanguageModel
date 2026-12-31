@@ -659,14 +659,10 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                     state.text = completedText
                                 }
                                 if type != String.self {
-                                    // The text of a tool round goes with its calls, so it stays whole.
-                                    state.answer =
-                                        toolCalls.isEmpty
-                                        ? streamedText.answer(
-                                            outputText: response?.outputText,
-                                            output: response?.output
-                                        )
-                                        : nil
+                                    state.answer = streamedText.answer(
+                                        outputText: response?.outputText,
+                                        output: response?.output
+                                    )
                                 }
                                 let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                 if let snapshot = state.snapshot(providerMetadata: metadata) {
@@ -710,6 +706,9 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                         switch resolution {
                         case .stop:
                             state.entries.append(.toolCalls(callsEntry))
+                            // The text of a tool round goes back whole with its calls,
+                            // so the response takes its text only if all of it is the answer.
+                            state.answer = nil
                             continuation.yield(
                                 try state.stoppedSnapshot(
                                     provider: "Open Responses",

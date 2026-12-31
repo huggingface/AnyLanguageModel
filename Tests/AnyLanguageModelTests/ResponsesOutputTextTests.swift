@@ -518,6 +518,50 @@ struct ResponsesOutputTextTests {
         )
     }
 
+    /// A server that doesn't apply the schema can send an array without the object around it.
+    @Test(arguments: Provider.allCases)
+    func snapshotsHaveAnArrayWithoutCommentary(provider: Provider) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.streamReply(Self.events([#"["a","b"]"#, "I kept it short."], completion: .output))
+        ])
+        let session = LanguageModelSession(model: Self.model(provider, transport: transport))
+
+        var snapshots: [String] = []
+        for try await snapshot in session.streamResponse(to: "Hello", schema: [String].generationSchema) {
+            let json = snapshot.rawContent.jsonString
+            if snapshots.last != json { snapshots.append(json) }
+        }
+
+        #expect(snapshots.last == #"["a","b"]"#)
+        #expect(!snapshots.contains { $0.contains("short") }, "\(snapshots)")
+    }
+
+    /// The snapshots of a tool round keep its draft, also after the tool ran.
+    @Test(arguments: Provider.allCases)
+    func snapshotsOfAToolRoundHaveTheDraftWithoutCommentary(provider: Provider) async throws {
+        let draft = [#"{"value":"Draft"}"#, "Checking."]
+        let transport = FakeTransport(replies: [
+            try Self.streamReply(Self.events(draft, completion: .output, calls: [Self.weatherCall])),
+            try Self.streamReply(Self.events([#"{"value":"Sunny"}"#], completion: .output)),
+        ])
+        let session = LanguageModelSession(
+            model: Self.model(provider, transport: transport),
+            tools: [WeatherTool()]
+        )
+
+        var snapshots: [String] = []
+        var afterTool: String?
+        for try await snapshot in session.streamResponse(to: "Weather?", schema: Answer.generationSchema) {
+            let json = snapshot.rawContent.jsonString
+            snapshots.append(json)
+            if afterTool == nil, !snapshot.transcriptEntries.isEmpty { afterTool = json }
+        }
+
+        #expect(afterTool == draft[0])
+        #expect(snapshots.last == #"{"value":"Sunny"}"#)
+        #expect(!snapshots.contains { $0.contains("Checking") }, "\(snapshots)")
+    }
+
     /// The server doesn't say that it cut the reply off.
     @Test(arguments: Provider.allCases, [Completion.output, .emptyOutput, .missing])
     func streamThrowsForACutOffAnswerAfterCommentary(provider: Provider, completion: Completion) async throws {

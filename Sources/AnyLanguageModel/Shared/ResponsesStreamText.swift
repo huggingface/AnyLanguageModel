@@ -63,7 +63,8 @@ struct ResponsesStreamText: Sendable {
             if completeJSON(rest) != nil || isStartOfJSON(rest) { return rest }
             if case .object? = completeJSON(texts[index]) { return texts[index] }
         }
-        return nil
+        // Commentary can also be an array, so an object goes first.
+        return texts.first { if case .array? = completeJSON($0) { true } else { false } }
     }
 
     /// Whether text is JSON up to its end, where more can follow.
