@@ -76,21 +76,39 @@ public struct Prompt: Sendable {
 
     /// Whether `segments` are those of this prompt in the transcript entry with the ID `occurrenceID`.
     ///
-    /// An image that has an ID from the app doesn't tell which entry it's from,
+    /// A text segment's ID tells which entry it's from.
+    /// Beside such a segment, any image can stand for this prompt's image,
+    /// because a model or a profile can replace an image, such as with a smaller one.
+    ///
+    /// In a prompt without text, the content of images with IDs from the app must match too,
+    /// and a search through several entries must start with the last one,
     /// because the app can give an image to several prompts, or one ID to several images.
-    /// So its content must match too, and a search through several entries must start with the last one.
     func matchesTranscriptOccurrence(
         _ segments: [Transcript.Segment],
         occurrenceID: String
     ) -> Bool {
         guard components.count == segments.count else { return false }
-        return zip(components, segments).enumerated().allSatisfy { index, pair in
-            if case (.image(let callerID?, let content), let segment) = pair {
-                guard let image = try? content.makeAttachment() else { return false }
-                return segment.attachment == .init(id: callerID, content: .image(image))
+        var hasText = false
+        var hasOwnImages = true
+        for (index, (component, segment)) in zip(components, segments).enumerated() {
+            let hasOccurrenceID =
+                segment.id == Self.transcriptSegmentID(occurrenceID: occurrenceID, index: index)
+            switch (component, segment.attachment) {
+            case (.text, _):
+                guard hasOccurrenceID else { return false }
+                hasText = true
+            case (.image(let callerID?, let content), let attachment?):
+                if hasOwnImages {
+                    let image = try? content.makeAttachment()
+                    hasOwnImages = image.map { .init(id: callerID, content: .image($0)) } == attachment
+                }
+            case (.image(nil, _), _?):
+                if !hasOccurrenceID { hasOwnImages = false }
+            case (.image, nil):
+                return false
             }
-            return pair.1.id == Self.transcriptSegmentID(occurrenceID: occurrenceID, index: index)
         }
+        return hasText || hasOwnImages
     }
 
     private static func transcriptSegmentID(occurrenceID: String, index: Int) -> String {

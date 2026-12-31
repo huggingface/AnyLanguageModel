@@ -159,6 +159,37 @@ struct PromptAttachmentTests {
         #expect(prompt.matchesTranscriptOccurrence([.image(image)], occurrenceID: "turn"))
         #expect(!prompt.matchesTranscriptOccurrence([.image(other)], occurrenceID: "turn"))
         #expect(!prompt.matchesTranscriptOccurrence([.text(.init(id: "photo", content: ""))], occurrenceID: "turn"))
+
+        // An earlier prompt with text, or with an attachment, isn't this one.
+        let text = AnyLanguageModel.Transcript.TextSegment(id: "turn.0", content: "Hello")
+        #expect(!prompt.matchesTranscriptOccurrence([.text(text)], occurrenceID: "turn"))
+        let attachment = AnyLanguageModel.Transcript.ImageSegment(id: "turn.0", url: imageURL)
+        #expect(!prompt.matchesTranscriptOccurrence([.image(attachment)], occurrenceID: "turn"))
+    }
+
+    /// The text identifies the prompt, so a model or a profile can replace the image beside it.
+    @Test func aPromptWithTextMatchesAnyImageBesideItsText() throws {
+        typealias Segment = AnyLanguageModel.Transcript.Segment
+        let prompt = AnyLanguageModel.Prompt {
+            "One"
+            AnyLanguageModel.Attachment(imageURL: imageURL)
+        }
+        let text = Segment.text(.init(id: "turn.0", content: "One"))
+        let earlierText = Segment.text(.init(id: "earlier.0", content: "One"))
+        let other = Segment.attachment(
+            .init(id: "photo", content: .image(.init(imageData: testImageData, mimeType: "image/png")))
+        )
+
+        #expect(prompt.matchesTranscriptOccurrence([text, other], occurrenceID: "turn"))
+        #expect(!prompt.matchesTranscriptOccurrence([earlierText, other], occurrenceID: "turn"))
+        #expect(!prompt.matchesTranscriptOccurrence([text, text], occurrenceID: "turn"))
+        #expect(!prompt.matchesTranscriptOccurrence([text], occurrenceID: "turn"))
+
+        // Without text, only the ID of the segment identifies an attachment in a prompt.
+        let imageOnly = AnyLanguageModel.Prompt { AnyLanguageModel.Attachment(imageURL: imageURL) }
+        let own = try imageOnly.makeTranscriptSegments(occurrenceID: "turn")
+        #expect(imageOnly.matchesTranscriptOccurrence(own, occurrenceID: "turn"))
+        #expect(!imageOnly.matchesTranscriptOccurrence([other], occurrenceID: "turn"))
     }
 
     @Test func ordinaryToolReturnsOrderedImageSegments() async throws {
@@ -456,6 +487,61 @@ struct PromptAttachmentTests {
             #expect(bridge.promptTexts.withLock { $0.last } == ["One", "Two", "", ""])
         }
 
+        /// A model can download a web image and give its own prompt to the model that it wraps.
+        @available(macOS 27, iOS 27, visionOS 27, *)
+        @available(*, deprecated)
+        @Test(arguments: SessionKind.allCases, [false, true])
+        func aModelThatReplacesTheImageSendsThePromptOnce(kind: SessionKind, streaming: Bool) async throws {
+            let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".png")
+            try testImageData.write(to: file)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let web = AnyLanguageModel.Transcript.ImageSegment(
+                url: try #require(URL(string: "https://example.com/image.png"))
+            )
+            let bridge = BridgeModel()
+            let model = DownloadingModel(base: AnyLanguageModel.FoundationLanguageModel(bridge), file: file)
+            let session = kind.session(model: model)
+
+            let reply =
+                streaming
+                ? try await session.streamResponse(to: "One", image: web).collect().content
+                : try await session.respond(to: "One", image: web).content
+
+            #expect(reply == "prompts:1 images:1 right:0")
+            #expect(bridge.promptTexts.withLock { $0 } == [["One"]])
+        }
+
+        /// A profile's body can write a smaller image with the same ID to the history.
+        @available(macOS 27, iOS 27, visionOS 27, *)
+        @available(*, deprecated)
+        @Test(arguments: [false, true])
+        func aProfileThatReplacesTheImageSendsThePromptOnce(streaming: Bool) async throws {
+            let image = AnyLanguageModel.Transcript.ImageSegment(
+                id: "photo",
+                data: testImageData + Data(count: 8),
+                mimeType: "image/png"
+            )
+            let smaller = AnyLanguageModel.Transcript.ImageAttachment(imageData: testImageData, mimeType: "image/png")
+            let bridge = BridgeModel()
+            let edits = Locked(0)
+            let session = AnyLanguageModel.LanguageModelSession(
+                profile: ImageReplacingProfile(
+                    model: AnyLanguageModel.FoundationLanguageModel(bridge),
+                    image: smaller,
+                    edits: edits
+                )
+            )
+
+            let reply =
+                streaming
+                ? try await session.streamResponse(to: "One", image: image).collect().content
+                : try await session.respond(to: "One", image: image).content
+
+            #expect(edits.withLock { $0 } > 0)
+            #expect(reply == "prompts:1 images:1 right:0")
+            #expect(bridge.promptTexts.withLock { $0 } == [["One"]])
+        }
+
         /// The image of the current prompt isn't left out without an error.
         @available(macOS 27, iOS 27, visionOS 27, *)
         @available(*, deprecated)
@@ -608,6 +694,82 @@ private struct BriefProfile: AnyLanguageModel.LanguageModelSession.DynamicProfil
     var body: some AnyLanguageModel.LanguageModelSession.DynamicProfile {
         AnyLanguageModel.LanguageModelSession.Profile { AnyLanguageModel.Instructions("Be brief.") }
             .model(model)
+    }
+}
+
+/// Replaces the image of each prompt in the session's history, and counts the replacements.
+private struct ImageReplacingProfile: AnyLanguageModel.LanguageModelSession.DynamicProfile {
+    let model: any AnyLanguageModel.LanguageModel
+    let image: AnyLanguageModel.Transcript.ImageAttachment
+    let edits: Locked<Int>
+
+    var body: some AnyLanguageModel.LanguageModelSession.DynamicProfile {
+        let _ = replaceImages()
+        AnyLanguageModel.LanguageModelSession.Profile { AnyLanguageModel.Instructions("Be brief.") }
+            .model(model)
+    }
+
+    private func replaceImages() {
+        guard let properties = SessionPropertyBinding.values else { return }
+        let history = properties.history.map { entry -> AnyLanguageModel.Transcript.Entry in
+            guard case .prompt(var prompt) = entry else { return entry }
+            prompt.segments = prompt.segments.map { segment in
+                guard let attachment = segment.attachment else { return segment }
+                edits.withLock { $0 += 1 }
+                return .attachment(.init(id: attachment.id, content: .image(image)))
+            }
+            return .prompt(prompt)
+        }
+        properties.history = AnyLanguageModel.Transcript.HistoryView(history)
+    }
+}
+
+/// Gives the model that it wraps a prompt with a local file in place of the image.
+private struct DownloadingModel: AnyLanguageModel.LanguageModel {
+    typealias UnavailableReason = Never
+
+    let base: any AnyLanguageModel.LanguageModel
+    let file: URL
+
+    var availability: AnyLanguageModel.Availability<Never> { .available }
+
+    private var prompt: AnyLanguageModel.Prompt {
+        AnyLanguageModel.Prompt {
+            "One"
+            AnyLanguageModel.Attachment(imageURL: file)
+        }
+    }
+
+    func respond<Content: AnyLanguageModel.Generable>(
+        within session: AnyLanguageModel.LanguageModelSession,
+        to _: AnyLanguageModel.Prompt,
+        generating type: Content.Type,
+        includeSchemaInPrompt: Bool,
+        options: AnyLanguageModel.GenerationOptions
+    ) async throws -> AnyLanguageModel.LanguageModelSession.Response<Content> {
+        try await base.respond(
+            within: session,
+            to: prompt,
+            generating: type,
+            includeSchemaInPrompt: includeSchemaInPrompt,
+            options: options
+        )
+    }
+
+    func streamResponse<Content: AnyLanguageModel.Generable>(
+        within session: AnyLanguageModel.LanguageModelSession,
+        to _: AnyLanguageModel.Prompt,
+        generating type: Content.Type,
+        includeSchemaInPrompt: Bool,
+        options: AnyLanguageModel.GenerationOptions
+    ) -> sending AnyLanguageModel.LanguageModelSession.ResponseStream<Content> {
+        base.streamResponse(
+            within: session,
+            to: prompt,
+            generating: type,
+            includeSchemaInPrompt: includeSchemaInPrompt,
+            options: options
+        )
     }
 }
 
