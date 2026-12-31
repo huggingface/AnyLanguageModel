@@ -11,8 +11,12 @@ import HTTPTypes
 /// A caller can read an error response's status, headers and body,
 /// for example to wait as its `Retry-After` header says.
 ///
+/// A request that is too long for the model throws
+/// ``LanguageModelSession/GenerationError/exceededContextWindowSize(_:)`` instead,
+/// with the response's status and the provider's code and message in its description.
+///
 /// A request that fails on the way, such as one the network drops, throws the transport's own
-/// error instead: `URLError` from a URL session, or `HTTPClientError` from AsyncHTTPClient.
+/// error: `URLError` from a URL session, or `HTTPClientError` from AsyncHTTPClient.
 /// So does a cancelled request.
 ///
 /// - Note: This API is exclusive to AnyLanguageModel
@@ -150,7 +154,8 @@ extension HTTPTransport {
                 for try await event in body.bytes.events {
                     guard let data = event.data.data(using: .utf8) else { continue }
                     if let failure = try? decoder.decode(ProviderErrorEvent.self, from: data), failure.isError {
-                        throw HTTPTransportError(kind: .providerError, response: response, body: data)
+                        let error = HTTPTransportError(kind: .providerError, response: response, body: data)
+                        throw error.asContextSizeError ?? error
                     }
                     if let decoded = try? decoder.decode(T.self, from: data) {
                         continuation.yield(decoded)
@@ -204,10 +209,12 @@ extension HTTPTransport {
         }
     }
 
-    /// A response that isn't a success fails with what its body says.
+    /// A response that isn't a success fails with what its body says,
+    /// which is a context-size error if the request is too long for the model.
     private static func validate(_ response: HTTPResponse, _ body: HTTPResponseBody) async throws {
         guard response.status.kind == .successful else {
-            throw HTTPTransportError(kind: .httpError, response: response, body: try await body.collect())
+            let error = HTTPTransportError(kind: .httpError, response: response, body: try await body.collect())
+            throw error.asContextSizeError ?? error
         }
     }
 }

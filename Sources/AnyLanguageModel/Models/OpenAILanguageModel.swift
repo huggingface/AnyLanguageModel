@@ -789,7 +789,8 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             let toolCalls = extractToolCallsFromOutput(resp.output)
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
             if resp.status == "failed" {
-                throw OpenAILanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
+                throw resp.error?.asContextSizeError(errorType: resp.errorType?.stringValue)
+                    ?? OpenAILanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
             }
             if type != String.self {
                 structuredText = structuredResponseText(outputText: resp.outputText, output: resp.output)
@@ -1079,10 +1080,11 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     break responseEvents
                                 case .failed(let response):
                                     state.usage.merge(response?.usage?.reportedUsage)
-                                    throw OpenAILanguageModelError.streamFailed(
-                                        code: response?.error?.code,
-                                        message: response?.error?.message
-                                    )
+                                    throw response?.error?.asContextSizeError(errorType: response?.errorType)
+                                        ?? OpenAILanguageModelError.streamFailed(
+                                            code: response?.error?.code,
+                                            message: response?.error?.message
+                                        )
                                 case .ignored:
                                     break
                                 }
@@ -1659,6 +1661,8 @@ private enum Responses {
         let output: [JSONValue]?
         let usage: ResponsesUsage?
         let error: ResponseStreamFailure?
+        /// OpenRouter's own code for the error.
+        let errorType: JSONValue?
         let outputText: String?
         let finishReason: String?
         let status: String?
@@ -1673,6 +1677,7 @@ private enum Responses {
             case outputText = "output_text"
             case finishReason = "finish_reason"
             case error = "error"
+            case errorType = "error_type"
             case status
             case incompleteDetails = "incomplete_details"
         }
@@ -2633,6 +2638,9 @@ public enum OpenAILanguageModelError: LocalizedError {
 
     /// The Responses API sent a `response.failed` event while streaming,
     /// or a response with the status `failed`.
+    ///
+    /// A request that is too long for the model throws
+    /// ``LanguageModelSession/GenerationError/exceededContextWindowSize(_:)`` instead.
     ///
     /// - Parameters:
     ///   - code: The error code from the failed response, if the server sent one.

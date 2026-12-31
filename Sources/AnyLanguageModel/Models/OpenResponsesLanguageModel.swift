@@ -672,10 +672,11 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 break responseEvents
                             case .failed(let response):
                                 state.usage.merge(response?.usage?.reportedUsage)
-                                throw OpenResponsesLanguageModelError.streamFailed(
-                                    code: response?.error?.code,
-                                    message: response?.error?.message
-                                )
+                                throw response?.error?.asContextSizeError(errorType: response?.errorType)
+                                    ?? OpenResponsesLanguageModelError.streamFailed(
+                                        code: response?.error?.code,
+                                        message: response?.error?.message
+                                    )
                             case .ignored:
                                 break
                             }
@@ -833,7 +834,11 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
             let toolCalls = extractToolCallsFromOutput(resp.output)
             roundText = extractResponseText(outputText: resp.outputText, output: resp.output) ?? ""
             if resp.status == "failed" {
-                throw OpenResponsesLanguageModelError.streamFailed(code: resp.error?.code, message: resp.error?.message)
+                throw resp.error?.asContextSizeError(errorType: resp.errorType?.stringValue)
+                    ?? OpenResponsesLanguageModelError.streamFailed(
+                        code: resp.error?.code,
+                        message: resp.error?.message
+                    )
             }
             if type != String.self {
                 structuredText = structuredResponseText(outputText: resp.outputText, output: resp.output)
@@ -1082,6 +1087,8 @@ private enum OpenResponsesAPI {
         let usage: ResponsesUsage?
         let outputText: String?
         let error: ResponseStreamFailure?
+        /// OpenRouter's own code for the error.
+        let errorType: JSONValue?
         let status: String?
         let incompleteDetails: ResponsesIncompleteDetails?
 
@@ -1093,6 +1100,7 @@ private enum OpenResponsesAPI {
             case usage
             case outputText = "output_text"
             case error
+            case errorType = "error_type"
             case status
             case incompleteDetails = "incomplete_details"
         }
@@ -1532,6 +1540,9 @@ public enum OpenResponsesLanguageModelError: LocalizedError, Sendable {
 
     /// The server sent a `response.failed` event while streaming,
     /// or a response with the status `failed`.
+    ///
+    /// A request that is too long for the model throws
+    /// ``LanguageModelSession/GenerationError/exceededContextWindowSize(_:)`` instead.
     ///
     /// - Parameters:
     ///   - code: The error code from the failed response, if the server sent one.
