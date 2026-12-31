@@ -481,38 +481,127 @@ struct PromptAttachmentTests {
             #expect(bridge.promptTexts.withLock { $0 } == [["One"]])
         }
 
-        /// A profile's body can write a smaller image with the same ID to the history.
+        /// How a request gives an image, of 2 by 3 pixels unless it's on the web.
+        enum ImageRequest: CaseIterable, Sendable {
+            case image, imageWithoutText, webImage, attachment
+        }
+
+        /// What a profile writes to the history in place of the prompt.
+        enum PromptEdit: CaseIterable, Sendable {
+            /// An image of one pixel with the ID of the image.
+            case image
+            /// That image, and a new text segment.
+            case imageAndText
+            /// A text segment with the ID of the image.
+            case textForImage
+        }
+
+        /// The model gets what the profile wrote, and not the image that the profile replaced.
         @available(macOS 27, iOS 27, visionOS 27, *)
-        @Test(arguments: [false, true])
-        func aProfileThatReplacesTheImageSendsThePromptOnce(streaming: Bool) async throws {
-            let image = AnyLanguageModel.Transcript.ImageSegment(
-                id: "photo",
-                data: testImageData + Data(count: 8),
-                mimeType: "image/png"
+        @Test(arguments: ImageRequest.allCases, PromptEdit.allCases)
+        func aProfileThatReplacesTheImageSendsOnlyTheReplacement(request: ImageRequest, edit: PromptEdit) async throws {
+            let segments = try AnyLanguageModel.Prompt { AnyLanguageModel.Attachment(try image()) }
+                .makeTranscriptSegments()
+            guard case .image(var original)? = segments.first else {
+                Issue.record("The prompt has no image")
+                return
+            }
+            original.id = "photo"
+            let web = AnyLanguageModel.Transcript.ImageSegment(
+                url: try #require(URL(string: "https://example.com/image.png"))
             )
-            let smaller = AnyLanguageModel.Transcript.ImageSegment(
+            let attachment = try AnyLanguageModel.Prompt {
+                "One"
+                AnyLanguageModel.Attachment(try image())
+            }
+            var texts = [request == .imageWithoutText ? "" : "One"]
+            switch edit {
+            case .image: break
+            case .imageAndText: texts = [request == .imageWithoutText ? "" : "Edited"]
+            case .textForImage: texts[0] += "Removed"
+            }
+
+            for (editsInBody, streaming) in [(true, false), (true, true), (false, false), (false, true)] {
+                let bridge = BridgeModel()
+                let session = AnyLanguageModel.LanguageModelSession(
+                    profile: PromptEditingProfile(
+                        model: AnyLanguageModel.FoundationLanguageModel(bridge),
+                        editsInBody: editsInBody
+                    ) { segment in
+                        switch (segment, edit) {
+                        case (.image(let image), .textForImage):
+                            .text(.init(id: image.id, content: "Removed"))
+                        case (.image(let image), _):
+                            .image(.init(id: image.id, data: testImageData, mimeType: "image/png"))
+                        case (.text, .imageAndText):
+                            .text(.init(content: "Edited"))
+                        default:
+                            segment
+                        }
+                    }
+                )
+                switch (request, streaming) {
+                case (.image, false): _ = try await session.respond(to: "One", image: original)
+                case (.image, true): _ = try await session.streamResponse(to: "One", image: original).collect()
+                case (.imageWithoutText, false): _ = try await session.respond(to: "", image: original)
+                case (.imageWithoutText, true):
+                    _ = try await session.streamResponse(to: "", image: original).collect()
+                case (.webImage, false): _ = try await session.respond(to: "One", image: web)
+                case (.webImage, true): _ = try await session.streamResponse(to: "One", image: web).collect()
+                case (.attachment, false): _ = try await session.respond(to: attachment)
+                case (.attachment, true): _ = try await session.streamResponse(to: attachment).collect()
+                }
+
+                #expect(bridge.promptTexts.withLock { $0 } == [texts], "\(editsInBody) \(streaming)")
+                #expect(
+                    bridge.imageWidths.withLock { $0 } == [edit == .textForImage ? [] : [1]],
+                    "\(editsInBody) \(streaming)"
+                )
+            }
+        }
+
+        /// A profile that doesn't change the prompt sends the original image.
+        @available(macOS 27, iOS 27, visionOS 27, *)
+        @Test func aProfileThatWritesTheSameHistorySendsTheImage() async throws {
+            let bridge = BridgeModel()
+            let session = AnyLanguageModel.LanguageModelSession(
+                profile: PromptEditingProfile(
+                    model: AnyLanguageModel.FoundationLanguageModel(bridge),
+                    editsInBody: true
+                ) { $0 }
+            )
+            let prompt = try AnyLanguageModel.Prompt {
+                "One"
+                AnyLanguageModel.Attachment(try image())
+            }
+            _ = try await session.respond(to: prompt)
+            #expect(bridge.promptTexts.withLock { $0 } == [["One"]])
+            #expect(bridge.imageWidths.withLock { $0 } == [[2]])
+        }
+
+        /// The history can then have an equal prompt of an earlier turn, which isn't the current one.
+        @available(macOS 27, iOS 27, visionOS 27, *)
+        @Test func aProfileThatRemovesARepeatedPromptKeepsTheEarlierTurn() async throws {
+            let image = AnyLanguageModel.Transcript.ImageSegment(
                 id: "photo",
                 data: testImageData,
                 mimeType: "image/png"
             )
             let bridge = BridgeModel()
-            let edits = Locked(0)
             let session = AnyLanguageModel.LanguageModelSession(
-                profile: ImageReplacingProfile(
-                    model: AnyLanguageModel.FoundationLanguageModel(bridge),
-                    image: smaller,
-                    edits: edits
-                )
+                profile: AnyLanguageModel.LanguageModelSession.Profile { AnyLanguageModel.Instructions("Be brief.") }
+                    .model(AnyLanguageModel.FoundationLanguageModel(bridge))
+                    .onPrompt { prompt in
+                        guard let properties = SessionPropertyBinding.values, properties.history.count > 1 else {
+                            return
+                        }
+                        properties.history = .init(properties.history.filter { $0.id != prompt.id })
+                    }
             )
+            _ = try await session.respond(to: "", image: image)
+            _ = try await session.respond(to: "", image: image)
 
-            let reply =
-                streaming
-                ? try await session.streamResponse(to: "One", image: image).collect().content
-                : try await session.respond(to: "One", image: image).content
-
-            #expect(edits.withLock { $0 } > 0)
-            #expect(reply == "prompts:1 images:1 right:0")
-            #expect(bridge.promptTexts.withLock { $0 } == [["One"]])
+            #expect(bridge.entryKinds.withLock { $0 } == [["prompt"], ["prompt", "response", "prompt"]])
         }
 
         /// The image of the current prompt isn't left out without an error.
@@ -585,6 +674,10 @@ struct PromptAttachmentTests {
             var callsTools = false
             /// The text of each prompt in each request.
             let promptTexts = Locked<[[String]]>([])
+            /// The width of each image in each request's prompts.
+            let imageWidths = Locked<[[Int]]>([])
+            /// The kinds of each request's entries, without its instructions.
+            let entryKinds = Locked<[[String]]>([])
             var capabilities: FoundationModels.LanguageModelCapabilities {
                 .init([.vision, .toolCalling])
             }
@@ -640,6 +733,16 @@ struct PromptAttachmentTests {
                         return image
                     }
                 }
+                model.imageWidths.withLock { $0.append(images.map(\.cgImage.width)) }
+                let kinds = request.transcript.compactMap { entry -> String? in
+                    switch entry {
+                    case .instructions: nil
+                    case .prompt: "prompt"
+                    case .response: "response"
+                    default: "other"
+                    }
+                }
+                model.entryKinds.withLock { $0.append(kinds) }
                 let right = images.count { $0.orientation == .right }
                 await channel.send(
                     .response(
@@ -669,30 +772,30 @@ private struct BriefProfile: AnyLanguageModel.LanguageModelSession.DynamicProfil
     }
 }
 
-/// Replaces the image of each prompt in the session's history, and counts the replacements.
-private struct ImageReplacingProfile: AnyLanguageModel.LanguageModelSession.DynamicProfile {
+/// Replaces the segments of each prompt in the session's history, from its body or when a prompt arrives.
+private struct PromptEditingProfile: AnyLanguageModel.LanguageModelSession.DynamicProfile {
     let model: any AnyLanguageModel.LanguageModel
-    let image: AnyLanguageModel.Transcript.ImageSegment
-    let edits: Locked<Int>
+    let editsInBody: Bool
+    let replacement: @Sendable (AnyLanguageModel.Transcript.Segment) -> AnyLanguageModel.Transcript.Segment
 
     var body: some AnyLanguageModel.LanguageModelSession.DynamicProfile {
-        let _ = replaceImages()
+        let _ = editsInBody ? editHistory() : ()
         AnyLanguageModel.LanguageModelSession.Profile { AnyLanguageModel.Instructions("Be brief.") }
             .model(model)
+            .onPrompt { _ in
+                if !editsInBody { editHistory() }
+            }
     }
 
-    private func replaceImages() {
+    private func editHistory() {
         guard let properties = SessionPropertyBinding.values else { return }
-        let history = properties.history.map { entry -> AnyLanguageModel.Transcript.Entry in
-            guard case .prompt(var prompt) = entry else { return entry }
-            prompt.segments = prompt.segments.map { segment in
-                guard case .image = segment else { return segment }
-                edits.withLock { $0 += 1 }
-                return .image(image)
+        properties.history = AnyLanguageModel.Transcript.HistoryView(
+            properties.history.map { entry in
+                guard case .prompt(var prompt) = entry else { return entry }
+                prompt.segments = prompt.segments.map(replacement)
+                return .prompt(prompt)
             }
-            return .prompt(prompt)
-        }
-        properties.history = AnyLanguageModel.Transcript.HistoryView(history)
+        )
     }
 }
 

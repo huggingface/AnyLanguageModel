@@ -342,6 +342,14 @@ public final class LanguageModelSession: @unchecked Sendable {
         return resolution.context
     }
 
+    /// The prompt entry that this session recorded for its profile request in progress, if any.
+    ///
+    /// The profile can change the entry in the history, which keeps its ID.
+    nonisolated var recordedProfilePrompt: Transcript.Prompt? {
+        guard let prepared = ProfileRequestBinding.prepared, prepared.session === self else { return nil }
+        return prepared.prompt
+    }
+
     nonisolated func toolRoundLimit(for provider: String, options: GenerationOptions) -> ToolRoundLimit {
         guard let prepared = ProfileRequestBinding.prepared,
             prepared.session === self
