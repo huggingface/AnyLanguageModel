@@ -604,13 +604,19 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             )
                         var toolCalls: [OpenResponsesToolCall] = []
                         var refusal = ResponsesStreamRefusal()
+                        var streamedText = ResponsesStreamText()
                         var cutOffReason: String?
                         responseEvents: for try await event in events {
                             switch event {
                             case .outputTextDelta(let delta):
-                                state.text += delta
+                                state.text += delta.text
+                                if type != String.self {
+                                    streamedText.append(delta)
+                                    state.answer = streamedText.answerSoFar
+                                }
                                 let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                 if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                    state.hasRoundSnapshot = true
                                     continuation.yield(snapshot)
                                 }
                             case .refusalDelta(let delta):
@@ -652,8 +658,19 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                 {
                                     state.text = completedText
                                 }
+                                if type != String.self {
+                                    // The text of a tool round goes with its calls, so it stays whole.
+                                    state.answer =
+                                        toolCalls.isEmpty
+                                        ? streamedText.answer(
+                                            outputText: response?.outputText,
+                                            output: response?.output
+                                        )
+                                        : nil
+                                }
                                 let metadata = responseContentMetadata(state.responseText, roundText: state.text)
                                 if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                    state.hasRoundSnapshot = true
                                     continuation.yield(snapshot)
                                 }
                                 break responseEvents
@@ -674,10 +691,13 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             generating: type,
                             provider: "Open Responses",
                             cutOffReason: cutOffReason,
-                            text: state.text,
+                            text: state.answer ?? state.text,
                             hasToolCalls: !toolCalls.isEmpty
                         )
-                        guard !toolCalls.isEmpty else { break }
+                        guard !toolCalls.isEmpty else {
+                            try state.requireContent()
+                            break
+                        }
                         try Task.checkCancellation()
                         try session.recordToolRound(toolRounds, completed: state.entries)
                         let (callsEntry, resolution) = try await resolveToolCalls(
@@ -1463,7 +1483,7 @@ private func resolveToolCalls(
 // MARK: - Streaming events
 
 private enum OpenResponsesStreamEvent: Decodable, Sendable {
-    case outputTextDelta(String)
+    case outputTextDelta(ResponsesTextDelta)
     case refusalDelta(String)
     case refusalDone(String)
     case completed(OpenResponsesAPI.Response?, isIncomplete: Bool)
@@ -1475,7 +1495,7 @@ private enum OpenResponsesStreamEvent: Decodable, Sendable {
         let type = try c.decodeIfPresent(String.self, forKey: .type)
         switch type {
         case "response.output_text.delta":
-            self = .outputTextDelta(try c.decode(String.self, forKey: .delta))
+            self = .outputTextDelta(try ResponsesTextDelta(from: decoder))
         case "response.refusal.delta":
             if let delta = try c.decodeIfPresent(String.self, forKey: .delta) {
                 self = .refusalDelta(delta)
