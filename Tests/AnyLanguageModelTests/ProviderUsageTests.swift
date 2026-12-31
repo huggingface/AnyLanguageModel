@@ -605,7 +605,7 @@ import Testing
                     || (provider == .anthropic && mimeType == "image/gif")
                 let segments: [Transcript.Segment] = [
                     .text(.init(content: "before")),
-                    .image(.init(data: testImageData, mimeType: mimeType)),
+                    .attachment(.init(content: .image(.init(imageData: testImageData, mimeType: mimeType)))),
                     .text(.init(content: "after")),
                 ]
                 let session = provider.makeSession(tools: [WeatherTool()])
@@ -655,7 +655,7 @@ import Testing
                     Issue.record("Wire placeholder must not replace the canonical image")
                     continue
                 }
-                #expect(image.source == .data(testImageData, mimeType: mimeType))
+                #expect(image.attachment == .init(imageData: testImageData, mimeType: mimeType))
             }
         }
 
@@ -764,7 +764,9 @@ import Testing
         /// so an image becomes a placeholder at its position.
         @Test(arguments: [Provider.chat, .responses, .openResponses], [false, true])
         func textOnlyToolOutputsUseImagePlaceholder(_ provider: Provider, _ streaming: Bool) async throws {
-            let image = Transcript.Segment.image(.init(data: testImageData, mimeType: "image/png"))
+            let image = Transcript.Segment.attachment(
+                .init(content: .image(.init(imageData: testImageData, mimeType: "image/png")))
+            )
             for (segments, expected) in [
                 ([.text(.init(content: "before")), image, .text(.init(content: "after"))], "before\n<image>\nafter"),
                 ([image], "<image>"),
@@ -836,7 +838,11 @@ import Testing
                         .init([.init(id: "call_1", toolName: "getWeather", arguments: GeneratedContent("Paris"))])
                     ),
                     .toolOutput(
-                        .init(id: "call_1", toolName: "getWeather", segments: [.image(.init(source: .url(url)))])
+                        .init(
+                            id: "call_1",
+                            toolName: "getWeather",
+                            segments: [.attachment(.init(content: .image(.init(imageURL: url))))]
+                        )
                     ),
                 ])
                 let archived = try JSONEncoder().encode(transcript)
@@ -883,7 +889,13 @@ import Testing
                 .appendingPathComponent(UUID().uuidString).appendingPathExtension("png")
             let transcript = Transcript(entries: [
                 .toolCalls(.init([.init(id: "call_1", toolName: "getWeather", arguments: GeneratedContent("Paris"))])),
-                .toolOutput(.init(id: "call_1", toolName: "getWeather", segments: [.image(.init(source: .url(url)))])),
+                .toolOutput(
+                    .init(
+                        id: "call_1",
+                        toolName: "getWeather",
+                        segments: [.attachment(.init(content: .image(.init(imageURL: url))))]
+                    )
+                ),
             ])
             do {
                 _ = try await provider.makeSession(transcript: transcript).respond(to: "Review the image")
@@ -900,7 +912,11 @@ import Testing
             UsageURLProtocol.reset()
             UsageURLProtocol.enqueue(json: try Self.json(provider.response()))
             let transcript = Transcript(entries: [
-                .prompt(.init(segments: [.image(.init(data: testImageData, mimeType: "image/tiff"))]))
+                .prompt(
+                    .init(segments: [
+                        .attachment(.init(content: .image(.init(imageData: testImageData, mimeType: "image/tiff"))))
+                    ])
+                )
             ])
             _ = try await provider.makeSession(transcript: transcript).respond(to: "Review the image")
             let body = try #require(UsageURLProtocol.recordedBodies.first)
@@ -931,7 +947,7 @@ import Testing
                     Issue.record("Missing image in Tool output")
                     return
                 }
-                #expect(image.source == .data(testImageData, mimeType: mimeType))
+                #expect(image.attachment == .init(imageData: testImageData, mimeType: mimeType))
                 do { try FileManager.default.removeItem(at: url) } catch { Issue.record(error) }
             }
         }

@@ -173,10 +173,10 @@ import Testing
             let model = try await getModel()
             let session = LanguageModelSession(model: model)
             do {
-                _ = try await session.respond(
-                    to: "Describe this image",
-                    image: .init(url: testImageURL)
-                )
+                _ = try await session.respond {
+                    "Describe this image"
+                    Attachment(imageURL: testImageURL)
+                }
                 Issue.record("Expected error when image segments are present")
             } catch {
                 // CoreMLUnsupportedFeatureError is a private struct, so we just check that an error is thrown
@@ -189,10 +189,10 @@ import Testing
             let model = try await getModel()
             let session = LanguageModelSession(model: model)
             do {
-                _ = try await session.respond(
-                    to: "Describe this image",
-                    image: .init(data: testImageData, mimeType: "image/jpeg")
-                )
+                _ = try await session.respond {
+                    "Describe this image"
+                    Attachment(imageData: testImageData, mimeType: "image/jpeg")
+                }
                 Issue.record("Expected error when image segments are present")
             } catch {
                 // CoreMLUnsupportedFeatureError is a private struct, so we just check that an error is thrown

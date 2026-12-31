@@ -1530,7 +1530,7 @@ private func convertSegmentsToAnthropicContent(
         case .structure(let s):
             blocks.append(.text(AnthropicText(text: s.content.jsonString)))
         case .image(let img):
-            switch img.source {
+            switch img.attachment.source {
             case .url(let url):
                 if url.isFileURL {
                     let mimeType: String

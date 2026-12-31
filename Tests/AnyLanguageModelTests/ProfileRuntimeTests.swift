@@ -706,6 +706,7 @@ struct DynamicProfileTests {
 
     private enum UsageFailure: Error { case failed }
 
+    @available(*, deprecated)
     @Test(arguments: UsageEntryPoint.allCases, [false, true])
     func profileCountsEachRequestBeforeResponseCompletes(entryPoint: UsageEntryPoint, fails: Bool) async throws {
         let usage = LanguageModelSession.Usage(
@@ -746,6 +747,7 @@ struct DynamicProfileTests {
         #expect(!session.isResponding)
     }
 
+    @available(*, deprecated)
     @Test(arguments: UsageEntryPoint.allCases, [false, true])
     func aStreamDoesNotReportUsageToItsSurroundingResponse(entryPoint: UsageEntryPoint, profile: Bool) async throws {
         let usage = LanguageModelSession.Usage(

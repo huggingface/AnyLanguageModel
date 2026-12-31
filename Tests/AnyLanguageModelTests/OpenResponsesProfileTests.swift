@@ -25,6 +25,7 @@ import Testing
             try await providerProfileCanSwitchModelForToolContinuation(provider, streaming)
         }
 
+        @available(*, deprecated)
         @Test(arguments: [Provider.openResponses], [false, true])
         func openResponsesSchemaPromptHandoff(_ provider: Provider, _ streaming: Bool) async throws {
             try await modelHandoffsRestoreOriginalSchemaPromptOption(provider, streaming)

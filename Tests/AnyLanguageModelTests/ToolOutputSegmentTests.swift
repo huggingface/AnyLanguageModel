@@ -76,7 +76,7 @@ struct ToolOutputSegmentTests {
             Issue.record("Expected an image segment")
             return
         }
-        #expect(image.source == .data(data, mimeType: mimeType))
+        #expect(image.attachment == .init(imageData: data, mimeType: mimeType))
     }
 }
 

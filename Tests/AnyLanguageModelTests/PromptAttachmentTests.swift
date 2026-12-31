@@ -15,7 +15,7 @@ import Testing
 struct PromptAttachmentTests {
     private enum SegmentPayload: Equatable {
         case text(String)
-        case image(AnyLanguageModel.Transcript.ImageSegment.Source)
+        case image(AnyLanguageModel.Transcript.ImageAttachment)
     }
 
     private let imageURL = URL(fileURLWithPath: "/tmp/attachment-fixture.png")
@@ -28,7 +28,7 @@ struct PromptAttachmentTests {
             case .text(let text):
                 .text(text.content)
             case .image(let image):
-                .image(image.source)
+                .image(image.attachment)
             case .structure:
                 nil
             }
@@ -82,9 +82,9 @@ struct PromptAttachmentTests {
         let combined = try composed.makeTranscriptSegments()
         #expect(combined.count == 5)
         #expect(Set(combined.map(\.id)).count == combined.count)
-        let sources: [AnyLanguageModel.Transcript.ImageSegment.Source] = combined.compactMap {
+        let images: [AnyLanguageModel.Transcript.ImageAttachment] = combined.compactMap {
             if case .image(let value) = $0 {
-                return value.source
+                return value.attachment
             }
             return nil
         }
@@ -94,7 +94,7 @@ struct PromptAttachmentTests {
             }
             return nil
         }
-        #expect(sources == [.url(imageURL), .url(imageURL)])
+        #expect(images == [.init(imageURL: imageURL), .init(imageURL: imageURL)])
         #expect(texts == ["before", "after\nbefore", "after"])
         #expect(original.description == "before\n<image>\nafter")
         let repeated = try AnyLanguageModel.Prompt([original, original]).makeTranscriptSegments()
@@ -124,6 +124,7 @@ struct PromptAttachmentTests {
 
     /// The transcript has the caller's segments as they are:
     /// two images with one ID in the first prompt, and the first image again in the second.
+    @available(*, deprecated)
     @Test(arguments: [false, true])
     func imageMethodsKeepTheIDsOfTheImages(streaming: Bool) async throws {
         let first = AnyLanguageModel.Transcript.ImageSegment(id: "photo", url: imageURL)
@@ -149,6 +150,7 @@ struct PromptAttachmentTests {
     }
 
     /// Only the images identify a prompt without text, so they must be the same, not only their IDs.
+    @available(*, deprecated)
     @Test func aPromptOfImagesMatchesOnlyTheSameImages() throws {
         let image = AnyLanguageModel.Transcript.ImageSegment(id: "photo", url: imageURL)
         let other = AnyLanguageModel.Transcript.ImageSegment(id: "photo", data: testImageData, mimeType: "image/png")
@@ -163,6 +165,31 @@ struct PromptAttachmentTests {
         #expect(!prompt.matchesTranscriptOccurrence([.text(text)], occurrenceID: "turn"))
         let attachment = AnyLanguageModel.Transcript.ImageSegment(id: "turn.0", url: imageURL)
         #expect(!prompt.matchesTranscriptOccurrence([.image(attachment)], occurrenceID: "turn"))
+    }
+
+    /// The text identifies the prompt, so a model or a profile can replace the image beside it.
+    @Test func aPromptWithTextMatchesAnyImageBesideItsText() throws {
+        typealias Segment = AnyLanguageModel.Transcript.Segment
+        let prompt = AnyLanguageModel.Prompt {
+            "One"
+            AnyLanguageModel.Attachment(imageURL: imageURL)
+        }
+        let text = Segment.text(.init(id: "turn.0", content: "One"))
+        let earlierText = Segment.text(.init(id: "earlier.0", content: "One"))
+        let other = Segment.attachment(
+            .init(id: "photo", content: .image(.init(imageData: testImageData, mimeType: "image/png")))
+        )
+
+        #expect(prompt.matchesTranscriptOccurrence([text, other], occurrenceID: "turn"))
+        #expect(!prompt.matchesTranscriptOccurrence([earlierText, other], occurrenceID: "turn"))
+        #expect(!prompt.matchesTranscriptOccurrence([text, text], occurrenceID: "turn"))
+        #expect(!prompt.matchesTranscriptOccurrence([text], occurrenceID: "turn"))
+
+        // Without text, only the ID of the segment identifies an attachment in a prompt.
+        let imageOnly = AnyLanguageModel.Prompt { AnyLanguageModel.Attachment(imageURL: imageURL) }
+        let own = try imageOnly.makeTranscriptSegments(occurrenceID: "turn")
+        #expect(imageOnly.matchesTranscriptOccurrence(own, occurrenceID: "turn"))
+        #expect(!imageOnly.matchesTranscriptOccurrence([other], occurrenceID: "turn"))
     }
 
     @Test func ordinaryToolReturnsOrderedImageSegments() async throws {
@@ -187,7 +214,7 @@ struct PromptAttachmentTests {
         }
         #expect(before.content == "before")
         #expect(after.content == "after")
-        #expect(image.source == .data(testImageData, mimeType: "image/png"))
+        #expect(image.attachment == .init(imageData: testImageData, mimeType: "image/png"))
         try FileManager.default.removeItem(at: url)
 
         let transcript = AnyLanguageModel.Transcript(entries: [
@@ -220,7 +247,7 @@ struct PromptAttachmentTests {
             Issue.record("Missing image")
             return
         }
-        #expect(image.source == .url(url))
+        #expect(image.attachment == .init(imageURL: url))
     }
 
     #if canImport(CoreGraphics) && canImport(ImageIO)
@@ -247,7 +274,7 @@ struct PromptAttachmentTests {
             }
             let segments = try input.makeTranscriptSegments()
             guard case .image(let segment) = segments.last,
-                case .data(let bytes, let mime) = segment.source
+                case .data(let bytes, let mime) = segment.attachment.source
             else {
                 Issue.record("No encoded image")
                 return
@@ -275,7 +302,7 @@ struct PromptAttachmentTests {
                     AnyLanguageModel.Attachment(try image(), orientation: .right)
                 }.makeTranscriptSegments()
                 guard case .image(let image) = try #require(encoded.first),
-                    case .data(let data, _) = image.source
+                    case .data(let data, _) = image.attachment.source
                 else {
                     Issue.record("Failed to encode the image fixture")
                     return
@@ -384,6 +411,7 @@ struct PromptAttachmentTests {
 
         /// The `image:` and `images:` methods, each streaming or not.
         @available(macOS 27, iOS 27, visionOS 27, *)
+        @available(*, deprecated)
         @Test(arguments: SessionKind.allCases, [false, true])
         func imageMethodsSendThePromptOnce(kind: SessionKind, streaming: Bool) async throws {
             let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".png")
@@ -429,6 +457,7 @@ struct PromptAttachmentTests {
 
         /// The images that repeat an ID or a whole segment each go to the model, and each prompt goes once.
         @available(macOS 27, iOS 27, visionOS 27, *)
+        @available(*, deprecated)
         @Test(arguments: SessionKind.allCases, [false, true])
         func repeatedImagesDoNotRepeatOrDropAPrompt(kind: SessionKind, streaming: Bool) async throws {
             let image = AnyLanguageModel.Transcript.ImageSegment(
@@ -460,6 +489,7 @@ struct PromptAttachmentTests {
 
         /// A model can download a web image and give its own prompt to the model that it wraps.
         @available(macOS 27, iOS 27, visionOS 27, *)
+        @available(*, deprecated)
         @Test(arguments: SessionKind.allCases, [false, true])
         func aModelThatReplacesTheImageSendsThePromptOnce(kind: SessionKind, streaming: Bool) async throws {
             let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".png")
@@ -498,6 +528,7 @@ struct PromptAttachmentTests {
 
         /// The model gets what the profile wrote, and not the image that the profile replaced.
         @available(macOS 27, iOS 27, visionOS 27, *)
+        @available(*, deprecated)
         @Test(arguments: ImageRequest.allCases, PromptEdit.allCases)
         func aProfileThatReplacesTheImageSendsOnlyTheReplacement(request: ImageRequest, edit: PromptEdit) async throws {
             let segments = try AnyLanguageModel.Prompt { AnyLanguageModel.Attachment(try image()) }
@@ -528,14 +559,16 @@ struct PromptAttachmentTests {
                         model: AnyLanguageModel.FoundationLanguageModel(bridge),
                         editsInBody: editsInBody
                     ) { segment in
-                        switch (segment, edit) {
-                        case (.image(let image), .textForImage):
-                            .text(.init(id: image.id, content: "Removed"))
-                        case (.image(let image), _):
-                            .image(.init(id: image.id, data: testImageData, mimeType: "image/png"))
-                        case (.text, .imageAndText):
+                        switch (segment.attachment?.id, edit) {
+                        case (let id?, .textForImage):
+                            .text(.init(id: id, content: "Removed"))
+                        case (let id?, _):
+                            .attachment(
+                                .init(id: id, content: .image(.init(imageData: testImageData, mimeType: "image/png")))
+                            )
+                        case (nil, .imageAndText):
                             .text(.init(content: "Edited"))
-                        default:
+                        case (nil, _):
                             segment
                         }
                     }
@@ -581,6 +614,7 @@ struct PromptAttachmentTests {
 
         /// The history can then have an equal prompt of an earlier turn, which isn't the current one.
         @available(macOS 27, iOS 27, visionOS 27, *)
+        @available(*, deprecated)
         @Test func aProfileThatRemovesARepeatedPromptKeepsTheEarlierTurn() async throws {
             let image = AnyLanguageModel.Transcript.ImageSegment(
                 id: "photo",
@@ -606,6 +640,7 @@ struct PromptAttachmentTests {
 
         /// The image of the current prompt isn't left out without an error.
         @available(macOS 27, iOS 27, visionOS 27, *)
+        @available(*, deprecated)
         @Test(arguments: SessionKind.allCases, [false, true])
         func imageMethodsThrowForAnImageThatFoundationModelsCannotTake(
             kind: SessionKind,

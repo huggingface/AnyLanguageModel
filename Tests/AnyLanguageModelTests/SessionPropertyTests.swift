@@ -72,6 +72,7 @@ struct SessionPropertyTests {
         }
     }
 
+    @available(*, deprecated)
     @Test(arguments: [false, true], [false, true])
     func replacingHistoryDiscardsStaleGenerationCommits(streaming: Bool, images: Bool) async throws {
         let (started, start) = AsyncStream<Void>.makeStream()

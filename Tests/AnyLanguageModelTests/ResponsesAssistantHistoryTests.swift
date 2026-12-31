@@ -779,13 +779,15 @@ struct ResponsesAssistantHistoryTests {
                     assetIDs: [],
                     segments: [
                         .text(.init(content: "Here:")),
-                        .image(.init(data: testImageData, mimeType: "image/png")),
+                        .attachment(.init(content: .image(.init(imageData: testImageData, mimeType: "image/png")))),
                         .structure(.init(source: "Greeting", content: try GeneratedContent(json: #"{"text":"Hi"}"#))),
                     ]
                 )
             ),
             .prompt(.init(segments: [.text(.init(content: "Again."))])),
-            .response(.init(assetIDs: [], segments: [.image(.init(url: testImageURL))])),
+            .response(
+                .init(assetIDs: [], segments: [.attachment(.init(content: .image(.init(imageURL: testImageURL))))])
+            ),
         ])
         let transport = FakeTransport(replies: [try Self.textReply("Bye.", streaming: false)])
         let session = LanguageModelSession(model: builder.makeModel(transport), transcript: transcript)

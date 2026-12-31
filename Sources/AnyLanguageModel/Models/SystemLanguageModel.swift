@@ -754,15 +754,15 @@
                                         )
                                     )
                                 )
-                            case .data(let data, let mimeType):
-                                return FoundationModels.Prompt(
-                                    try FoundationModels.Attachment<FoundationModels.ImageAttachmentContent>(
-                                        Transcript.ImageSegment(data: data, mimeType: mimeType)
-                                    )
-                                )
                             case .image(let value, let orientation):
                                 return FoundationModels.Prompt(
                                     FoundationModels.Attachment(value, orientation: orientation)
+                                )
+                            case .data(let data, let mimeType):
+                                return FoundationModels.Prompt(
+                                    try FoundationModels.Attachment<FoundationModels.ImageAttachmentContent>(
+                                        Transcript.ImageAttachment(imageData: data, mimeType: mimeType)
+                                    )
                                 )
                             }
                         }
@@ -796,7 +796,9 @@
                     #if compiler(>=6.4) && !os(tvOS)
                         if #available(macOS 27, iOS 27, visionOS 27, watchOS 27, *) {
                             return FoundationModels.Prompt(
-                                try FoundationModels.Attachment<FoundationModels.ImageAttachmentContent>(image)
+                                try FoundationModels.Attachment<FoundationModels.ImageAttachmentContent>(
+                                    image.attachment
+                                )
                             )
                         }
                     #endif
@@ -1690,7 +1692,8 @@
                 case .image(let imageSegment):
                     #if compiler(>=6.4) && !os(tvOS)
                         if #available(macOS 27.0, iOS 27.0, visionOS 27.0, watchOS 27.0, *) {
-                            guard let fmImage = FoundationModels.Transcript.ImageAttachment(imageSegment) else {
+                            guard let fmImage = FoundationModels.Transcript.ImageAttachment(imageSegment.attachment)
+                            else {
                                 return nil
                             }
                             return .attachment(
@@ -1713,8 +1716,8 @@
 
         @available(macOS 27.0, iOS 27.0, visionOS 27.0, watchOS 27.0, *)
         extension FoundationModels.Transcript.ImageAttachment {
-            fileprivate init?(_ imageSegment: Transcript.ImageSegment) {
-                switch imageSegment.source {
+            fileprivate init?(_ image: Transcript.ImageAttachment) {
+                switch image.source {
                 case .url(let url):
                     guard url.isFileURL else { return nil }
                     self.init(imageURL: url)
@@ -1731,8 +1734,8 @@
             ///
             /// - Throws: ``PromptBridgeError/nonFileImageURL`` for an image on the web,
             ///   and ``PromptBridgeError/unreadableImage`` for data that isn't an image.
-            fileprivate init(_ imageSegment: Transcript.ImageSegment) throws {
-                switch imageSegment.source {
+            fileprivate init(_ image: Transcript.ImageAttachment) throws {
+                switch image.source {
                 case .url(let url):
                     guard url.isFileURL else { throw PromptBridgeError.nonFileImageURL }
                     self.init(imageURL: url, orientation: nil)

@@ -128,20 +128,20 @@ struct GeminiLanguageModelTests {
 
     @Test func multimodalWithImageURL() async throws {
         let session = LanguageModelSession(model: model)
-        let response = try await session.respond(
-            to: "Describe this image",
-            image: .init(url: testImageURL)
-        )
+        let response = try await session.respond {
+            "Describe this image"
+            Attachment(imageURL: testImageURL)
+        }
         attachResponse(response)
         #expect(!response.content.isEmpty)
     }
 
     @Test func multimodalWithImageData() async throws {
         let session = LanguageModelSession(model: model)
-        let response = try await session.respond(
-            to: "Describe this image",
-            image: .init(data: testImageData, mimeType: "image/png")
-        )
+        let response = try await session.respond {
+            "Describe this image"
+            Attachment(imageData: testImageData, mimeType: "image/png")
+        }
         attachResponse(response)
         #expect(!response.content.isEmpty)
     }

@@ -271,6 +271,7 @@ import Testing
             case text, typed, schema, images
         }
 
+        @available(*, deprecated)
         func modelHandoffsRestoreOriginalSchemaPromptOption(_ provider: Provider, _ streaming: Bool) async throws {
             for format in HandoffResponseFormat.allCases {
                 for callSiteValue in [false, true] {

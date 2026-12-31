@@ -358,17 +358,32 @@ print(response.content)
 
 Many providers support image inputs,
 letting you include images alongside text prompts.
-Pass images using the `images:` or `image:` parameter on `respond`:
+Add an `Attachment` to the prompt for each image:
 
 ```swift
-let response = try await session.respond(
-    to: "Describe what you see",
-    images: [
-        .init(url: URL(string: "https://example.com/photo.jpg")!),
-        .init(url: URL(fileURLWithPath: "/path/to/local.png"))
-    ]
-)
+let response = try await session.respond {
+    "Describe what you see"
+    Attachment(imageURL: URL(string: "https://example.com/photo.jpg")!)
+    Attachment(imageURL: URL(fileURLWithPath: "/path/to/local.png"))
+}
 ```
+
+If you have an encoded image, pass its bytes and MIME type.
+A model on a server gets the bytes as they are:
+
+```swift
+let photo = try Data(contentsOf: URL(fileURLWithPath: "/path/to/photo.jpg"))
+let response = try await session.respond {
+    "Describe what you see"
+    Attachment(imageData: photo, mimeType: "image/jpeg")
+}
+```
+
+An attachment made from a `CGImage` is encoded as PNG.
+To send a platform image as JPEG, which is often smaller for a photo,
+encode it first,
+for example with `jpegData(compressionQuality:)` on a `UIImage`
+or with `NSBitmapImageRep` for an `NSImage`.
 
 Image support varies by provider:
 
@@ -391,7 +406,8 @@ For llama.cpp,
 pass the model's multimodal projector with `mmprojPath:`.
 
 > [!NOTE]
-> Image inputs are an AnyLanguageModel extension.
+> Image attachments follow Foundation Models 27,
+> but `Attachment(imageData:mimeType:)` is an AnyLanguageModel extension.
 > See [Differences from Foundation Models](#differences-from-foundation-models).
 
 ### Document OCR
@@ -470,8 +486,7 @@ func call(arguments: Arguments) async throws -> Prompt {
 
 On Apple platforms, `Attachment(CGImage, orientation:)` retains typed image
 content and orientation. Prompts, builders, and Tool outputs preserve the order
-of text and images, and the OS 26 compatibility transcript continues to store
-images using its existing `Transcript.Segment.image` Codable representation.
+of text and images.
 When AnyLanguageModel loads a web image itself,
 for example to apply an orientation or for an MLX model,
 it doesn't store the image or its URL in a URL cache.
@@ -523,9 +538,75 @@ Ollama takes only image data,
 so it sends any image URL in a prompt, and a remote URL in a Tool output,
 as text without downloading it.
 
-This compatibility surface covers `CGImage` and `imageURL` attachments in
-prompts and ordinary Tool outputs. Instruction attachments, labels, `CIImage`,
-pixel buffers, and newer data attachments remain outside this change.
+Prompts and ordinary Tool outputs take only images as attachments,
+from a `CGImage`, an `imageURL`, or the `imageData` of an encoded image.
+AnyLanguageModel doesn't support attachments in instructions, labels, `CIImage`, or pixel buffers.
+It also doesn't have `Transcript.DataAttachment`,
+the Foundation Models 27 type for data with any content type.
+
+### Images in the transcript
+
+A transcript has an attachment segment for each image.
+Create one with `Transcript.Segment.attachment(_:)`:
+
+```swift
+let segment = Transcript.Segment.attachment(
+    .init(content: .image(.init(imageURL: url)))
+)
+```
+
+To read an image, for example in a language model of your own,
+use the segment's `attachment` property.
+An image has either a `url`, or `data` with its `mimeType`:
+
+```swift
+switch segment {
+case .text(let text):
+    send(text.content)
+case .structure(let structure):
+    send(structure.content.jsonString)
+default:
+    if case .image(let image)? = segment.attachment?.content {
+        if let url = image.url {
+            sendImage(at: url)
+        } else if let data = image.data, let mimeType = image.mimeType {
+            sendImage(data, mimeType: mimeType)
+        }
+    }
+}
+```
+
+These types replace `Transcript.ImageSegment`, `Transcript.Segment.image`,
+and the `image:` and `images:` parameters of `respond` and `streamResponse`,
+which are deprecated and which AnyLanguageModel 2.0 removes.
+In 2.0, `Transcript.Segment.attachment` is an enumeration case, as in Foundation Models 27.
+The code above compiles with both versions.
+In 1.x, `case .attachment` can't match a segment.
+Inside an extension of `Transcript`, the name `Attachment` means `Transcript.Attachment`,
+so write `AnyLanguageModel.Attachment` there for an attachment in a prompt,
+and add your module's name to a type of your own
+that is named `Attachment`, `ImageAttachment`, or `AttachmentSegment`.
+Transcripts that you saved with images keep their JSON format in 1.x.
+
+To save an image by itself, store a `Transcript.Segment` that you create with `.attachment(_:)`.
+The segment is `Codable`, but `Transcript.AttachmentSegment`, `Transcript.Attachment`,
+and `Transcript.ImageAttachment` aren't.
+The JSON of a segment differs from that of a `Transcript.ImageSegment` by itself:
+the segment puts the same object inside `{"image":{"_0":…}}`.
+So data that you saved as a `Transcript.ImageSegment` or an array of them doesn't decode as segments.
+Decode it as `Transcript.ImageSegment` in 1.x, and save it again as segments.
+
+Swift warns where your code creates `Transcript.Segment.image`, but not where a pattern matches it,
+such as `case .image(let image)` or `if case .image = segment`.
+Code that only matches images can build without a warning in 1.x and fail to compile with 2.0,
+so search for `.image` patterns, and read `segment.attachment` in the `default` branch instead.
+
+In 2.0, a `switch` over `Transcript.Entry`, `Transcript.Segment`,
+or `GenerationSchema.SchemaError` needs a branch for unknown cases.
+Swift already warns about one that has none.
+For `Transcript.Segment`, use `default`:
+with `@unknown default`, Swift asks you to add the `image` case, which 2.0 removes.
+For the other two types, use `default` or `@unknown default`.
 
 ### Tool Calling
 
@@ -1495,10 +1576,16 @@ say which API they follow.
 - `GenerationOptions[custom:]` and `CustomGenerationOptions`:
   options for one provider,
   described in that provider's section under [Providers](#providers).
-- `respond(to:images:)`, `Transcript.ImageSegment`, and `Transcript.Segment.image`:
-  [image inputs](#image-inputs).
-  Foundation Models 27-style [prompt attachments](#prompt-attachments) are also
-  available for ordered text and image prompt construction.
+- `Attachment`, `Transcript.AttachmentSegment`, `Transcript.Attachment`, and `Transcript.ImageAttachment`:
+  [image inputs](#image-inputs) and [images in the transcript](#images-in-the-transcript),
+  which follow the Foundation Models 27 API.
+  `Transcript.AttachmentSegment` has no `label`.
+  `Transcript.ImageAttachment` has no `cgImage`, `ciImage`, `orientation`, or `pixelBuffer`,
+  no initializers for platform images, and no `init(imageURL:orientation:)`.
+  The `imageData:mimeType:` initializers,
+  the `data` and `mimeType` of a `Transcript.ImageAttachment`,
+  and the `attachment` property of a `Transcript.Segment` are only in AnyLanguageModel,
+  as are the deprecated `respond(to:images:)`, `Transcript.ImageSegment`, and `Transcript.Segment.image`.
 - `Tool.makeOutputSegments(from:)`, exposed only through the `Compatibility` SPI:
   an integration extension for back-deployment provider adapters to lower normal
   Tool outputs into the compatibility transcript. It is not an Apple Tool API;
@@ -1542,7 +1629,10 @@ say which API they follow.
   `GenerationGuide`, and `LanguageModelFeedback`,
   for language models defined outside AnyLanguageModel.
 - `Codable` conformance for `GeneratedContent`, `GenerationID`, `Usage`,
-  and the types nested in `Transcript`.
+  and the types that make up the entries of a `Transcript`,
+  except `Transcript.AttachmentSegment`, `Transcript.Attachment`,
+  and `Transcript.ImageAttachment`.
+  To save an image by itself, [store a segment](#images-in-the-transcript).
 - `HTTPTransport`, `HTTPResponseBody`, `HTTPTransportError`, and `makeDefaultTransport()`:
   [HTTP transports](#http-transport) for remote models.
 - `GeneratedContentError`, `Transcript.ReasoningReplayError`, `SystemLanguageModel.Error`,
@@ -1810,13 +1900,11 @@ Use a vision‑capable model for multimodal prompts
 The following shows extracting text from an image:
 
 ```swift
-let ocr = try await session.respond(
-    to: "Extract the total amount from this receipt",
-    images: [
-        .init(url: URL(fileURLWithPath: "/path/to/receipt_page1.png")),
-        .init(url: URL(fileURLWithPath: "/path/to/receipt_page2.png"))
-    ]
-)
+let ocr = try await session.respond {
+    "Extract the total amount from this receipt"
+    Attachment(imageURL: URL(fileURLWithPath: "/path/to/receipt_page1.png"))
+    Attachment(imageURL: URL(fileURLWithPath: "/path/to/receipt_page2.png"))
+}
 print(ocr.content)
 ```
 
@@ -2043,19 +2131,17 @@ You can combine multiple images:
 ```swift
 let model = OllamaLanguageModel(model: "qwen3.5") // `ollama pull qwen3.5:9b`
 let session = LanguageModelSession(model: model)
-let response = try await session.respond(
-    to: "Compare these posters and summarize their differences",
-    images: [
-        .init(
-            data: try Data(contentsOf: URL(fileURLWithPath: "/path/to/poster1.jpg")),
-            mimeType: "image/jpeg"
-        ),
-        .init(
-            data: try Data(contentsOf: URL(fileURLWithPath: "/path/to/poster2.jpg")),
-            mimeType: "image/jpeg"
-        )
-    ]
-)
+let response = try await session.respond {
+    "Compare these posters and summarize their differences"
+    Attachment(
+        imageData: try Data(contentsOf: URL(fileURLWithPath: "/path/to/poster1.jpg")),
+        mimeType: "image/jpeg"
+    )
+    Attachment(
+        imageData: try Data(contentsOf: URL(fileURLWithPath: "/path/to/poster2.jpg")),
+        mimeType: "image/jpeg"
+    )
+}
 print(response.content)
 ```
 
@@ -2084,16 +2170,14 @@ let model = OpenAILanguageModel(
 )
 
 let session = LanguageModelSession(model: model)
-let response = try await session.respond(
-    to: "List the objects you see",
-    images: [
-        .init(url: URL(string: "https://example.com/desk.jpg")!),
-        .init(
-            data: try Data(contentsOf: URL(fileURLWithPath: "/path/to/closeup.png")),
-            mimeType: "image/png"
-        )
-    ]
-)
+let response = try await session.respond {
+    "List the objects you see"
+    Attachment(imageURL: URL(string: "https://example.com/desk.jpg")!)
+    Attachment(
+        imageData: try Data(contentsOf: URL(fileURLWithPath: "/path/to/closeup.png")),
+        mimeType: "image/png"
+    )
+}
 print(response.content)
 ```
 
@@ -2265,13 +2349,13 @@ You can include images with your prompt.
 You can point to remote URLs or construct from image data:
 
 ```swift
-let response = try await session.respond(
-    to: "Explain the key parts of this diagram",
-    image: .init(
-        data: try Data(contentsOf: URL(fileURLWithPath: "/path/to/diagram.png")),
+let response = try await session.respond {
+    "Explain the key parts of this diagram"
+    Attachment(
+        imageData: try Data(contentsOf: URL(fileURLWithPath: "/path/to/diagram.png")),
         mimeType: "image/png"
     )
-)
+}
 print(response.content)
 ```
 
@@ -2323,10 +2407,10 @@ let response = try await session.respond {
 Send images with your prompt using remote or local sources:
 
 ```swift
-let response = try await session.respond(
-    to: "Identify the plants in this photo",
-    image: .init(url: URL(string: "https://example.com/garden.jpg")!)
-)
+let response = try await session.respond {
+    "Identify the plants in this photo"
+    Attachment(imageURL: URL(string: "https://example.com/garden.jpg")!)
+}
 print(response.content)
 ```
 

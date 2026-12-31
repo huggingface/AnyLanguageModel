@@ -604,10 +604,10 @@ struct LlamaServerVisionIntegrationTests {
     @Test(arguments: LlamaServerBackend.allCases)
     func imageData(backend: LlamaServerBackend) async throws {
         let session = LanguageModelSession(model: backend.model(at: baseURL))
-        let response = try await session.respond(
-            to: "What color is this image? Reply with one word.",
-            image: .init(data: redImageData, mimeType: "image/png")
-        )
+        let response = try await session.respond {
+            "What color is this image? Reply with one word."
+            Attachment(imageData: redImageData, mimeType: "image/png")
+        }
         attachResponse(response)
 
         #expect(response.content.localizedCaseInsensitiveContains("red"))
@@ -619,7 +619,7 @@ struct LlamaServerVisionIntegrationTests {
             .prompt(
                 Transcript.Prompt(segments: [
                     .text(.init(content: "Remember this image.")),
-                    .image(.init(data: redImageData, mimeType: "image/png")),
+                    .attachment(.init(content: .image(.init(imageData: redImageData, mimeType: "image/png")))),
                 ])
             ),
             .response(Transcript.Response(assetIDs: [], segments: [.text(.init(content: "OK."))])),

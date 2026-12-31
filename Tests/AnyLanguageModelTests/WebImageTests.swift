@@ -36,7 +36,8 @@
                 case .attachment:
                     let segments = try Prompt { Attachment(imageURL: url, orientation: .right) }
                         .makeTranscriptSegments()
-                    guard case .image(let image) = segments.first, case .data(let data, _) = image.source else {
+                    guard case .image(let image) = segments.first, case .data(let data, _) = image.attachment.source
+                    else {
                         throw CocoaError(.coderInvalidValue)
                     }
                     let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
@@ -111,6 +112,20 @@
             #expect(server.requests.count == 1)
         }
 
+        @Test func anAttachmentDoesNotLoadItsURL() throws {
+            let server = try LoopbackServer(Self.found)
+            defer { server.stop() }
+            let image = Transcript.ImageAttachment(imageURL: server.url)
+            let segment = Transcript.Segment.attachment(.init(content: .image(image)))
+            let prompt = Prompt { Attachment(imageURL: server.url) }
+
+            #expect(image.data == nil)
+            #expect(segment.attachment?.content == .image(image))
+            #expect(try prompt.makeTranscriptSegments().first?.attachment?.content == .image(image))
+            #expect(server.requests.isEmpty)
+        }
+
+        @available(*, deprecated)
         @Test(arguments: Loader.allCases, [404, 500])
         func anErrorResponseIsntAnImage(loader: Loader, status: Int) async throws {
             let server = try LoopbackServer(.whole(status: status, contentType: "image/gif", chunks: [Self.gif]))

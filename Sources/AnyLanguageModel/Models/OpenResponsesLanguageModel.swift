@@ -1275,7 +1275,7 @@ private func openResponsesConvertSegmentsToBlocks(_ segments: [Transcript.Segmen
             default: return .text(s.content.jsonString)
             }
         case .image(let img):
-            switch img.source {
+            switch img.attachment.source {
             case .url(let u): return .imageURL(u.absoluteString)
             case .data(let data, let mime):
                 return .imageURL("data:\(mime);base64,\(data.base64EncodedString())")

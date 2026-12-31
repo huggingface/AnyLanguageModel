@@ -2627,7 +2627,7 @@ import Foundation
                     guard let imageMarker else {
                         throw LlamaLanguageModelError.unsupportedFeature
                     }
-                    switch image.source {
+                    switch image.attachment.source {
                     case .data(let data, _):
                         images.append(data)
                         parts.append(imageMarker)

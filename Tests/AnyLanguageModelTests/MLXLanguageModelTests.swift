@@ -586,7 +586,7 @@ import Testing
                 .prompt(
                     Transcript.Prompt(segments: [
                         .text(.init(content: "Describe this image")),
-                        .image(.init(url: testImageURL)),
+                        .attachment(.init(content: .image(.init(imageURL: testImageURL)))),
                     ])
                 )
             ])
@@ -605,7 +605,7 @@ import Testing
                 .prompt(
                     Transcript.Prompt(segments: [
                         .text(.init(content: "Describe this image")),
-                        .image(.init(data: testImageData, mimeType: "image/png")),
+                        .attachment(.init(content: .image(.init(imageData: testImageData, mimeType: "image/png")))),
                     ])
                 )
             ])
@@ -819,7 +819,9 @@ import Testing
         }
 
         @Test func toolOutputImagesBecomePlaceholders() throws {
-            let image = Transcript.Segment.image(.init(data: Data([0x89]), mimeType: "image/png"))
+            let image = Transcript.Segment.attachment(
+                .init(content: .image(.init(imageData: Data([0x89]), mimeType: "image/png")))
+            )
             let outputs: [[Transcript.Segment]] = [
                 [.text(.init(content: "before")), image, .text(.init(content: "after"))],
                 [image],
@@ -1253,18 +1255,20 @@ import Testing
         @Test(arguments: [false, true])
         func structuredResponseTurnsThinkingOff(_ streaming: Bool) async throws {
             let (model, log) = makeScriptedMLXModel(outputs: [#"{"message":"ok"}"#])
-            let image = Transcript.ImageSegment(data: testImageData, mimeType: "image/png")
-            for images in [[], [image]] {
+            let withImage = Prompt {
+                "Hi."
+                Attachment(imageData: testImageData, mimeType: "image/png")
+            }
+            for prompt in [Prompt("Hi."), withImage] {
                 let session = LanguageModelSession(model: model)
                 _ =
                     try await streaming
                     ? session.streamResponse(
-                        to: "Hi.",
-                        images: images,
+                        to: prompt,
                         generating: SimpleString.self,
                         options: options
                     ).collect()
-                    : session.respond(to: "Hi.", images: images, generating: SimpleString.self, options: options)
+                    : session.respond(to: prompt, generating: SimpleString.self, options: options)
             }
             #expect(log.templateVariables.map { $0["enable_thinking"] as? Bool } == [false, false])
             #expect(log.imageCounts == [0, 1])
@@ -1360,11 +1364,14 @@ import Testing
             var session: LanguageModelSession? = LanguageModelSession(model: model, tools: [WeatherTool()])
             weak let images = session?.webImages
 
-            let image = Transcript.ImageSegment(url: server.url)
+            let prompt = Prompt {
+                "Look."
+                Attachment(imageURL: server.url)
+            }
             if streaming {
-                _ = try await session?.streamResponse(to: "Look.", image: image, options: options).collect()
+                _ = try await session?.streamResponse(to: prompt, options: options).collect()
             } else {
-                _ = try await session?.respond(to: "Look.", image: image, options: options)
+                _ = try await session?.respond(to: prompt, options: options)
             }
             _ = try await session?.respond(to: "Again?", options: options)
             _ = try await session?.respond(to: "And now?", generating: WeatherReport.self, options: options)

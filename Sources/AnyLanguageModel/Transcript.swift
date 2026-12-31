@@ -30,6 +30,10 @@ public struct Transcript: Sendable, Equatable, Codable {
     }
 
     /// An entry in a transcript.
+    ///
+    /// Add `@unknown default` to a `switch` over this type.
+    /// AnyLanguageModel 2.0 requires it, as Foundation Models does.
+    @nonexhaustive(warn)
     public enum Entry: Sendable, Identifiable, Equatable, Codable {
         /// Instructions, typically provided by you, the developer.
         case instructions(Instructions)
@@ -73,6 +77,11 @@ public struct Transcript: Sendable, Equatable, Codable {
     }
 
     /// The types of segments that may be included in a transcript entry.
+    ///
+    /// Add a `default` branch to a `switch` over this type,
+    /// and read ``attachment`` there.
+    /// AnyLanguageModel 2.0 requires it, as Foundation Models does.
+    @nonexhaustive(warn)
     public enum Segment: Sendable, Identifiable, Equatable, Codable {
         /// A segment containing text.
         case text(TextSegment)
@@ -82,11 +91,15 @@ public struct Transcript: Sendable, Equatable, Codable {
 
         /// A segment containing an image.
         ///
-        /// - Note: This API is exclusive to AnyLanguageModel
-        ///   and using it means your code is no longer drop-in compatible
-        ///   with the Foundation Models framework.
-        ///   Foundation Models 27 adds prompt attachments,
-        ///   so this API will change to match them in AnyLanguageModel 2.0.
+        /// Create one with ``attachment(_:)``, and read it with ``attachment``.
+        ///
+        /// Swift warns where code creates this case, but not where a pattern matches it.
+        /// Before you move to AnyLanguageModel 2.0, search your code for `.image` patterns,
+        /// and read ``attachment`` in the `default` branch instead.
+        ///
+        /// - Note: This API is exclusive to AnyLanguageModel.
+        ///   AnyLanguageModel 2.0 replaces it with the `attachment` case of Foundation Models 27.
+        @available(*, deprecated, message: "Use attachment(_:) to create the segment.")
         case image(ImageSegment)
 
         /// The stable identity of the entity associated with this instance.
@@ -135,27 +148,40 @@ public struct Transcript: Sendable, Equatable, Codable {
 
     /// A segment that represents an image for multi‑modal prompts and outputs.
     ///
-    /// Use this type to include images alongside text and structured content when
-    /// constructing `Transcript` entries. Images can be provided as raw data with a
-    /// MIME type or by URL.
-    ///
-    /// - Note: This API is exclusive to AnyLanguageModel
-    ///   and using it means your code is no longer drop-in compatible
-    ///   with the Foundation Models framework.
-    ///   Foundation Models 27 adds prompt attachments,
-    ///   so this API will change to match them in AnyLanguageModel 2.0.
+    /// - Note: This API is exclusive to AnyLanguageModel.
+    ///   AnyLanguageModel 2.0 replaces it with ``AttachmentSegment``,
+    ///   which follows Foundation Models 27.
+    @available(*, deprecated, message: "Use Transcript.AttachmentSegment with a Transcript.ImageAttachment.")
     public struct ImageSegment: Sendable, Identifiable, Equatable, Codable {
         /// The stable identity of the entity associated with this instance.
         public var id: String
 
+        /// The image, in the form that replaces this segment.
+        let attachment: ImageAttachment
+
         /// The source of the image data.
-        public let source: Source
+        ///
+        /// Read the `attachment` property of the ``Transcript/Segment`` instead,
+        /// in the `default` branch of a `switch`.
+        @available(
+            *,
+            deprecated,
+            message:
+                "Read the attachment property of the Transcript.Segment instead, in the default branch of a switch."
+        )
+        public var source: Source {
+            switch attachment.source {
+            case .data(let data, let mimeType): .data(data, mimeType: mimeType)
+            case .url(let url): .url(url)
+            }
+        }
 
         /// The origin of an image's content.
         ///
-        /// - Note: This API is exclusive to AnyLanguageModel
-        ///   and will change to match Foundation Models 27 prompt attachments
-        ///   in AnyLanguageModel 2.0.
+        /// - Note: This API is exclusive to AnyLanguageModel.
+        ///   AnyLanguageModel 2.0 removes it.
+        ///   Use the properties of ``ImageAttachment``.
+        @available(*, deprecated, message: "Use Transcript.ImageAttachment.")
         public enum Source: Sendable, Equatable, Codable {
             /// Image bytes and their MIME type (for example, `image/jpeg`).
             case data(Data, mimeType: String)
@@ -201,9 +227,14 @@ public struct Transcript: Sendable, Equatable, Codable {
         /// - Parameters:
         ///   - id: A unique identifier for this segment. Defaults to a generated UUID.
         ///   - source: The image source.
+        @available(*, deprecated, message: "Use Transcript.AttachmentSegment with a Transcript.ImageAttachment.")
         public init(id: String = UUID().uuidString, source: Source) {
-            self.id = id
-            self.source = source
+            switch source {
+            case .data(let data, let mimeType):
+                self.init(id: id, attachment: ImageAttachment(imageData: data, mimeType: mimeType))
+            case .url(let url):
+                self.init(id: id, attachment: ImageAttachment(imageURL: url))
+            }
         }
 
         /// Creates an image segment from raw bytes.
@@ -212,9 +243,9 @@ public struct Transcript: Sendable, Equatable, Codable {
         ///   - id: A unique identifier for this segment. Defaults to a generated UUID.
         ///   - data: The encoded image bytes.
         ///   - mimeType: The MIME type corresponding to the image data (for example, `image/png`).
+        @available(*, deprecated, message: "Use Transcript.ImageAttachment(imageData:mimeType:).")
         public init(id: String = UUID().uuidString, data: Data, mimeType: String) {
-            self.id = id
-            self.source = .data(data, mimeType: mimeType)
+            self.init(id: id, attachment: ImageAttachment(imageData: data, mimeType: mimeType))
         }
 
         /// Creates an image segment from a URL.
@@ -222,19 +253,43 @@ public struct Transcript: Sendable, Equatable, Codable {
         /// - Parameters:
         ///   - id: A unique identifier for this segment. Defaults to a generated UUID.
         ///   - url: A URL that references an image.
+        @available(*, deprecated, message: "Use Transcript.ImageAttachment(imageURL:).")
         public init(id: String = UUID().uuidString, url: URL) {
+            self.init(id: id, attachment: ImageAttachment(imageURL: url))
+        }
+
+        init(id: String, attachment: ImageAttachment) {
             self.id = id
-            self.source = .url(url)
+            self.attachment = attachment
+        }
+
+        private enum CodingKeys: String, CodingKey { case id, source }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                id: try container.decode(String.self, forKey: .id),
+                source: try container.decode(Source.self, forKey: .source)
+            )
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(id, forKey: .id)
+            try container.encode(source, forKey: .source)
         }
     }
 
     /// Errors that can occur when converting platform images to encoded data.
     ///
-    /// - Note: This API is exclusive to AnyLanguageModel
-    ///   and using it means your code is no longer drop-in compatible
-    ///   with the Foundation Models framework.
-    ///   Foundation Models 27 adds prompt attachments,
-    ///   so this API will change to match them in AnyLanguageModel 2.0.
+    /// - Note: This API is exclusive to AnyLanguageModel.
+    ///   AnyLanguageModel 2.0 removes it with the initializers that encode a platform image.
+    ///   Until then, a prompt with a `CGImage` that can't be encoded also throws it.
+    @available(
+        *,
+        deprecated,
+        message: "Encode the image yourself, and use Transcript.ImageAttachment(imageData:mimeType:)."
+    )
     public enum ImageEncodingError: Error {
         /// The image couldn't be converted to the requested format.
         case imageConversionFailed
@@ -596,12 +651,19 @@ extension Transcript.StructuredSegment: CustomStringConvertible {
     }
 }
 
+@available(*, deprecated)
 extension Transcript.ImageSegment {
     /// Preferred image encodings for image conversion.
     ///
-    /// - Note: This API is exclusive to AnyLanguageModel
-    ///   and will change to match Foundation Models 27 prompt attachments
-    ///   in AnyLanguageModel 2.0.
+    /// - Note: This API is exclusive to AnyLanguageModel.
+    ///   AnyLanguageModel 2.0 removes it.
+    ///   Encode the image yourself,
+    ///   and use ``Transcript/ImageAttachment/init(imageData:mimeType:)``.
+    @available(
+        *,
+        deprecated,
+        message: "Encode the image yourself, and use Transcript.ImageAttachment(imageData:mimeType:)."
+    )
     public enum Format: Sendable {
         /// JPEG encoding with the specified compression quality.
         case jpeg(compressionQuality: Double = 0.9)
@@ -613,6 +675,7 @@ extension Transcript.ImageSegment {
 #if canImport(UIKit) || targetEnvironment(macCatalyst)
     import UIKit
 
+    @available(*, deprecated)
     extension Transcript.ImageSegment {
         fileprivate static func encode(_ image: UIImage, format: Format) throws -> (Data, String) {
             switch format {
@@ -636,9 +699,16 @@ extension Transcript.ImageSegment {
         ///   - format: The target encoding. Defaults to JPEG with 0.9 quality.
         /// - Throws: ``Transcript/ImageEncodingError-swift.enum/imageConversionFailed`` if encoding fails.
         ///
-        /// - Note: This API is exclusive to AnyLanguageModel
-        ///   and will change to match Foundation Models 27 prompt attachments
-        ///   in AnyLanguageModel 2.0.
+        /// - Note: This API is exclusive to AnyLanguageModel.
+        ///   AnyLanguageModel 2.0 removes it.
+        ///   Encode the image with `jpegData(compressionQuality:)` or `pngData()`,
+        ///   and use ``Transcript/ImageAttachment/init(imageData:mimeType:)``.
+        @available(
+            *,
+            deprecated,
+            message:
+                "Encode the image with jpegData(compressionQuality:) or pngData(), and use Transcript.ImageAttachment(imageData:mimeType:)."
+        )
         public init(image: UIImage, format: Format = .jpeg()) throws {
             let (data, mimeType) = try Self.encode(image, format: format)
             self.init(data: data, mimeType: mimeType)
@@ -647,6 +717,7 @@ extension Transcript.ImageSegment {
 #elseif canImport(AppKit)
     import AppKit
 
+    @available(*, deprecated)
     extension Transcript.ImageSegment {
         fileprivate static func encode(_ image: NSImage, format: Format) throws -> (Data, String) {
             guard let tiffData = image.tiffRepresentation,
@@ -686,9 +757,15 @@ extension Transcript.ImageSegment {
         ///   - format: The target encoding. Defaults to JPEG with 0.9 quality.
         /// - Throws: ``Transcript/ImageEncodingError-swift.enum/imageConversionFailed`` if encoding fails.
         ///
-        /// - Note: This API is exclusive to AnyLanguageModel
-        ///   and will change to match Foundation Models 27 prompt attachments
-        ///   in AnyLanguageModel 2.0.
+        /// - Note: This API is exclusive to AnyLanguageModel.
+        ///   AnyLanguageModel 2.0 removes it.
+        ///   Encode the image with `NSBitmapImageRep`,
+        ///   and use ``Transcript/ImageAttachment/init(imageData:mimeType:)``.
+        @available(
+            *,
+            deprecated,
+            message: "Encode the image with NSBitmapImageRep, and use Transcript.ImageAttachment(imageData:mimeType:)."
+        )
         public init(image: NSImage, format: Format = .jpeg()) throws {
             let (data, mimeType) = try Self.encode(image, format: format)
             self.init(data: data, mimeType: mimeType)
@@ -701,6 +778,7 @@ extension Transcript.ImageSegment {
     import ImageIO
     import UniformTypeIdentifiers
 
+    @available(*, deprecated)
     extension Transcript.ImageSegment {
         fileprivate static func encode(_ image: CGImage, format: Format) throws -> (Data, String) {
             let data = NSMutableData()
@@ -746,9 +824,15 @@ extension Transcript.ImageSegment {
         ///   - format: The target encoding. Defaults to JPEG with 0.9 quality.
         /// - Throws: ``Transcript/ImageEncodingError-swift.enum/imageConversionFailed`` if encoding fails.
         ///
-        /// - Note: This API is exclusive to AnyLanguageModel
-        ///   and will change to match Foundation Models 27 prompt attachments
-        ///   in AnyLanguageModel 2.0.
+        /// - Note: This API is exclusive to AnyLanguageModel.
+        ///   AnyLanguageModel 2.0 removes it.
+        ///   Encode the image with Image I/O,
+        ///   and use ``Transcript/ImageAttachment/init(imageData:mimeType:)``.
+        @available(
+            *,
+            deprecated,
+            message: "Encode the image with Image I/O, and use Transcript.ImageAttachment(imageData:mimeType:)."
+        )
         public init(image: CGImage, format: Format = .jpeg()) throws {
             let (data, mimeType) = try Self.encode(image, format: format)
             self.init(data: data, mimeType: mimeType)

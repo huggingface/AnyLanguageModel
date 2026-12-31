@@ -48,11 +48,14 @@ struct TranscriptTests {
             source: "source",
             content: try GeneratedContent(json: #"{"ok":true}"#)
         )
-        let image = Transcript.ImageSegment(id: "image-id", url: URL(string: "https://example.com/image.png")!)
+        let image = Transcript.AttachmentSegment(
+            id: "image-id",
+            content: .image(.init(imageURL: URL(string: "https://example.com/image.png")!))
+        )
 
         #expect(Transcript.Segment.text(text).id == "text-id")
         #expect(Transcript.Segment.structure(structured).id == "structured-id")
-        #expect(Transcript.Segment.image(image).id == "image-id")
+        #expect(Transcript.Segment.attachment(image).id == "image-id")
     }
 
     #if canImport(FoundationModels) && (!os(tvOS) || compiler(<6.4))
@@ -99,6 +102,7 @@ struct TranscriptTests {
         #expect(session.transcript.first?.id == "instructions-id")
     }
 
+    @available(*, deprecated)
     @Test func imageSourceRoundTripsForDataAndURL() throws {
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
@@ -114,6 +118,7 @@ struct TranscriptTests {
         #expect(decodedURLSource == urlSource)
     }
 
+    @available(*, deprecated)
     @Test func imageSourceDecodeThrowsForUnknownKind() {
         let invalid = #"{"kind":"unknown"}"#.data(using: .utf8)!
         let decoder = JSONDecoder()

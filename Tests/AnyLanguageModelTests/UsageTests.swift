@@ -171,6 +171,7 @@ struct UsageTests {
         #expect(try JSONDecoder().decode(Usage.self, from: JSONEncoder().encode(value)) == value)
     }
 
+    @available(*, deprecated)
     @Test func imageResponsesAccumulateUsage() async throws {
         var model = MockLanguageModel.fixed("Hello")
         model.usage = usage

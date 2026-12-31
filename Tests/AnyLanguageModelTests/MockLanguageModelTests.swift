@@ -253,6 +253,7 @@ struct MockLanguageModelTests {
         }
     }
 
+    @available(*, deprecated)
     @Test func respondWithSingleImage() async throws {
         let model = MockLanguageModel.echo
         let session = LanguageModelSession(model: model)
@@ -281,6 +282,7 @@ struct MockLanguageModelTests {
         }
     }
 
+    @available(*, deprecated)
     @Test func respondWithMultipleImages() async throws {
         let model = MockLanguageModel.echo
         let session = LanguageModelSession(model: model)
@@ -302,6 +304,7 @@ struct MockLanguageModelTests {
         }
     }
 
+    @available(*, deprecated)
     @Test func respondGeneratingStringWithImages() async throws {
         let model = MockLanguageModel.echo
         let session = LanguageModelSession(model: model)
@@ -325,6 +328,7 @@ struct MockLanguageModelTests {
         }
     }
 
+    @available(*, deprecated)
     @Test func streamResponseWithSingleImage() async throws {
         let model = MockLanguageModel.streamingMock()
         let session = LanguageModelSession(model: model)
@@ -345,6 +349,7 @@ struct MockLanguageModelTests {
         }
     }
 
+    @available(*, deprecated)
     @Test func streamResponseWithMultipleImages() async throws {
         let model = MockLanguageModel.streamingMock()
         let session = LanguageModelSession(model: model)

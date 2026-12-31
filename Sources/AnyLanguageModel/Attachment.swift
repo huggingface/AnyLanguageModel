@@ -7,8 +7,8 @@ import Foundation
 
 /// A typed prompt attachment, following Foundation Models 27's image surface.
 ///
-/// AnyLanguageModel lowers image attachments into its existing compatibility
-/// transcript image segments on deployment targets before OS 27.
+/// AnyLanguageModel records an image attachment in the transcript
+/// as a ``Transcript/AttachmentSegment``.
 public struct Attachment<Content> {
     let content: Content
 }
@@ -30,8 +30,8 @@ public struct ImageAttachmentContent: Sendable, Equatable {
         self.source = source
     }
 
-    init(_ segment: Transcript.ImageSegment) {
-        switch segment.source {
+    init(_ image: Transcript.ImageAttachment) {
+        switch image.source {
         case .url(let url): source = .url(url, orientation: nil)
         case .data(let data, let mimeType): source = .data(data, mimeType: mimeType)
         }
@@ -59,7 +59,10 @@ public struct ImageAttachmentContent: Sendable, Equatable {
         }
     #endif
 
-    func makeSegment(id: String) throws -> Transcript.ImageSegment {
+    /// The image as the transcript records it.
+    ///
+    /// This loads the image at a URL only to apply an orientation, which the transcript can't record.
+    func makeAttachment() throws -> Transcript.ImageAttachment {
         switch source {
         case .url(let url, let orientation):
             #if canImport(CoreGraphics) && canImport(ImageIO)
@@ -67,19 +70,17 @@ public struct ImageAttachmentContent: Sendable, Equatable {
                     guard let source = Self.makeImageSource(url: url),
                         let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
                     else {
-                        throw Transcript.ImageEncodingError.imageConversionFailed
+                        throw Self.encodingError
                     }
                     return try Self(
                         source: .image(
                             image,
                             orientation: CGImagePropertyOrientation(rawValue: orientation)
                         )
-                    ).makeSegment(id: id)
+                    ).makeAttachment()
                 }
             #endif
-            return .init(id: id, url: url)
-        case .data(let data, let mimeType):
-            return .init(id: id, data: data, mimeType: mimeType)
+            return .init(imageURL: url)
         #if canImport(CoreGraphics) && canImport(ImageIO)
             case .image(let image, let orientation):
                 let bytes = NSMutableData()
@@ -91,7 +92,7 @@ public struct ImageAttachmentContent: Sendable, Equatable {
                         nil
                     )
                 else {
-                    throw Transcript.ImageEncodingError.imageConversionFailed
+                    throw Self.encodingError
                 }
                 var properties: [CFString: Any] = [:]
                 if let orientation {
@@ -99,10 +100,12 @@ public struct ImageAttachmentContent: Sendable, Equatable {
                 }
                 CGImageDestinationAddImage(destination, image, properties as CFDictionary)
                 guard CGImageDestinationFinalize(destination) else {
-                    throw Transcript.ImageEncodingError.imageConversionFailed
+                    throw Self.encodingError
                 }
-                return .init(id: id, data: bytes as Data, mimeType: "image/png")
+                return .init(imageData: bytes as Data, mimeType: "image/png")
         #endif
+        case .data(let data, let mimeType):
+            return .init(imageData: data, mimeType: mimeType)
         }
     }
 }
@@ -127,6 +130,24 @@ extension Attachment where Content == ImageAttachmentContent {
             content = .init(source: .url(imageURL, orientation: nil))
         }
     #endif
+
+    /// Creates an attachment from an encoded image, such as the contents of a JPEG file.
+    ///
+    /// A model on a server gets the bytes as they are,
+    /// but an attachment made from a `CGImage` is encoded as PNG.
+    /// To choose the encoding of a platform image, encode it first,
+    /// for example with the `jpegData(compressionQuality:)` method of `UIImage`.
+    ///
+    /// - Parameters:
+    ///   - imageData: The encoded image bytes.
+    ///   - mimeType: The MIME type of the bytes, such as `image/jpeg`.
+    ///
+    /// - Note: This API is exclusive to AnyLanguageModel
+    ///   and using it means your code is no longer drop-in compatible
+    ///   with the Foundation Models framework.
+    public init(imageData: Data, mimeType: String) {
+        content = .init(source: .data(imageData, mimeType: mimeType))
+    }
 }
 
 extension Attachment: PromptRepresentable where Content == ImageAttachmentContent {
@@ -134,3 +155,27 @@ extension Attachment: PromptRepresentable where Content == ImageAttachmentConten
         Prompt(components: [.image(id: nil, content: content)])
     }
 }
+
+#if canImport(CoreGraphics) && canImport(ImageIO)
+    // MARK: - Deprecated Image Encoding Error
+
+    /// Creates the deprecated error for an image that can't be encoded.
+    ///
+    /// Code can catch this error for a prompt until AnyLanguageModel 2.0.
+    /// As for a segment's deprecated image case,
+    /// a deprecated witness creates it, so that Swift doesn't warn.
+    private protocol DeprecatedImageEncodingErrors {
+        static func deprecatedEncodingError() -> any Error
+    }
+
+    extension DeprecatedImageEncodingErrors {
+        static var encodingError: any Error { deprecatedEncodingError() }
+    }
+
+    extension ImageAttachmentContent: DeprecatedImageEncodingErrors {
+        @available(*, deprecated)
+        fileprivate static func deprecatedEncodingError() -> any Error {
+            Transcript.ImageEncodingError.imageConversionFailed
+        }
+    }
+#endif

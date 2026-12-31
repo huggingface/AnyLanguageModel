@@ -55,10 +55,11 @@ public struct Prompt: Sendable {
     }
 
     /// Creates a prompt of text, if it isn't empty, and the images after it, which keep their IDs.
+    @available(*, deprecated)
     init(_ text: String, images: [Transcript.ImageSegment]) {
         components =
             (text.isEmpty ? [] : [.text(.init(content: text))])
-            + images.map { .image(id: $0.id, content: ImageAttachmentContent($0)) }
+            + images.map { .image(id: $0.id, content: ImageAttachmentContent($0.attachment)) }
     }
 
     func makeTranscriptSegments(occurrenceID: String = UUID().uuidString) throws -> [Transcript.Segment] {
@@ -68,7 +69,7 @@ public struct Prompt: Sendable {
             case .text(let text):
                 return .text(.init(id: id, content: text.content))
             case .image(let callerID, let content):
-                return .image(try content.makeSegment(id: callerID ?? id))
+                return .attachment(.init(id: callerID ?? id, content: .image(try content.makeAttachment())))
             }
         }
     }
@@ -92,15 +93,18 @@ public struct Prompt: Sendable {
         for (index, (component, segment)) in zip(components, segments).enumerated() {
             let hasOccurrenceID =
                 segment.id == Self.transcriptSegmentID(occurrenceID: occurrenceID, index: index)
-            switch (component, segment) {
+            switch (component, segment.attachment) {
             case (.text, _):
                 guard hasOccurrenceID else { return false }
                 hasText = true
-            case (.image(let callerID?, let content), .image(let image)):
-                if hasOwnImages { hasOwnImages = (try? content.makeSegment(id: callerID)) == image }
-            case (.image(nil, _), .image):
+            case (.image(let callerID?, let content), let attachment?):
+                if hasOwnImages {
+                    let image = try? content.makeAttachment()
+                    hasOwnImages = image.map { .init(id: callerID, content: .image($0)) } == attachment
+                }
+            case (.image(nil, _), _?):
                 if !hasOccurrenceID { hasOwnImages = false }
-            case (.image, _):
+            case (.image, nil):
                 return false
             }
         }
