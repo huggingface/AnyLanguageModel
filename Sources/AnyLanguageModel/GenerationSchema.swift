@@ -353,6 +353,11 @@ public struct GenerationSchema: Equatable, Codable, CustomDebugStringConvertible
     var openReferences: [String: any Generable.Type] = [:]
     /// The names, without a suffix, of the cases that have a temporary name, by the enumeration's name.
     var unnamedCases: [String: [String]] = [:]
+    /// The names of the types in this schema that contain themselves, whose schemas this package made finite.
+    ///
+    /// They stay with the schema when a type keeps it, so that the schema means the same wherever it's used.
+    /// A schema that is decoded has none.
+    var cyclicNames: Set<String> = []
 
     private var completed: GenerationSchema {
         guard !openReferences.isEmpty else { return self }

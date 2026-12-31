@@ -362,6 +362,33 @@ struct RecursiveTypeSchemaTests {
         ])
     }
 
+    /// Keeps its schema in a dictionary, where the value that is made last, the outer one, stays.
+    fileprivate struct Cached: SchemaOnly {
+        static let schemas = Locked<[String: GenerationSchema]>([:])
+        static var generationSchema: GenerationSchema {
+            if let schema = schemas.withLock({ $0["schema"] }) { return schema }
+            let schema = GenerationSchema(type: Self.self, properties: [.init(name: "contents", type: Contents.self)])
+            schemas.withLock { $0["schema"] = schema }
+            return schema
+        }
+    }
+    fileprivate struct Contents: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(type: Self.self, properties: [.init(name: "entries", type: [CachedEntry].self)])
+        }
+    }
+    fileprivate struct CachedEntry: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(type: Self.self, anyOf: [Category.self, Cached.self])
+        }
+    }
+
+    /// The first read keeps a complete schema, which has no open reference when other schemas use it.
+    @Test func aTypeCanKeepItsCompleteSchema() throws {
+        try expectComplete(Cached.generationSchema)
+        try expectSameDefinitions([Cached.self, Contents.self, CachedEntry.self])
+    }
+
     /// Has a schema that was written as JSON, with the same object as the root and as a definition.
     fileprivate struct Decoded: SchemaOnly {
         static var generationSchema: GenerationSchema {
@@ -377,6 +404,30 @@ struct RecursiveTypeSchemaTests {
         let schema = Decoded.generationSchema
         #expect(schema.root == schema.defs[name(Decoded.self)])
         #expect([Decoded].generationSchema.root == .array(.init(items: schema.root)))
+    }
+
+    /// Two types that contain each other, and a type with a decoded schema.
+    fileprivate struct Left: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(
+                type: Self.self,
+                properties: [.init(name: "right", type: [Right].self), .init(name: "decoded", type: [Decoded].self)]
+            )
+        }
+    }
+    fileprivate struct Right: SchemaOnly {
+        static var generationSchema: GenerationSchema {
+            GenerationSchema(
+                type: Self.self,
+                properties: [.init(name: "decoded", type: Decoded.self), .init(name: "left", type: [Left].self)]
+            )
+        }
+    }
+
+    /// The decoded schema is the same whether or not another schema brought its definition before.
+    @Test func typesThatContainEachOtherCanUseADecodedSchema() throws {
+        try expectSameDefinitions([Left.self, Right.self])
+        try expectSameDefinitions([Right.self, Left.self])
     }
 
     /// A type that is nothing but itself has a definition that no value satisfies.

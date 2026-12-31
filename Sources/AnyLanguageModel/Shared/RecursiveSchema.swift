@@ -39,11 +39,6 @@ private struct SchemaScope: Sendable {
         schemas.withLock { $0?[ObjectIdentifier(type)] }
     }
 
-    /// Whether a type that contains itself brought the definition `name`.
-    func defines(_ name: String) -> Bool {
-        schemas.withLock { $0?.values.contains { $0.storedDefs[name] != nil } ?? false }
-    }
-
     /// Calls `body`, which makes the schema of `type`.
     func entering<Result>(_ type: any Generable.Type, _ body: () -> Result) -> Result {
         var scope = self
@@ -99,7 +94,7 @@ extension GenerationSchema {
             return schema
         }
         let containsItself = !schema.openReferences.isEmpty
-        schema.close(type, in: scope)
+        schema.close(type)
         // The schema of any other type is made for each use,
         // because a getter can depend on where it's called.
         if containsItself { scope.leave(type, with: schema) }
@@ -129,12 +124,12 @@ extension GenerationSchema {
     /// because the types that such references name contain this one.
     /// Its root becomes a reference, also when it's an array or a choice that is otherwise written in place.
     /// So the schema of a type is the same, whichever of the types that contain each other comes first.
-    private mutating func close(_ type: any Generable.Type, in scope: SchemaScope) {
+    private mutating func close(_ type: any Generable.Type) {
         let typeName = String(reflecting: type)
         guard !openReferences.isEmpty else {
-            // A stored schema in this one can already have the definitions of all types that contain each other,
+            // A schema that a type keeps can already have the definitions of all types that contain each other,
             // and this type's definition is one of them.
-            if storedDefs[typeName] == storedRoot, scope.defines(typeName) { storedRoot = .ref(typeName) }
+            if cyclicNames.contains(typeName), storedDefs[typeName] == storedRoot { storedRoot = .ref(typeName) }
             return
         }
         let openName = Self.openName(of: type)
@@ -144,6 +139,7 @@ extension GenerationSchema {
             storedRoot = .ref(typeName)
         }
         let name = nameRoot(typeName)
+        cyclicNames.insert(typeName)
         openReferences[openName] = nil
         rename([openName: name])
         nameCases()
@@ -239,6 +235,7 @@ extension GenerationSchema {
                 )
             }
         }
+        cyclicNames.formUnion(schema.cyclicNames)
         openReferences.merge(schema.openReferences) { type, _ in type }
         unnamedCases.merge(schema.unnamedCases) { names, _ in names }
     }
