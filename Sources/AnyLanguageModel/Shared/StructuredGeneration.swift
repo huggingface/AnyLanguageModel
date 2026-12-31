@@ -1472,7 +1472,10 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     /// so it would end too many arrays.
     private mutating func sampleEndOfObject() async throws {
         // The token that ended the last value, like `"},`, can already have the brace.
-        guard !sampledStructure.hasPrefix("}"), let surrounding = surroundings.last, surrounding.canEnd else { return }
+        // Where only one thing can follow, up to the end of the response, there is no choice to show.
+        guard !sampledStructure.hasPrefix("}"), let surrounding = surroundings.last,
+            surroundings.reversed().prefix(while: \.canEnd).contains(where: \.canContinue)
+        else { return }
         let brace = tokens.objectEnds[nil] ?? []
         // When small models want to end everything, they often forget the bracket of an array, as in `}}`.
         // Without that token, they would continue the array instead, so it shows the end here too.

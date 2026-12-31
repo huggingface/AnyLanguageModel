@@ -1010,12 +1010,18 @@ struct StructuredGenerationMergedTokenTests {
     }
 
     @Test func boundsLimitTheEndOfAnObject() async throws {
-        // Nothing asks after the first of two required items.
-        let two = try await generateItems(.boolean, minItems: 2, maxItems: 2, items: [["true"], ["true", "}]"]])
+        // Nothing asks where only one thing can follow, so nothing takes the last sample, which wouldn't be allowed.
+        let two = try await generateItems(.boolean, minItems: 2, maxItems: 2, items: [["true"], ["true", "a"]])
         #expect(two == "[{\"a\":true},{\"a\":true}]")
-        // After the last item that the bounds allow, the comma isn't offered.
+
+        // After the last item that the bounds of the inner list allow, the comma isn't offered,
+        // but the model can show what comes after the list.
+        let inner = array(of: object(["a": .boolean]), minItems: 1, maxItems: 1)
+        let item = Self.key + ["true"]
+        let output = try await generateItems(inner, items: [item + ["}]},"], item + ["}]", "}]"]])
+        #expect(output == "[{\"a\":[{\"a\":true}]},{\"a\":[{\"a\":true}]}]")
         await #expect(throws: ConstrainedGenerationError.self) {
-            try await generateItems(.boolean, minItems: 1, maxItems: 1, items: [["true", "},"]])
+            try await generateItems(inner, items: [item + ["},"]])
         }
     }
 
