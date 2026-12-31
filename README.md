@@ -397,11 +397,11 @@ runs on device with the `MLX` trait:
 let model = MLXLanguageModel(modelId: "mlx-community/GLM-OCR-8bit")
 let session = LanguageModelSession(model: model)
 
-let response = try await session.respond(
-    to: "Text Recognition:",
-    image: .init(url: URL(fileURLWithPath: "/path/to/page.png")),
-    options: GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 4096)
-)
+let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 4096)
+let response = try await session.respond(options: options) {
+    "Text Recognition:"
+    Attachment(imageURL: URL(fileURLWithPath: "/path/to/page.png"))
+}
 print(response.content)
 ```
 
@@ -426,26 +426,24 @@ let session = LanguageModelSession(model: model)
 
 let region = CGRect(x: 580, y: 985, width: 830, height: 80) // pixels, top-left origin
 if let formula = pageImage.cropping(to: region) {
-    let response = try await session.respond(
-        to: "Formula Recognition:",
-        image: try .init(image: formula, format: .png)
-    )
+    let response = try await session.respond(options: options) {
+        "Formula Recognition:"
+        Attachment(formula)
+    }
     print(response.content) // $$ \pi_ {r} (y \mid x) = \frac {1}{Z (x)} ... \tag {4} $$
 }
 ```
 
-Keep each side of a crop at least 28 pixels;
-GLM-OCR's image processor throws an error for smaller images.
+Leave a margin around the region,
+so that the crop doesn't cut through the characters.
 Use a new session for each image
 so that earlier pages don't stay in the context.
 
 > [!IMPORTANT]
 > GLM-OCR can write text that isn't in the image.
-> For example, on a scan with redacted names,
-> it filled the gaps with text copied from elsewhere on the page.
-> Through mlx-swift-lm 3.32.3, GLM-OCR prompts put the text before the image,
-> which can give a summary instead of a transcript
-> ([ml-explore/mlx-swift-lm#757](https://github.com/ml-explore/mlx-swift-lm/issues/757)).
+> For example, for a crop that cut through a formula,
+> it returned a different formula without an error.
+> Compare important text with the image.
 
 ### Prompt attachments
 
