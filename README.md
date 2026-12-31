@@ -394,6 +394,66 @@ pass the model's multimodal projector with `mmprojPath:`.
 > Image inputs are an AnyLanguageModel extension.
 > See [Differences from Foundation Models](#differences-from-foundation-models).
 
+### Document OCR
+
+You can use an OCR model to read text, tables, and formulas
+from document images.
+For example,
+[GLM-OCR](https://huggingface.co/zai-org/GLM-OCR)
+runs on device with the `MLX` trait:
+
+```swift
+let model = MLXLanguageModel(modelId: "mlx-community/GLM-OCR-8bit")
+let session = LanguageModelSession(model: model)
+
+let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 4096)
+let response = try await session.respond(options: options) {
+    "Text Recognition:"
+    Attachment(imageURL: URL(fileURLWithPath: "/path/to/page.png"))
+}
+print(response.content)
+```
+
+GLM-OCR supports three prompts for document parsing.
+Use the prompt that matches the content of the image:
+
+| Prompt                 | Output                               |
+| ---------------------- | ------------------------------------ |
+| `Text Recognition:`    | Text, with formulas as LaTeX         |
+| `Table Recognition:`   | An HTML `<table>`                    |
+| `Formula Recognition:` | A LaTeX display formula between `$$` |
+
+GLM-OCR also accepts a JSON template
+after the instruction line from its model card,
+and fills in the fields from the image
+instead of transcribing it.
+
+For a region of a page, crop the page's `CGImage` before you send it:
+
+```swift
+let session = LanguageModelSession(model: model)
+
+let region = CGRect(x: 580, y: 985, width: 830, height: 80) // pixels, top-left origin
+if let formula = pageImage.cropping(to: region) {
+    let response = try await session.respond(options: options) {
+        "Formula Recognition:"
+        Attachment(formula)
+    }
+    print(response.content) // $$ \pi_ {r} (y \mid x) = \frac {1}{Z (x)} ... \tag {4} $$
+}
+```
+
+Leave a margin around the region,
+so that the crop doesn't cut through the characters.
+Use a new session for each image
+so that earlier pages don't stay in the context.
+
+> [!IMPORTANT]
+> GLM-OCR can write text that isn't in the image.
+> For example, for a crop that cut through a formula,
+> it returned a different formula without an error.
+> Compare important text with the image.
+
 ### Prompt attachments
 
 Image attachments use the Foundation Models 27 prompt construction syntax,
