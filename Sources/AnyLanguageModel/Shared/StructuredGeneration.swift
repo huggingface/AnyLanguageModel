@@ -112,6 +112,8 @@ struct StructuredGenerationTokenSets: Sendable {
     let unsignedStarts: Set<Int>
     /// Tokens that join the bracket of an array to the sign of its first number.
     let signedBrackets: Set<Int>
+    /// Tokens that have both brackets of an empty array.
+    let emptyBrackets: Set<Int>
     /// Tokens that join the end of a property name to the start of an array or a negative number, like `":[`.
     ///
     /// The key is the text through the colon,
@@ -139,6 +141,7 @@ struct StructuredGenerationTokenSets: Sendable {
         var spacedSigns = Set<Int>()
         var unsignedStarts = Set<Int>()
         var signedBrackets = Set<Int>()
+        var emptyBrackets = Set<Int>()
         var valueStarts: [String: [Int: String]] = [:]
         var booleans = Set<Int>()
         var nulls = Set<Int>()
@@ -213,8 +216,12 @@ struct StructuredGenerationTokenSets: Sendable {
                 if value.hasPrefix("[") || value == "-" { valueStarts[name, default: [:]][token] = value }
             }
             if first.isWhitespace, trimmed == "-" { spacedSigns.insert(token) }
-            if start == "[", trimmed.dropFirst().first(where: { !$0.isWhitespace }) == "-" {
-                signedBrackets.insert(token)
+            if start == "[" {
+                switch trimmed.dropFirst().first(where: { !$0.isWhitespace }) {
+                case "-": signedBrackets.insert(token)
+                case "]": emptyBrackets.insert(token)
+                default: break
+                }
             }
             if "true".hasPrefix(trimmed) || "false".hasPrefix(trimmed) { booleans.insert(token) }
             if "null".hasPrefix(trimmed) { nulls.insert(token) }
@@ -245,6 +252,7 @@ struct StructuredGenerationTokenSets: Sendable {
         self.spacedSigns = spacedSigns
         self.unsignedStarts = unsignedStarts
         self.signedBrackets = signedBrackets
+        self.emptyBrackets = emptyBrackets
         self.valueStarts = valueStarts
         self.decimalStarts = decimalStarts
         self.booleanStarts = booleans
@@ -654,8 +662,8 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     ///
     /// - Parameters:
     ///   - sample: A token that the model already sampled, which the choice starts with if a candidate does.
-    ///   - signedNames: The positions of the candidates that are the name of a property
-    ///     whose value can start with a sign. The token that ends such a name can show how the value starts.
+    ///   - joinedNames: The positions of the candidates that are the name of a property
+    ///     whose value ``canJoinName(_:)``. The token that ends such a name can show how the value starts.
     /// - Returns: The choice the sampled tokens spell, and its position in `candidates`.
     ///   The tokens can decode to other text, like a piece with a leading space,
     ///   so the choice comes from the token IDs.
@@ -665,7 +673,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         _ candidates: [String],
         terminators: Set<Int> = [],
         startingWith sample: Int? = nil,
-        signedNames: Set<Int> = []
+        joinedNames: Set<Int> = []
     ) async throws -> (text: String, index: Int?) {
         guard !candidates.isEmpty else {
             throw ConstrainedGenerationError.tokenizationFailed
@@ -699,7 +707,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
 
             var valueStarts: [Int: String] = [:]
             let last = tokenized[prefixes[0]][position...]
-            if prefixes.count == 1, signedNames.contains(prefixes[0]), last.count == 1, let end = last.first {
+            if prefixes.count == 1, joinedNames.contains(prefixes[0]), last.count == 1, let end = last.first {
                 valueStarts = tokens.valueStarts[backend.tokenText(end) ?? ""] ?? [:]
                 allowed.formUnion(valueStarts.keys)
             }
@@ -946,9 +954,12 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         _ variants: [GenerationSchema.Node]
     ) async throws -> [Int] {
         // The structure before the value, like `,-`, can already have the sign of a number.
-        if sampledStructure == "-" {
-            let negative = variants.indices.filter { canBeNegativeNumber(variants[$0]) }
-            if !negative.isEmpty { return negative }
+        // It can also have the bracket of an array. That shows the choice only between arrays and null,
+        // because the token before didn't offer the starts of other values, like `":"`.
+        let first = sampledStructure.first
+        if try sampledStructure == "-" || (first == "[" && isArrayOrNull(.anyOf(variants))), let first {
+            let matching = variants.indices.filter { canStart(variants[$0], with: first) }
+            if !matching.isEmpty { return matching }
         }
         let starts = try variants.map { try itemStartTokens(for: $0) }
         guard starts.dropFirst().contains(where: { $0 != starts[0] }) else {
@@ -957,7 +968,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         let allowed = starts.reduce(into: Set<Int>()) { $0.formUnion($1) }
         guard !allowed.isEmpty else { return Array(variants.indices) }
         let token =
-            if variants.contains(where: canBeNegativeNumber) {
+            if variants.contains(where: { canStart($0, with: "-") }) {
                 try await sampleStart(from: allowed)
             } else {
                 try await backend.sample(from: allowed)
@@ -1064,13 +1075,13 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 sample = choice.sample
             }
 
-            let signedNames = keysToOffer.indices.filter { index in
-                live.contains { variants[$0].properties[keysToOffer[index]].map(canStartWithSign) ?? false }
+            let joinedNames = keysToOffer.indices.filter { index in
+                live.contains { variants[$0].properties[keysToOffer[index]].map(canJoinName) ?? false }
             }
             let (choice, index) = try await generateIndexedChoice(
                 candidates,
                 startingWith: sample,
-                signedNames: Set(signedNames)
+                joinedNames: Set(joinedNames)
             )
             guard let index else {
                 throw ConstrainedGenerationError.tokenBudgetExceeded
@@ -1301,17 +1312,21 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         let itemTokens = try 1 + sizes.size(of: node.items)
         let extra = extraItemTokens.firstIndex { $0.items == node.items } ?? extraItemTokens.count
         if extra == extraItemTokens.count { extraItemTokens.append((node.items, 0)) }
-        // After a bracket alone, a model that knows a token for the bracket and the sign
-        // rarely writes the sign, so this asks for the token before it writes the bracket.
-        // If the token that ended the property name already has the bracket, that sample shows the choice.
-        // In the first row of an array of arrays, small models would copy the sign of a number before the array.
-        // At the start of a response, the question didn't give more right answers.
-        if !emittedText.isEmpty, !emittedText.hasSuffix("["), !sampledStructure.hasPrefix("["),
-            !tokens.signedBrackets.isEmpty,
-            canBeNegativeNumber(node.items)
-        {
+        // After a bracket alone, a model that knows a token for both brackets, or for the bracket and a sign,
+        // often doesn't write the rest of it, so this asks for the token before it writes the bracket.
+        // If the token that ended the property name already has more than the bracket, like `":["`,
+        // that sample shows the choice. One with the bracket alone, like `":[`, leaves open whether the array is empty,
+        // because few vocabularies have a token for `":[]`.
+        // In the first row of an array of arrays, small models would copy the sign of a number before the array,
+        // or leave the row empty.
+        // At the start of a response, the question didn't give more right answers about the sign alone.
+        let hasBracket = sampledStructure.hasPrefix("[")
+        let asksForSign =
+            !emittedText.isEmpty && !hasBracket && !tokens.signedBrackets.isEmpty && canStart(node.items, with: "-")
+        let asksForEnd = canBeEmptyToken(node) && (!hasBracket || sampledStructure == "[")
+        if !emittedText.hasSuffix("["), asksForSign || asksForEnd {
             let token = try await backend.sample(from: tokens.starting(with: "["))
-            if tokens.signedBrackets.contains(token) { sampledStructure = "[-" }
+            sampledStructure = tokens.signedBrackets.contains(token) ? "[-" : structure(of: token)
         }
         var output = try await emit("[")
         var count = 0
@@ -1344,9 +1359,7 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
                 // `]` or a first element. Sampling is non-committing for non-`]` tokens
                 // (see ``sampleWhetherToCloseEmptyArray``); the element is then generated
                 // from the same decode state.
-                // A sign that the model already sampled starts an item, if the items can have one.
-                let hasSign = sampledStructure == "-" && canBeNegativeNumber(node.items)
-                if !hasSign, try await sampleWhetherToCloseEmptyArray(items: node.items) {
+                if try await sampleWhetherToCloseEmptyArray(items: node.items) {
                     output += try await emit("]")
                     return output
                 }
@@ -1399,24 +1412,51 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
         backend.tokenText(token)?.filter { !$0.isWhitespace } ?? ""
     }
 
-    /// Whether `node` is a number that can have a sign, or a union with one, through references.
+    /// Whether a value of `node` can start with `character`, through references and unions.
     ///
-    /// A reference without a definition has no sign.
+    /// A reference without a definition can't.
     /// It isn't an error here, because the model can leave its value out.
-    private func canBeNegativeNumber(_ node: GenerationSchema.Node) -> Bool {
+    private func canStart(_ node: GenerationSchema.Node, with character: Character) -> Bool {
         guard let variants = try? flattenedVariants([node]) else { return false }
         return variants.contains { variant in
-            guard case .number(let number) = variant else { return false }
-            return StructuredGenerationNumber(node: number).canStart(with: "-")
+            switch variant {
+            case .string: character == "\""
+            case .object: character == "{"
+            case .array: character == "["
+            case .number(let number): StructuredGenerationNumber(node: number).canStart(with: String(character))
+            case .boolean: character == "t" || character == "f"
+            case .null: character == "n"
+            case .ref, .anyOf: false
+            }
         }
     }
 
-    /// Whether `node` is such a number or an array of them.
-    private func canStartWithSign(_ node: GenerationSchema.Node) -> Bool {
-        if let variants = try? flattenedVariants([node]), variants.count == 1, case .array(let array) = variants[0] {
-            return canBeNegativeNumber(array.items)
+    /// Whether each value of `node` is an array or null, through references and unions.
+    private func isArrayOrNull(_ node: GenerationSchema.Node) throws -> Bool {
+        try flattenedVariants([node]).allSatisfy { variant in
+            if case .array = variant { return true }
+            return variant == .null
         }
-        return canBeNegativeNumber(node)
+    }
+
+    /// Whether the model can write `array` as one token, like `[]`.
+    private func canBeEmptyToken(_ array: GenerationSchema.ArrayNode) -> Bool {
+        !tokens.emptyBrackets.isEmpty && (array.minItems ?? 0) <= 0 && array.maxItems != 0
+    }
+
+    /// Whether the token that ends a property name can show something about its value, `node`:
+    /// the sign of a number, or whether an array is empty.
+    ///
+    /// Many vocabularies have a token for `":["` but none for `":[]`.
+    /// After the name alone, a model that wants an item can't choose its usual token,
+    /// so it would leave too many arrays empty.
+    private func canJoinName(_ node: GenerationSchema.Node) -> Bool {
+        let variants = (try? flattenedVariants([node])) ?? []
+        let values = variants.filter { $0 != .null }
+        if values.count == 1, case .array(let array) = values[0] {
+            return canBeEmptyToken(array) || (variants.count == 1 && canStart(array.items, with: "-"))
+        }
+        return canStart(node, with: "-")
     }
 
     /// Probe after `[` when `minItems == 0`: model may close immediately or start an item.
@@ -1429,9 +1469,15 @@ struct ConstrainedJSONGenerator<Backend: TokenBackend> {
     /// fused with the first word, or a leading space), so the probe admits every token
     /// whose first non-whitespace character starts the item type, not just the bare
     /// single-character token.
+    ///
+    /// A token that the model sampled before, like `[]` or `["`, can already show the choice.
     private mutating func sampleWhetherToCloseEmptyArray(
         items: GenerationSchema.Node
     ) async throws -> Bool {
+        if let first = sampledStructure.first {
+            if first == "]" { return true }
+            if canStart(items, with: first) { return false }
+        }
         let closeTokens = tokens.starting(with: "]")
         var allowed = try itemStartTokens(for: items)
         allowed.formUnion(closeTokens)
