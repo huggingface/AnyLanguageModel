@@ -1380,9 +1380,13 @@ with the response's status, headers, and body,
 so you can read a header such as `Retry-After`.
 A request that is too long for the model throws
 [another error](#long-conversations) instead.
-Known provider error events in an HTTP 200 SSE stream also terminate the stream.
-They throw `HTTPTransportError` with `kind == .providerError`,
-the successful HTTP response, and the failed event's JSON data in `body`.
+A provider can also send an error in an HTTP 200 response,
+as the whole reply, in a choice of a Chat Completions reply,
+or as an event that ends an SSE stream.
+The model then throws an `HTTPTransportError` with `kind == .providerError`,
+the successful HTTP response, and the JSON data of the reply or the event in `body`.
+A Responses API reply that failed and an error from Ollama
+throw other errors, which have the provider's message.
 Network failures throw the transport's own error,
 such as `URLError` or AsyncHTTPClient's `HTTPClientError`.
 
