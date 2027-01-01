@@ -237,7 +237,9 @@
 
             URLSession.shared.dataTask(with: url) { _, _, _ in
                 let isLoaded = DispatchSemaphore(value: 0)
-                Task.detached {
+                // With the priority of the other tests, the load would wait for its turn among them,
+                // and the limit below would measure that wait.
+                Task.detached(priority: .high) {
                     let loaded = try? await loader.load(url)
                     size.withLock { $0 = loaded }
                     isLoaded.signal()
