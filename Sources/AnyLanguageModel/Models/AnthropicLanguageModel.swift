@@ -1557,7 +1557,8 @@ private func convertSegmentsToAnthropicContent(
                 } else {
                     blocks.append(.image(AnthropicImage(url: url.absoluteString)))
                 }
-            case .data(let data, let mimeType):
+            case .data(let data, let givenType):
+                let mimeType = normalizedImageMIMEType(givenType)
                 if isToolOutput && !["image/jpeg", "image/png", "image/gif", "image/webp"].contains(mimeType) {
                     blocks.append(.text(AnthropicText(text: "<image>")))
                     continue

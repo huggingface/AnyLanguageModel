@@ -890,7 +890,8 @@ private func toGeminiFunctionResponse(
             structuredValue = try? JSONDecoder().decode(JSONValue.self, from: Data(jsonString.utf8))
         case .image(let image):
             switch image.attachment.source {
-            case .data(let data, let mimeType):
+            case .data(let data, let givenType):
+                let mimeType = normalizedImageMIMEType(givenType)
                 guard ["image/png", "image/jpeg", "image/webp"].contains(mimeType) else {
                     resultValues.append("<image>")
                     continue
@@ -1421,8 +1422,9 @@ private func convertSegmentsToGeminiParts(_ segments: [Transcript.Segment]) thro
             parts.append(.text(GeminiTextPart(text: s.content.jsonString)))
         case .image(let img):
             switch img.attachment.source {
-            case .data(let data, let mime):
-                parts.append(.inlineData(GeminiInlineData(mimeType: mime, data: data.base64EncodedString())))
+            case .data(let data, let givenType):
+                let mimeType = normalizedImageMIMEType(givenType)
+                parts.append(.inlineData(GeminiInlineData(mimeType: mimeType, data: data.base64EncodedString())))
             case .url(let url) where url.isFileURL:
                 let file = try LocalImageFile(
                     contentsOf: url,

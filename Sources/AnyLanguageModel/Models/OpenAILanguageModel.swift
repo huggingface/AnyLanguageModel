@@ -2052,7 +2052,7 @@ private func convertSegmentsToOpenAIBlocks(_ segments: [Transcript.Segment]) -> 
                 blocks.append(.imageURL(url.absoluteString))
             case .data(let data, let mimeType):
                 let b64 = data.base64EncodedString()
-                let dataURL = "data:\(mimeType);base64,\(b64)"
+                let dataURL = "data:\(normalizedImageMIMEType(mimeType));base64,\(b64)"
                 blocks.append(.imageURL(dataURL))
             }
         }
