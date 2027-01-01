@@ -101,6 +101,69 @@ struct ResponsesOutputTextTests {
         #expect(response.content == Answer(value: "Hi"))
     }
 
+    /// The commentary is complete JSON, and the answer isn't.
+    ///
+    /// When the commentary comes after the answer, this holds only if the two together still read as cut-off JSON,
+    /// as they do here, where the answer ends inside a string.
+    @Test(
+        arguments: Provider.allCases,
+        [
+            ["[1]", #"{"value":"Hi"#], ["42", #"{"value":"Hi"#], [#""Checking""#, #"{"value":"Hi"#],
+            [#"{"value":"Hi"#, "[1]"], ["Here is the answer.", "[1]", #"{"value":"Hi"#],
+        ]
+    )
+    func structuredOutputThrowsForACutOffAnswerBesideAJSONValue(provider: Provider, texts: [String]) async throws {
+        for blocksAreInOneMessage in [false, true] {
+            var body: [String: Any] = [
+                "id": "resp_1",
+                "output": blocksAreInOneMessage ? [Self.message(texts)] : texts.map { Self.message($0) },
+            ]
+            // A server might not say that it cut the reply off.
+            for reason in [nil, "max_output_tokens"] {
+                if let reason {
+                    body["status"] = "incomplete"
+                    body["incomplete_details"] = ["reason": reason]
+                }
+                let transport = FakeTransport(replies: [try Self.jsonReply(body)])
+                let session = LanguageModelSession(model: Self.model(provider, transport: transport))
+
+                let error = await #expect(throws: LanguageModelSession.GenerationError.self) {
+                    try await session.respond(to: "Hello", schema: Answer.generationSchema)
+                }
+                #expect(error?.localizedDescription.contains("(\(reason ?? "the JSON ends early"))") == true)
+            }
+        }
+    }
+
+    /// What the limit cut off is the commentary.
+    @Test(arguments: Provider.allCases, ["I kept", "[Sear", "[1, 2", #"{"note":"I ke"#])
+    func structuredOutputKeepsAnAnswerBeforeCutOffCommentary(provider: Provider, commentary: String) async throws {
+        let reply = try Self.jsonReply([
+            "id": "resp_1", "status": "incomplete", "incomplete_details": ["reason": "max_output_tokens"],
+            "output": [Self.message(#"{"value":"Hi"}"#), Self.message(commentary)],
+        ])
+        let transport = FakeTransport(replies: [reply])
+        let session = LanguageModelSession(model: Self.model(provider, transport: transport))
+
+        let response = try await session.respond(to: "Hello", generating: Answer.self)
+
+        #expect(response.content == Answer(value: "Hi"))
+    }
+
+    /// A server that doesn't apply the schema can send an array without the object around it.
+    @Test(arguments: Provider.allCases, ["I kept it short.", "[Searching the web]", "{Thinking}"])
+    func structuredOutputKeepsAnArrayBesideCommentary(provider: Provider, commentary: String) async throws {
+        for texts in [[#"["a","b"]"#, commentary], [commentary, #"["a","b"]"#]] {
+            let reply = try Self.jsonReply(["id": "resp_1", "output": texts.map { Self.message($0) }])
+            let transport = FakeTransport(replies: [reply])
+            let session = LanguageModelSession(model: Self.model(provider, transport: transport))
+
+            let response = try await session.respond(to: "Hello", generating: [String].self)
+
+            #expect(response.content == ["a", "b"])
+        }
+    }
+
     @Test(arguments: Provider.allCases)
     func structuredOutputSelectsAnswerBeforeCommentaryInOneMessage(provider: Provider) async throws {
         let reply = try Self.jsonReply([
@@ -745,7 +808,9 @@ struct ResponsesOutputTextTests {
         }
     }
 
-    private static func message(_ texts: String...) -> [String: Any] {
+    private static func message(_ texts: String...) -> [String: Any] { message(texts) }
+
+    private static func message(_ texts: [String]) -> [String: Any] {
         [
             "type": "message",
             "id": "msg_1",

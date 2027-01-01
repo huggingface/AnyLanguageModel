@@ -54,7 +54,9 @@ struct ResponsesStreamText: Sendable {
         Self.answerSoFar(in: blocks.map(\.text))
     }
 
-    private static func answerSoFar(in texts: [String]) -> String? {
+    /// The part of the text blocks that's the structured answer,
+    /// or `nil` if there's only one block or no JSON object or array yet.
+    static func answerSoFar(in texts: [String]) -> String? {
         guard texts.count > 1 else { return nil }
         for index in texts.indices {
             guard let first = texts[index].first(where: { !$0.isWhitespace }), "{[".contains(first) else { continue }
@@ -85,17 +87,10 @@ struct ResponsesStreamText: Sendable {
     ///   - output: The `output` items of the completed reply.
     ///     If they have no text, the streamed messages take their place.
     /// - Returns: The text of the answer, or `nil` if the reply has no text.
-    ///   If no answer is complete, this is the part of one that arrived, so that its missing end is noticed.
     func answer(outputText: String?, output: [JSONValue]?) -> String? {
         var messages = outputTextMessages(in: output)
         if messages.allSatisfy({ $0.allSatisfy(\.isEmpty) }) { messages = self.messages }
-        let answer = structuredResponseText(outputText: outputText, messages: messages)
-        let value = answer.flatMap(completeJSON)
-        if case .object? = value { return answer }
-        let part = Self.answerSoFar(in: messages.flatMap { $0 })
-        // Another complete value can be commentary before an answer that was cut off.
-        if value != nil, part.map(isCutOffJSON) != true { return answer }
-        return part ?? answer
+        return structuredResponseText(outputText: outputText, messages: messages)
     }
 
     /// The text blocks of each message.
