@@ -6,6 +6,10 @@
 /// Unlike a test's time limit, this doesn't wait for a deadlocked operation,
 /// which can't finish when it waits in a way that ignores cancellation.
 /// It leaves the operation and returns.
+///
+/// Every test starts at once, and each step of an operation waits for its turn among their tasks.
+/// The operation has a high priority so that `seconds` measures its own work and not that wait.
+/// A detached task doesn't inherit the priority, so give it `Task.currentPriority`.
 func outcome<T: Sendable>(
     within seconds: UInt64,
     _ operation: @escaping @Sendable () async throws -> T
@@ -21,14 +25,14 @@ func outcome<T: Sendable>(
             }
             if isFirst { continuation.resume(returning: outcome) }
         }
-        let work = Task {
+        let work = Task(priority: .high) {
             do {
                 finish(.success(try await operation()))
             } catch {
                 finish(.failure(error))
             }
         }
-        let timeout = Task {
+        let timeout = Task(priority: .high) {
             try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             finish(nil)
         }

@@ -229,7 +229,9 @@ extension ProfileActionSerializerTests {
                 if inherited {
                     waiter = Task { try await serializer.run { ran.withLock { $0 = true } } }
                 } else {
-                    waiter = Task.detached { try await serializer.run { ran.withLock { $0 = true } } }
+                    waiter = Task.detached(priority: Task.currentPriority) {
+                        try await serializer.run { ran.withLock { $0 = true } }
+                    }
                 }
                 await serializer.waitUntilContended()
                 waiter.cancel()
@@ -312,9 +314,9 @@ extension ProfileActionSerializerTests {
                         active.withLock { $0 = false }
                     }
                 }
-                let waiter = Task.detached { try await operation() }
+                let waiter = Task.detached(priority: Task.currentPriority) { try await operation() }
                 await serializer.waitUntilContended()
-                let cancellation = Task.detached {
+                let cancellation = Task.detached(priority: Task.currentPriority) {
                     await Task.yield()
                     waiter.cancel()
                 }
