@@ -32,9 +32,16 @@ import Foundation
         }
     }
 
+    /// Options that turn an image upright by the orientation in its metadata.
+    ///
+    /// Core Image doesn't do this by default, and most of MLX's processors ignore the orientation,
+    /// so the model would see a photo from a phone on its side.
+    private var uprightImageOptions: [CIImageOption: Any] { [.applyOrientationProperty: true] }
+
     extension MLXLMCommon.UserInput {
-        /// Returns this input with each web image loaded, without a URL cache.
+        /// Returns this input with each image upright, and each web image loaded without a URL cache.
         ///
+        /// A file that can't be read stays a URL, for which MLX throws its own error.
         /// An image that `store` has isn't loaded again.
         /// Afterward, `store` has only images of this input,
         /// so one that has left the conversation is released.
@@ -50,10 +57,18 @@ import Foundation
             // After an error too, so another attempt doesn't load the same images again.
             defer { store.withLock { $0 = kept } }
             for (index, image) in images.enumerated() {
-                guard case .url(let url) = image.source, WebImage.isWebURL(url) else { continue }
+                guard case .url(let url) = image.source else { continue }
+                guard WebImage.isWebURL(url) else {
+                    if let loaded = CIImage(contentsOf: url, options: uprightImageOptions) {
+                        input.images[index].source = .ciImage(loaded)
+                    }
+                    continue
+                }
                 let address = url.absoluteURL
                 if known[address] == nil { known[address] = try await WebImage.download(at: url) }
-                guard let download = known[address], let loaded = CIImage(data: download.data) else {
+                guard let download = known[address],
+                    let loaded = CIImage(data: download.data, options: uprightImageOptions)
+                else {
                     throw WebImageError(url: url)
                 }
                 input.images[index].source = .ciImage(loaded)
@@ -2250,8 +2265,10 @@ import Foundation
 
     private func decodeImage(_ data: Data) -> CIImage? {
         #if canImport(UIKit)
-            return UIKit.UIImage(data: data).flatMap { CIImage(image: $0) }
+            return CIImage(data: data, options: uprightImageOptions)
         #elseif canImport(AppKit)
+            // AppKit turns the image upright itself.
+            // It also reads PDF, which Core Image doesn't, and the largest image of a TIFF with several.
             return AppKit.NSImage(data: data)?
                 .cgImage(forProposedRect: nil, context: nil, hints: nil)
                 .map { CIImage(cgImage: $0) }

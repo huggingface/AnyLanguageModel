@@ -275,7 +275,7 @@
         }
 
         #if MLX
-            /// A label names an image in the prompt, and a file is still the processor's to read.
+            /// A label names an image in the prompt, and MLX throws its own error for a file that can't be read.
             @Test func otherImagesAndLabelsAreKept() async throws {
                 let server = try LoopbackServer(Self.found)
                 defer { server.stop() }
@@ -293,6 +293,39 @@
                     return
                 }
             }
+
+            /// A photo from a phone can have its pixels on their side, with the orientation in its metadata.
+            @Test func imagesAreTurnedUpright() async throws {
+                // The TIFF has 2 by 1 pixels, all of whose bytes are ASCII characters, and the orientation "right".
+                let tiff = Self.sidewaysTIFF
+                let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).tiff")
+                try tiff.write(to: file)
+                defer { try? FileManager.default.removeItem(at: file) }
+                let body = String(decoding: tiff, as: UTF8.self)
+                let server = try LoopbackServer(.partial(contentLength: tiff.count, body: body))
+                defer { server.stop() }
+                let input = MLXLMCommon.UserInput(chat: [.user("Look.", images: [.url(file), .url(server.url)])])
+
+                let images = try await input.loadingWebImages(keepingIn: Locked([:])).images
+
+                let sizes = images.map { image in
+                    if case .ciImage(let loaded) = image.source { loaded.extent.size } else { CGSize.zero }
+                }
+                #expect(sizes == [CGSize(width: 1, height: 2), CGSize(width: 1, height: 2)])
+            }
+
+            private static let sidewaysTIFF: Data = {
+                /// An entry of the directory, with a value of 16 bits.
+                func entry(_ tag: UInt8, _ value: UInt8) -> [UInt8] { [tag, 1, 3, 0, 1, 0, 0, 0, value, 0, 0, 0] }
+                // The width, height, bits for each sample, compression, photometric interpretation,
+                // offset of the pixels, orientation, samples for each pixel, rows, and number of bytes
+                let entries: [(tag: UInt8, value: UInt8)] = [
+                    (0, 2), (1, 1), (2, 8), (3, 1), (6, 1), (17, 8), (18, 6), (21, 1), (22, 1), (23, 2),
+                ]
+                let header: [UInt8] = [0x49, 0x49, 42, 0, 10, 0, 0, 0]
+                let directory = entries.flatMap { entry($0.tag, $0.value) }
+                return Data(header + [0x20, 0x60] + [UInt8(entries.count), 0] + directory + [0, 0, 0, 0])
+            }()
 
             private func load(_ urls: [URL], keepingIn store: Locked<[URL: Data]>, limit: Int = 1_000) async throws {
                 let input = MLXLMCommon.UserInput(chat: [.user("Look.", images: urls.map { .url($0) })])

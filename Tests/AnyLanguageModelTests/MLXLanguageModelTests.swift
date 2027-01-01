@@ -4,6 +4,8 @@ import Testing
 @_spi(Compatibility) @testable import AnyLanguageModel
 
 #if MLX
+    import CoreImage
+    import ImageIO
     import class MLX.MLXArray
     import struct MLXLMCommon.DefaultMessageGenerator
     import struct MLXLMCommon.LMInput
@@ -863,6 +865,44 @@ import Testing
 
             let results = messages.filter { $0["role"] as? String == "tool" }.map { $0["content"] as? String }
             #expect(results == ["before\n<image>\nafter", "<image>"])
+        }
+
+        @Test func imageDataIsTurnedUpright() throws {
+            let context = try #require(
+                CGContext(
+                    data: nil,
+                    width: 2,
+                    height: 1,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                )
+            )
+            let data = NSMutableData()
+            let destination = try #require(CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil))
+            let orientation = CGImagePropertyOrientation.right.rawValue
+            CGImageDestinationAddImage(
+                destination,
+                try #require(context.makeImage()),
+                [kCGImagePropertyOrientation: orientation] as CFDictionary
+            )
+            #expect(CGImageDestinationFinalize(destination))
+            let image = Transcript.Segment.attachment(
+                .init(content: .image(.init(imageData: data as Data, mimeType: "image/jpeg")))
+            )
+            let transcript = Transcript(entries: [.prompt(.init(segments: [image]))])
+            let session = LanguageModelSession(model: MockLanguageModel(), transcript: transcript)
+
+            let chat = try convertTranscriptToMLXChat(
+                requestContext: session.resolvedRequestContext(),
+                fallbackPrompt: ""
+            )
+
+            let sizes = chat.flatMap(\.images).map { image in
+                if case .ciImage(let decoded) = image.source { decoded.extent.size } else { CGSize.zero }
+            }
+            #expect(sizes == [CGSize(width: 1, height: 2)])
         }
 
         /// An answer about an image that the model never got would look like a real one.
