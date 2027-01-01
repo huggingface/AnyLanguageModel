@@ -627,6 +627,35 @@ import Testing
             }
         }
 
+        /// The transcript keeps the type as the tool gave it.
+        @Test(
+            arguments: [Provider.anthropic, .gemini],
+            [
+                ("image/jpg", "image/jpeg"), ("Image/JPG", "image/jpeg"), ("IMAGE/PNG", "image/png"),
+                ("image/jpeg; charset=binary", "image/jpeg"), (" image/webp ;q=1", "image/webp"),
+            ]
+        )
+        func toolOutputImageMIMEsAreNormalized(_ provider: Provider, _ types: (given: String, sent: String))
+            async throws
+        {
+            let segments: [Transcript.Segment] = [
+                .attachment(.init(content: .image(.init(imageData: testImageData, mimeType: types.given))))
+            ]
+            let session = provider.makeSession(tools: [WeatherTool()])
+            session.toolExecutionDelegate = ImageSegmentsDelegate(segments: segments)
+            try await checkImageToolContinuationAndReplay(
+                provider,
+                streaming: false,
+                session: session,
+                expectedTexts: [],
+                expectedMIME: types.sent
+            )
+            let outputs = session.transcript.compactMap { entry in
+                if case .toolOutput(let output) = entry { output.segments } else { nil }
+            }
+            #expect(outputs == [segments])
+        }
+
         @Test(arguments: [Provider.anthropic, .gemini], [false, true])
         func localToolImageFormatsSnapshotBeforePlaceholder(_ provider: Provider, _ streaming: Bool) async throws {
             for (fileExtension, mimeType) in [("tiff", "image/tiff"), ("svg", "image/svg+xml"), ("gif", "image/gif")] {
