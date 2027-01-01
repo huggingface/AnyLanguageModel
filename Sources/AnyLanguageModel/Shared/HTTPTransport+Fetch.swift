@@ -110,7 +110,7 @@ extension HTTPTransport {
         // OpenRouter answers with status 200 when the model fails after the request was accepted.
         // The body then has only an error, or a choice with the error and the part of the answer that arrived.
         if let failure = try? decoder.decode(ProviderErrorEvent.self, from: data), failure.isError,
-            !failure.isFailedResponse
+            !failure.isResponsesReply
         {
             let error = HTTPTransportError(kind: .providerError, response: response, body: data)
             throw error.asContextSizeError ?? error
@@ -247,11 +247,22 @@ private struct ProviderErrorEvent: Decodable {
     let choices: [Choice]?
     let type: String?
     let message: String?
+    /// The output of a Responses API reply, and its text, which some servers send instead.
+    let output: JSONValue?
+    let outputText: String?
     /// The status of a Responses API reply. Another provider can send any value here.
     let status: JSONValue?
 
-    /// Whether this is a failed reply of the Responses API, whose error the model reports itself.
-    var isFailedResponse: Bool { status == .string("failed") }
+    private enum CodingKeys: String, CodingKey {
+        case error, choices, type, message, output, status
+        case outputText = "output_text"
+    }
+
+    /// Whether this is a reply of the Responses API, which the model reads itself.
+    ///
+    /// Such a reply has a field for its error, and only its status says that it failed.
+    /// A failed one can have no output.
+    var isResponsesReply: Bool { output != nil || outputText != nil || status == .string("failed") }
 
     var isError: Bool {
         guard type == nil || type == "error" else { return false }

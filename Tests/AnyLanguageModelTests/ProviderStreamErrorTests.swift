@@ -154,6 +154,24 @@ struct ProviderStreamErrorTests {
         #expect(descriptions.first == descriptions.last)
     }
 
+    /// Only the status of a Responses API reply says that it failed.
+    @Test(
+        arguments: [Provider.responses, .openResponses],
+        [
+            #""output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer"}]}]"#,
+            #""output_text":"Answer""#,
+        ]
+    )
+    func aResponsesReplyWithOutputIsAnAnswer(provider: Provider, output: String) async throws {
+        for status in ["", #""status":"completed","#] {
+            let body = #"{"id":"1",\#(status)\#(output),"error":{"code":"server_error","message":"Fixture failure"}}"#
+            let transport = FakeTransport(replies: [.init(chunks: [body])])
+            let session = LanguageModelSession(model: provider.model(transport: transport))
+
+            #expect(try await session.respond(to: "Question").content == "Answer")
+        }
+    }
+
     /// `error` is `null`, or has no message, in the reply or in its choice.
     @Test(arguments: ["null", #"{"type":"metadata"}"#])
     func aReplyWithoutAnErrorMessageIsAnAnswer(error: String) async throws {
