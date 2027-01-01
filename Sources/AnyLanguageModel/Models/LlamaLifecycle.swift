@@ -65,7 +65,7 @@ import Foundation
     ///   The handler sees that its task or thread is running that work,
     ///   which can't end while the handler waits,
     ///   and returns at once without freeing anything.
-    ///   On a thread that runs no task and has no cleanup mark,
+    ///   On a thread that runs no task and has no mark from a load or a cleanup,
     ///   such as a thread that llama.cpp or another library owns,
     ///   the handler can't see this,
     ///   so it waits until the deadline and then frees nothing.
@@ -173,7 +173,7 @@ import Foundation
 
         // MARK: Requests
 
-        /// A load or a generation, which the exit handler waits for.
+        /// A generation, which the exit handler waits for.
         ///
         /// A request can await other code in the middle of its llama.cpp work,
         /// so an operation belongs to the task that began it, not to a thread.
@@ -245,9 +245,12 @@ import Foundation
             }
         }
 
-        // MARK: Cleanups
+        // MARK: Loads and cleanups
 
-        /// Runs synchronous llama.cpp work, unless the process is exiting.
+        /// Runs synchronous llama.cpp work, such as a load, unless the process is exiting.
+        ///
+        /// It marks the current thread instead of a task,
+        /// because a load runs on a dispatch queue, where there is no current task.
         func perform<Result>(_ body: () throws -> Result) throws -> Result {
             try condition.withLock {
                 guard !isShuttingDown else { throw Self.exiting }
