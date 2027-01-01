@@ -144,7 +144,7 @@ import Foundation
     /// - An exit from inside a load, a generation, or the release of a model,
     ///   such as from a llama.cpp callback.
     ///   An exit from a llama.cpp callback on a thread
-    ///   that runs no task and releases no model,
+    ///   that runs no task and neither loads nor releases a model,
     ///   such as a thread that llama.cpp or another library owns,
     ///   makes the handler wait the full three seconds and then free nothing.
     /// - Work that is still running after three seconds.
@@ -588,9 +588,13 @@ import Foundation
 
         /// Serializes the loaded-state check, loading, and publication of the model,
         /// vocabulary, and projector so concurrent first requests cannot reload them.
-        private let modelLoadLock = NSLock()
+        ///
+        /// A load can take many seconds,
+        /// because llama.cpp reads the file and can compile its Metal libraries first.
+        /// On this queue, it doesn't hold a thread that Swift tasks share.
+        private let modelLoadQueue = DispatchQueue(label: "AnyLanguageModel.LlamaLanguageModel.load")
 
-        /// Whether the model is currently loaded. Protected by `modelLoadLock`.
+        /// Whether the model is currently loaded. Used only on `modelLoadQueue`.
         private var isModelLoaded: Bool = false
 
         /// The session that a cached context belongs to.
@@ -1492,20 +1496,24 @@ import Foundation
                 }
             // Don't start a load for a request that was cancelled during the download.
             try Task.checkCancellation()
-            try loadModel(modelPath: files.modelPath, mmprojPath: files.mmprojPath)
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                modelLoadQueue.async {
+                    continuation.resume(
+                        with: Result {
+                            guard !self.isModelLoaded else { return }
+                            // The exit handler waits for this load.
+                            // After the handler starts, this throws before the path is checked.
+                            try LlamaLifecycle.shared.perform {
+                                try self.loadModel(modelPath: files.modelPath, mmprojPath: files.mmprojPath)
+                            }
+                        }
+                    )
+                }
+            }
         }
 
+        /// Loads the model on `modelLoadQueue`.
         private func loadModel(modelPath: String, mmprojPath: String?) throws {
-            modelLoadLock.lock()
-            defer { modelLoadLock.unlock() }
-
-            guard !isModelLoaded else { return }
-
-            // The exit handler waits for this load.
-            // After the handler starts, this throws before the path is checked.
-            let operation = try LlamaLifecycle.shared.begin()
-            defer { operation.end() }
-
             // Check if model file exists
             guard FileManager.default.fileExists(atPath: modelPath) else {
                 throw LlamaLanguageModelError.invalidModelPath

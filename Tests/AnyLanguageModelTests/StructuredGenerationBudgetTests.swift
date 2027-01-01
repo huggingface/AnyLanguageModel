@@ -358,6 +358,8 @@ struct StructuredGenerationBudgetTests {
         ]
         for (target, root) in cases {
             for budget in 450 ... 569 {
+                // These take many seconds together and never suspend, so let other tests use the thread.
+                await Task.yield()
                 let result = try await generate(target, root: root, budget: budget)
                 #expect(throws: Never.self, "\(budget): \(result.json)") { try parse(result.json) }
             }
