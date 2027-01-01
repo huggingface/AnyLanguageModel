@@ -98,7 +98,9 @@ private func providerError(in json: JSONValue) -> ProviderError? {
     guard let object = json.objectValue else { return nil }
     if let text = object["error"]?.stringValue { return providerError(in: text) }
     // vLLM before 0.11, SGLang, and Mistral send the error's fields at the top level.
-    let error = object["error"]?.objectValue ?? object
+    // OpenRouter can also put the error in the choice that it ended.
+    let choice = object["choices"]?.arrayValue?.first?.objectValue
+    let error = object["error"]?.objectValue ?? choice?["error"]?.objectValue ?? object
     // OpenRouter gives its own code as `error_type`, in the error or next to it.
     let codes = [
         error["code"], error["type"], error["error_type"], error["metadata"]?.objectValue?["error_type"],

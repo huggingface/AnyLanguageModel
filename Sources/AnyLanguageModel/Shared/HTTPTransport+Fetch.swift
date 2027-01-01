@@ -6,7 +6,8 @@ import HTTPTypes
 #endif
 
 /// Why a request to a model's provider failed: it couldn't be made, its answer wasn't an HTTP
-/// response, the provider answered with an error status or stream event, or a successful answer couldn't be read.
+/// response, the provider answered with an error status or sent an error in a successful response,
+/// or a successful answer couldn't be read.
 ///
 /// A caller can read an error response's status, headers and body,
 /// for example to wait as its `Retry-After` header says.
@@ -37,7 +38,8 @@ public struct HTTPTransportError: Error, Sendable, CustomStringConvertible {
         public static let invalidResponse = Kind("Invalid response")
         /// The provider answered with an error status: the error has its response and body.
         public static let httpError = Kind("HTTP error")
-        /// The provider sent an error event in a successful HTTP stream: the body is that event's data.
+        /// The provider sent an error in a successful HTTP response:
+        /// the body is that of the response, or the data of the error's event in a stream.
         public static let providerError = Kind("Provider error")
         /// A successful answer couldn't be read as what was expected.
         public static let decodingError = Kind("Decoding error")
@@ -97,14 +99,22 @@ extension HTTPTransport {
         dateDecodingStrategy: JSONDecoder.DateDecodingStrategy = .deferredToDate
     ) async throws -> T {
         let request = Self.request(request, accepting: "application/json", body: body)
-        let data = try await send(request: request, body: body, timeout: nil) { response, body in
+        let (response, data) = try await send(request: request, body: body, timeout: nil) { response, body in
             try await Self.validate(response, body)
-            return try await body.collect()
+            return (response, try await body.collect())
         }
         // A body cut short by cancelling isn't read as a whole one, whichever transport sent it.
         try Task.checkCancellation()
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = dateDecodingStrategy
+        // OpenRouter answers with status 200 when the model fails after the request was accepted.
+        // The body then has only an error, or a choice with the error and the part of the answer that arrived.
+        if let failure = try? decoder.decode(ProviderErrorEvent.self, from: data), failure.isError,
+            !failure.isFailedResponse
+        {
+            let error = HTTPTransportError(kind: .providerError, response: response, body: data)
+            throw error.asContextSizeError ?? error
+        }
         do {
             return try decoder.decode(T.self, from: data)
         } catch {
@@ -219,19 +229,32 @@ extension HTTPTransport {
     }
 }
 
-/// Known provider failures must be checked before a normal chunk decoder can ignore them.
+/// An error that a provider sends in a successful response, as an event of a stream or as the whole body.
+///
+/// Known provider failures must be checked before a normal decoder can ignore them.
 /// Unknown events and malformed chunks retain their existing handling.
 private struct ProviderErrorEvent: Decodable {
     struct Message: Decodable {
         let message: String
     }
 
+    /// A choice of a Chat Completions reply.
+    struct Choice: Decodable {
+        let error: Message?
+    }
+
     let error: Message?
+    let choices: [Choice]?
     let type: String?
     let message: String?
+    /// The status of a Responses API reply. Another provider can send any value here.
+    let status: JSONValue?
+
+    /// Whether this is a failed reply of the Responses API, whose error the model reports itself.
+    var isFailedResponse: Bool { status == .string("failed") }
 
     var isError: Bool {
         guard type == nil || type == "error" else { return false }
-        return error != nil || (type == "error" && message != nil)
+        return error != nil || choices?.first?.error != nil || (type == "error" && message != nil)
     }
 }

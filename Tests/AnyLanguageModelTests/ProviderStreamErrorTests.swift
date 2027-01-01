@@ -98,6 +98,77 @@ struct ProviderStreamErrorTests {
         #expect(error.description.contains(provider.failure))
     }
 
+    /// The whole body of a successful response is the provider's error.
+    @Test(arguments: Provider.allCases)
+    func aReplyThatIsOnlyAnErrorThrowsIt(provider: Provider) async throws {
+        let requestID = HTTPField.Name("X-Request-ID")!
+        // A request without streaming gets the same body from the Responses API as from Chat Completions.
+        let failure =
+            switch provider {
+            case .responses, .openResponses: Provider.chatCompletions.failure
+            default: provider.failure
+            }
+        let transport = FakeTransport(replies: [
+            .init(headerFields: [requestID: "fixture-request"], chunks: [failure])
+        ])
+        let session = LanguageModelSession(model: provider.model(transport: transport))
+
+        let error = try await #require(throws: HTTPTransportError.self) {
+            try await session.respond(to: "Question")
+        }
+
+        #expect(error.kind == .providerError)
+        #expect(error.response?.status == .ok)
+        #expect(error.response?.headerFields[requestID] == "fixture-request")
+        #expect(error.body == Data(failure.utf8))
+        #expect(error.underlyingError == nil)
+        #expect(error.description.contains(failure))
+    }
+
+    /// OpenRouter's code is a number, and a failed reply can have an empty list of choices.
+    @Test(arguments: [
+        #"{"error":{"code":502,"message":"Provider returned error","metadata":{"provider_name":"Fixture"}},"user_id":"u"}"#,
+        #"{"id":"gen-1","choices":[],"error":{"code":502,"message":"Provider returned error"}}"#,
+        #"{"status":502,"error":{"code":502,"message":"Provider returned error"}}"#,
+        #"""
+        {"id":"gen-1","choices":[{"message":{"role":"assistant","content":"Partial"},"finish_reason":"error",\#
+        "error":{"code":502,"message":"Provider disconnected","metadata":{"error_type":"provider_unavailable"}}}]}
+        """#,
+    ])
+    func openRoutersErrorIsTheSameWithAndWithoutStreaming(body: String) async throws {
+        var descriptions: [String] = []
+        for chunk in [body, "data: \(body)\n\n"] {
+            let transport = FakeTransport(replies: [.init(chunks: [chunk])])
+            let session = LanguageModelSession(model: Provider.chatCompletions.model(transport: transport))
+            let error = try await #require(throws: HTTPTransportError.self) {
+                if chunk == body {
+                    _ = try await session.respond(to: "Question")
+                } else {
+                    _ = try await session.streamResponse(to: "Question").collect()
+                }
+            }
+            #expect(error.kind == .providerError)
+            descriptions.append(error.description)
+        }
+        #expect(descriptions.first == "Provider error (Status 200): \(body)")
+        #expect(descriptions.first == descriptions.last)
+    }
+
+    /// `error` is `null`, or has no message, in the reply or in its choice.
+    @Test(arguments: ["null", #"{"type":"metadata"}"#])
+    func aReplyWithoutAnErrorMessageIsAnAnswer(error: String) async throws {
+        let message = #""message":{"role":"assistant","content":"Answer"}"#
+        for body in [
+            #"{"id":"1","choices":[{\#(message)}],"error":\#(error)}"#,
+            #"{"id":"1","choices":[{\#(message),"error":\#(error)}]}"#,
+        ] {
+            let transport = FakeTransport(replies: [.init(chunks: [body])])
+            let session = LanguageModelSession(model: Provider.chatCompletions.model(transport: transport))
+
+            #expect(try await session.respond(to: "Question").content == "Answer")
+        }
+    }
+
     @Test(arguments: [false, true])
     func anthropicCountsUsageBeforeStreamError(includePartial: Bool) async throws {
         let provider = Provider.anthropic

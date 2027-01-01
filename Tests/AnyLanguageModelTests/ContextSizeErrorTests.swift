@@ -208,6 +208,31 @@ struct ContextSizeErrorTests {
         #expect(!description.contains("{"))
     }
 
+    @Test(arguments: [Provider.chatCompletions, .responses, .openResponses, .anthropic, .gemini])
+    func throwsForASuccessfulReplyThatIsOnlyAnError(provider: Provider) async throws {
+        let transport = FakeTransport(replies: [.init(chunks: [provider.tooLong])])
+        let session = LanguageModelSession(model: provider.model(transport))
+
+        let description = try await Self.contextSizeError(from: session, streaming: false)
+        #expect(description.contains("Provider error (Status 200)"))
+        #expect(description.contains(provider.message))
+        #expect(!description.contains("{"))
+    }
+
+    /// OpenRouter gives its own code in the metadata, and the error comes with the choice that it ended.
+    @Test func throwsForAnErrorInAChoice() async throws {
+        let reply = #"""
+            {"id":"gen-1","choices":[{"message":{"role":"assistant","content":"Partial"},"finish_reason":"error",\#
+            "error":{"code":400,"message":"Too long","metadata":{"error_type":"context_length_exceeded"}}}]}
+            """#
+        let transport = FakeTransport(replies: [.init(chunks: [reply])])
+        let session = LanguageModelSession(model: Provider.chatCompletions.model(transport))
+
+        let description = try await Self.contextSizeError(from: session, streaming: false)
+        #expect(description.contains("context_length_exceeded: Too long"))
+        #expect(!description.contains("Partial"))
+    }
+
     @Test(arguments: [
         #"request (4166 tokens) exceeds the available context size (4096 tokens), try increasing it"#,
         // Ollama 0.30 to 0.40.3
