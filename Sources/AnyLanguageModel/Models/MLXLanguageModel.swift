@@ -21,14 +21,15 @@ import Foundation
     import Tokenizers
 
     extension ModelContext {
+        /// Whether the processor reads the images of a prompt, which only that of a vision model does.
+        fileprivate var readsImages: Bool { model is any VLMModel }
+
         /// Loads the web images that this context's processor would load with a URL cache.
-        ///
-        /// Only the processor of a vision model reads images.
         fileprivate func loadingWebImages(
             in input: MLXLMCommon.UserInput,
             for session: LanguageModelSession
         ) async throws -> MLXLMCommon.UserInput {
-            model is any VLMModel ? try await input.loadingWebImages(keepingIn: session.webImages) : input
+            readsImages ? try await input.loadingWebImages(keepingIn: session.webImages) : input
         }
     }
 
@@ -1504,7 +1505,8 @@ import Foundation
                 let chat =
                     try convertTranscriptToMLXChat(
                         requestContext: requestContext,
-                        fallbackPrompt: prompt.description
+                        fallbackPrompt: prompt.description,
+                        readsImages: context.readsImages
                     ) + pendingChat
                 // Build user input with current chat history and tools
                 let userInput = makeUserInput(
@@ -1622,7 +1624,13 @@ import Foundation
                             )
                             for prompt in try await pendingPrompts(in: session) {
                                 allEntries.append(.prompt(prompt))
-                                try pendingChat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
+                                try pendingChat.append(
+                                    makeMLXChatMessage(
+                                        from: prompt.segments,
+                                        role: .user,
+                                        readsImages: context.readsImages
+                                    )
+                                )
                             }
 
                             // Continue loop to generate with tool results
@@ -1833,7 +1841,8 @@ import Foundation
                             let chat =
                                 try convertTranscriptToMLXChat(
                                     requestContext: requestContext,
-                                    fallbackPrompt: prompt.description
+                                    fallbackPrompt: prompt.description,
+                                    readsImages: context.readsImages
                                 ) + pendingChat
                             let userInput = makeUserInput(
                                 chat: chat,
@@ -1955,7 +1964,13 @@ import Foundation
                                 // As the transcript replays a prompt (`makeMLXChatMessage`).
                                 for prompt in try await pendingPrompts(in: session) {
                                     accumulatedEntries.append(.prompt(prompt))
-                                    try pendingChat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
+                                    try pendingChat.append(
+                                        makeMLXChatMessage(
+                                            from: prompt.segments,
+                                            role: .user,
+                                            readsImages: context.readsImages
+                                        )
+                                    )
                                 }
                                 yieldSnapshot()
                             }
@@ -2151,7 +2166,8 @@ import Foundation
 
     func convertTranscriptToMLXChat(
         requestContext: LanguageModelSession.RequestContext,
-        fallbackPrompt: String
+        fallbackPrompt: String,
+        readsImages: Bool
     ) throws -> [MLXLMCommon.Chat.Message] {
         var chat: [MLXLMCommon.Chat.Message] = []
 
@@ -2175,10 +2191,10 @@ import Foundation
         for entry in requestContext.transcript {
             switch entry {
             case .instructions(let instr):
-                try chat.append(makeMLXChatMessage(from: instr.segments, role: .system))
+                try chat.append(makeMLXChatMessage(from: instr.segments, role: .system, readsImages: readsImages))
 
             case .prompt(let prompt):
-                try chat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
+                try chat.append(makeMLXChatMessage(from: prompt.segments, role: .user, readsImages: readsImages))
 
             case .reasoning:
                 // Keep display history in the transcript without sending unsupported replay state.
@@ -2221,20 +2237,24 @@ import Foundation
         }
     }
 
-    /// The error for an image whose data can't be decoded.
-    private struct UndecodableImageError: LocalizedError {
+    /// The error for data that can't be read as an image.
+    private struct UnreadableImageError: LocalizedError {
         let mimeType: String
         let byteCount: Int
 
         var errorDescription: String? {
-            "Unable to decode the image with the type \(mimeType) and \(byteCount) bytes of data."
+            "Unable to read \(byteCount) bytes of data with the type \(mimeType) as an image."
         }
     }
 
-    /// Throws if an image can't be decoded, because the model would answer without it.
+    /// Throws if the model reads images and the data of one can't be read as an image,
+    /// because the model would answer without it.
+    ///
+    /// Data that lost only its pixels can still be read, as an image that is black or gray.
     private func makeMLXChatMessage(
         from segments: [Transcript.Segment],
-        role: MLXLMCommon.Chat.Message.Role
+        role: MLXLMCommon.Chat.Message.Role,
+        readsImages: Bool
     ) throws -> MLXLMCommon.Chat.Message {
         var textParts: [String] = []
         var images: [MLXLMCommon.UserInput.Image] = []
@@ -2247,7 +2267,8 @@ import Foundation
                     images.append(.url(url))
                 case .data(let data, let mimeType):
                     guard let image = decodeImage(data) else {
-                        throw UndecodableImageError(mimeType: mimeType, byteCount: data.count)
+                        guard readsImages else { continue }
+                        throw UnreadableImageError(mimeType: mimeType, byteCount: data.count)
                     }
                     images.append(.ciImage(image))
                 }
@@ -2268,7 +2289,7 @@ import Foundation
             return CIImage(data: data, options: uprightImageOptions)
         #elseif canImport(AppKit)
             // AppKit turns the image upright itself.
-            // It also reads PDF, which Core Image doesn't, and the largest image of a TIFF with several.
+            // It also reads PDF, which Core Image doesn't.
             return AppKit.NSImage(data: data)?
                 .cgImage(forProposedRect: nil, context: nil, hints: nil)
                 .map { CIImage(cgImage: $0) }
@@ -2525,7 +2546,8 @@ import Foundation
         let baseChat =
             try convertTranscriptToMLXChat(
                 requestContext: requestContext,
-                fallbackPrompt: prompt.description
+                fallbackPrompt: prompt.description,
+                readsImages: context.readsImages
             ) + pendingChat
         let schemaPrompt = includeSchemaInPrompt ? schema.schemaPrompt() : nil
         let chat = normalizeChatForStructuredGeneration(baseChat, schemaPrompt: schemaPrompt)

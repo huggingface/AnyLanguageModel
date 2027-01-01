@@ -7,6 +7,7 @@ import Testing
     import CoreImage
     import ImageIO
     import class MLX.MLXArray
+    import enum MLXLMCommon.Chat
     import struct MLXLMCommon.DefaultMessageGenerator
     import struct MLXLMCommon.LMInput
     import enum MLXLMCommon.OnyxReasoningProtocol
@@ -806,7 +807,8 @@ import Testing
 
             let chat = try convertTranscriptToMLXChat(
                 requestContext: session.resolvedRequestContext(),
-                fallbackPrompt: ""
+                fallbackPrompt: "",
+                readsImages: true
             )
             let messages = DefaultMessageGenerator().generate(messages: chat)
 
@@ -859,7 +861,8 @@ import Testing
 
             let chat = try convertTranscriptToMLXChat(
                 requestContext: session.resolvedRequestContext(),
-                fallbackPrompt: ""
+                fallbackPrompt: "",
+                readsImages: true
             )
             let messages = DefaultMessageGenerator().generate(messages: chat)
 
@@ -896,7 +899,8 @@ import Testing
 
             let chat = try convertTranscriptToMLXChat(
                 requestContext: session.resolvedRequestContext(),
-                fallbackPrompt: ""
+                fallbackPrompt: "",
+                readsImages: true
             )
 
             let sizes = chat.flatMap(\.images).map { image in
@@ -906,8 +910,9 @@ import Testing
         }
 
         /// An answer about an image that the model never got would look like a real one.
-        @Test(arguments: [false, true])
-        func anImageThatCantBeDecodedThrows(isInHistory: Bool) throws {
+        /// A model that doesn't read images ignores all of them.
+        @Test(arguments: [false, true], [false, true])
+        func dataThatIsNotAnImageThrowsIfTheModelReadsImages(isInHistory: Bool, readsImages: Bool) throws {
             let image = Transcript.Segment.attachment(
                 .init(content: .image(.init(imageData: Data("not an image".utf8), mimeType: "image/png")))
             )
@@ -918,14 +923,22 @@ import Testing
                 entries.append(.prompt(.init(segments: [.text(.init(content: "Are you sure?"))])))
             }
             let session = LanguageModelSession(model: MockLanguageModel(), transcript: Transcript(entries: entries))
-
-            let error = #expect(throws: (any Error).self) {
-                _ = try convertTranscriptToMLXChat(
+            func convert() throws -> [MLXLMCommon.Chat.Message] {
+                try convertTranscriptToMLXChat(
                     requestContext: session.resolvedRequestContext(),
-                    fallbackPrompt: ""
+                    fallbackPrompt: "",
+                    readsImages: readsImages
                 )
             }
-            #expect(error?.localizedDescription.contains("image/png") == true)
+
+            if readsImages {
+                let error = #expect(throws: (any Error).self) { _ = try convert() }
+                #expect(error?.localizedDescription.contains("image/png") == true)
+            } else {
+                let chat = try convert()
+                #expect(chat.first?.content == "Describe it.")
+                #expect(chat.allSatisfy { $0.images.isEmpty })
+            }
         }
 
         @Test(arguments: [nil, "Schema"])
@@ -1316,6 +1329,28 @@ import Testing
             try #require(prompts.count == 3)
             #expect(prompts[2].contains("<tool_call>getWeather</tool_call>"))
             #expect(prompts[2].contains("72°F"))
+            await model.removeFromCache()
+        }
+
+        @Test(arguments: [false, true], [false, true])
+        func onlyAVisionModelThrowsForDataThatIsNotAnImage(seesImages: Bool, streaming: Bool) async throws {
+            let (model, log) = makeScriptedMLXModel(outputs: ["Hello"], seesImages: seesImages)
+            let session = LanguageModelSession(model: model)
+            let prompt = Prompt {
+                "Hi."
+                Attachment(imageData: Data("not an image".utf8), mimeType: "image/png")
+            }
+            func respond() async throws -> String {
+                try await streaming
+                    ? session.streamResponse(to: prompt, options: options).collect().content
+                    : session.respond(to: prompt, options: options).content
+            }
+            if seesImages {
+                await #expect(throws: (any Error).self) { _ = try await respond() }
+                #expect(log.passes.isEmpty)
+            } else {
+                #expect(try await respond() == "Hello")
+            }
             await model.removeFromCache()
         }
 
