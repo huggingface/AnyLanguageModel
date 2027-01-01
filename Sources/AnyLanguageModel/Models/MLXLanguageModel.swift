@@ -1487,7 +1487,7 @@ import Foundation
                 }
                 let toolSpecs = mlxToolSpecs(for: tools)
                 let chat =
-                    convertTranscriptToMLXChat(
+                    try convertTranscriptToMLXChat(
                         requestContext: requestContext,
                         fallbackPrompt: prompt.description
                     ) + pendingChat
@@ -1607,7 +1607,7 @@ import Foundation
                             )
                             for prompt in try await pendingPrompts(in: session) {
                                 allEntries.append(.prompt(prompt))
-                                pendingChat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
+                                try pendingChat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
                             }
 
                             // Continue loop to generate with tool results
@@ -1816,7 +1816,7 @@ import Foundation
                             let tools = options.toolsOffered(from: requestContext.tools)
                             let toolSpecs = mlxToolSpecs(for: tools)
                             let chat =
-                                convertTranscriptToMLXChat(
+                                try convertTranscriptToMLXChat(
                                     requestContext: requestContext,
                                     fallbackPrompt: prompt.description
                                 ) + pendingChat
@@ -1940,7 +1940,7 @@ import Foundation
                                 // As the transcript replays a prompt (`makeMLXChatMessage`).
                                 for prompt in try await pendingPrompts(in: session) {
                                     accumulatedEntries.append(.prompt(prompt))
-                                    pendingChat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
+                                    try pendingChat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
                                 }
                                 yieldSnapshot()
                             }
@@ -2137,7 +2137,7 @@ import Foundation
     func convertTranscriptToMLXChat(
         requestContext: LanguageModelSession.RequestContext,
         fallbackPrompt: String
-    ) -> [MLXLMCommon.Chat.Message] {
+    ) throws -> [MLXLMCommon.Chat.Message] {
         var chat: [MLXLMCommon.Chat.Message] = []
 
         // Check if instructions are already in transcript
@@ -2160,10 +2160,10 @@ import Foundation
         for entry in requestContext.transcript {
             switch entry {
             case .instructions(let instr):
-                chat.append(makeMLXChatMessage(from: instr.segments, role: .system))
+                try chat.append(makeMLXChatMessage(from: instr.segments, role: .system))
 
             case .prompt(let prompt):
-                chat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
+                try chat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
 
             case .reasoning:
                 // Keep display history in the transcript without sending unsupported replay state.
@@ -2206,10 +2206,21 @@ import Foundation
         }
     }
 
+    /// The error for an image whose data can't be decoded.
+    private struct UndecodableImageError: LocalizedError {
+        let mimeType: String
+        let byteCount: Int
+
+        var errorDescription: String? {
+            "Unable to decode the image with the type \(mimeType) and \(byteCount) bytes of data."
+        }
+    }
+
+    /// Throws if an image can't be decoded, because the model would answer without it.
     private func makeMLXChatMessage(
         from segments: [Transcript.Segment],
         role: MLXLMCommon.Chat.Message.Role
-    ) -> MLXLMCommon.Chat.Message {
+    ) throws -> MLXLMCommon.Chat.Message {
         var textParts: [String] = []
         var images: [MLXLMCommon.UserInput.Image] = []
 
@@ -2219,21 +2230,11 @@ import Foundation
                 switch imageSegment.attachment.source {
                 case .url(let url):
                     images.append(.url(url))
-                case .data(let data, _):
-                    #if canImport(UIKit)
-                        if let uiImage = UIKit.UIImage(data: data),
-                            let ciImage = CIImage(image: uiImage)
-                        {
-                            images.append(.ciImage(ciImage))
-                        }
-                    #elseif canImport(AppKit)
-                        if let nsImage = AppKit.NSImage(data: data),
-                            let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
-                        {
-                            let ciImage = CIImage(cgImage: cgImage)
-                            images.append(.ciImage(ciImage))
-                        }
-                    #endif
+                case .data(let data, let mimeType):
+                    guard let image = decodeImage(data) else {
+                        throw UndecodableImageError(mimeType: mimeType, byteCount: data.count)
+                    }
+                    images.append(.ciImage(image))
                 }
             default:
                 let text = extractText(from: segment)
@@ -2245,6 +2246,16 @@ import Foundation
 
         let content = textParts.joined(separator: "\n")
         return MLXLMCommon.Chat.Message(role: role, content: content, images: images)
+    }
+
+    private func decodeImage(_ data: Data) -> CIImage? {
+        #if canImport(UIKit)
+            return UIKit.UIImage(data: data).flatMap { CIImage(image: $0) }
+        #elseif canImport(AppKit)
+            return AppKit.NSImage(data: data)?
+                .cgImage(forProposedRect: nil, context: nil, hints: nil)
+                .map { CIImage(cgImage: $0) }
+        #endif
     }
 
     // MARK: - Tool Conversion
@@ -2495,7 +2506,7 @@ import Foundation
         let generateParameters = toStructuredGenerateParameters(options)
 
         let baseChat =
-            convertTranscriptToMLXChat(
+            try convertTranscriptToMLXChat(
                 requestContext: requestContext,
                 fallbackPrompt: prompt.description
             ) + pendingChat

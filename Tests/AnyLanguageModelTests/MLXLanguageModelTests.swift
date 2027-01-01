@@ -802,7 +802,10 @@ import Testing
             ])
             let session = LanguageModelSession(model: MockLanguageModel(), transcript: transcript)
 
-            let chat = convertTranscriptToMLXChat(requestContext: session.resolvedRequestContext(), fallbackPrompt: "")
+            let chat = try convertTranscriptToMLXChat(
+                requestContext: session.resolvedRequestContext(),
+                fallbackPrompt: ""
+            )
             let messages = DefaultMessageGenerator().generate(messages: chat)
 
             let roles = messages.map { $0["role"] as? String }
@@ -852,11 +855,37 @@ import Testing
             }
             let session = LanguageModelSession(model: MockLanguageModel(), transcript: Transcript(entries: entries))
 
-            let chat = convertTranscriptToMLXChat(requestContext: session.resolvedRequestContext(), fallbackPrompt: "")
+            let chat = try convertTranscriptToMLXChat(
+                requestContext: session.resolvedRequestContext(),
+                fallbackPrompt: ""
+            )
             let messages = DefaultMessageGenerator().generate(messages: chat)
 
             let results = messages.filter { $0["role"] as? String == "tool" }.map { $0["content"] as? String }
             #expect(results == ["before\n<image>\nafter", "<image>"])
+        }
+
+        /// An answer about an image that the model never got would look like a real one.
+        @Test(arguments: [false, true])
+        func anImageThatCantBeDecodedThrows(isInHistory: Bool) throws {
+            let image = Transcript.Segment.attachment(
+                .init(content: .image(.init(imageData: Data("not an image".utf8), mimeType: "image/png")))
+            )
+            let text = Transcript.Segment.text(.init(content: "Describe it."))
+            var entries: [Transcript.Entry] = [.prompt(.init(segments: [text, image]))]
+            if isInHistory {
+                entries.append(.response(.init(assetIDs: [], segments: [.text(.init(content: "A cat."))])))
+                entries.append(.prompt(.init(segments: [.text(.init(content: "Are you sure?"))])))
+            }
+            let session = LanguageModelSession(model: MockLanguageModel(), transcript: Transcript(entries: entries))
+
+            let error = #expect(throws: (any Error).self) {
+                _ = try convertTranscriptToMLXChat(
+                    requestContext: session.resolvedRequestContext(),
+                    fallbackPrompt: ""
+                )
+            }
+            #expect(error?.localizedDescription.contains("image/png") == true)
         }
 
         @Test(arguments: [nil, "Schema"])
