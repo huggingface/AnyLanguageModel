@@ -92,11 +92,6 @@ extension GenerationSchema {
 
 /// Returns the text to decode as the structured response of a Responses API reply.
 ///
-/// A reply can have commentary or another answer beside the first complete answer,
-/// so this looks for a complete JSON value before it falls back to all of the text.
-/// Requests ask for an object at the root of the response,
-/// so an object is used before another JSON value, such as commentary that is only a number.
-///
 /// - Parameters:
 ///   - outputText: The top-level `output_text` of the reply.
 ///   - output: The `output` items of the reply.
@@ -107,11 +102,31 @@ func structuredResponseText(outputText: String?, output: [JSONValue]?) -> String
 
 /// Returns the text to decode as the structured response of a reply with the given messages.
 ///
+/// A reply can have commentary or another answer beside the first complete answer,
+/// so this looks for a complete JSON value before it falls back to all of the text.
+/// Requests ask for an object at the root of the response,
+/// so an object is used before another JSON value, such as commentary that is only a number.
+///
 /// - Parameters:
 ///   - outputText: The top-level `output_text` of the reply.
 ///   - messages: The text blocks of each message that has any.
 /// - Returns: The text of the answer, or `nil` if the reply has no text.
+///   If no object is complete, this can be the part of an answer that arrived, so that its missing end is noticed.
+///   But a complete value that comes after that part is used instead,
+///   unless the two together still read as JSON that lost its end.
 func structuredResponseText(outputText: String?, messages: [[String]]) -> String? {
+    let answer = mostCompleteResponseText(outputText: outputText, messages: messages)
+    let value = answer.flatMap(completeJSON)
+    if case .object? = value { return answer }
+    let part = ResponsesStreamText.answerSoFar(in: messages.flatMap { $0 })
+    // Another complete value can be commentary beside an answer that was cut off.
+    if value != nil, part.map(isCutOffJSON) != true { return answer }
+    return part ?? answer
+}
+
+/// Returns the first text of a reply that is a complete object, or another complete JSON value.
+/// If there's none, returns all of the text.
+private func mostCompleteResponseText(outputText: String?, messages: [[String]]) -> String? {
     let messageTexts = messages.map { $0.joined() }
     let joinedText = messageTexts.joined()
 
