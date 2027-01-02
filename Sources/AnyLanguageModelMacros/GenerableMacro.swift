@@ -154,11 +154,25 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
         var properties: [PropertyInfo] = []
 
         for member in structDecl.memberBlock.members {
-            if let varDecl = member.decl.as(VariableDeclSyntax.self),
-                !varDecl.modifiers.contains(where: { $0.name.tokenKind == .keyword(.static) }),
-                let binding = varDecl.bindings.first,
-                let identifier = binding.pattern.as(IdentifierPatternSyntax.self)
-            {
+            guard let varDecl = member.decl.as(VariableDeclSyntax.self),
+                !varDecl.modifiers.contains(where: { $0.name.tokenKind == .keyword(.static) })
+            else { continue }
+
+            let isConstant = varDecl.bindingSpecifier.tokenKind == .keyword(.let)
+            let guideInfo = extractGuideInfo(from: varDecl.attributes)
+            var declarationProperties: [PropertyInfo] = []
+            var nextType = "String"
+
+            // Only bindings without a type annotation or an initializer use the next annotation.
+            for binding in varDecl.bindings.reversed() {
+                let annotatedType = binding.typeAnnotation?.type.trimmedDescription
+                if let annotatedType {
+                    nextType = annotatedType
+                }
+                guard let identifier = binding.pattern.as(IdentifierPatternSyntax.self),
+                    !isConstant || binding.initializer == nil
+                else { continue }
+
                 if let accessorBlock = binding.accessorBlock {
                     guard case .accessors(let accessors) = accessorBlock.accessors,
                         accessors.allSatisfy({
@@ -168,18 +182,16 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
                     else { continue }
                 }
 
-                let propertyName = identifier.identifier.text
-                let propertyType = binding.typeAnnotation?.type.trimmedDescription ?? "String"
-                let guideInfo = extractGuideInfo(from: varDecl.attributes)
-
-                properties.append(
+                let propertyType = annotatedType ?? (binding.initializer == nil ? nextType : "String")
+                declarationProperties.append(
                     PropertyInfo(
-                        name: propertyName,
+                        name: identifier.identifier.text,
                         type: propertyType,
                         guide: guideInfo
                     )
                 )
             }
+            properties.append(contentsOf: declarationProperties.reversed())
         }
 
         return properties
