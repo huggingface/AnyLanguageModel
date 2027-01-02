@@ -155,9 +155,19 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
 
         for member in structDecl.memberBlock.members {
             if let varDecl = member.decl.as(VariableDeclSyntax.self),
+                !varDecl.modifiers.contains(where: { $0.name.tokenKind == .keyword(.static) }),
                 let binding = varDecl.bindings.first,
                 let identifier = binding.pattern.as(IdentifierPatternSyntax.self)
             {
+                if let accessorBlock = binding.accessorBlock {
+                    guard case .accessors(let accessors) = accessorBlock.accessors,
+                        accessors.allSatisfy({
+                            $0.accessorSpecifier.tokenKind == .keyword(.willSet)
+                                || $0.accessorSpecifier.tokenKind == .keyword(.didSet)
+                        })
+                    else { continue }
+                }
+
                 let propertyName = identifier.identifier.text
                 let propertyType = binding.typeAnnotation?.type.trimmedDescription ?? "String"
                 let guideInfo = extractGuideInfo(from: varDecl.attributes)
